@@ -618,6 +618,65 @@ let private testGles3ClearBuffers () =
             Error "unexpected GL error after ClearBuffer*"
         else Ok ())
 
+// --- 10. Nested inout struct parameters with shadowed names ----------------
+
+let private testGles3InOutShadowedStruct () =
+    withGl 32 32 (fun gl ->
+        let vs = """#version 300 es
+in vec2 aPos;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+        let fs = """#version 300 es
+precision mediump float;
+struct Material {
+    vec4 Base;
+};
+out vec4 FragColor;
+void setProps(inout Material material, vec4 c) {
+    material.Base = c;
+}
+void setupMat(inout Material material) {
+    setProps(material, vec4(1.0, 0.25, 0.5, 1.0));
+}
+void main() {
+    Material material;
+    material.Base = vec4(0.0, 0.0, 0.0, 1.0);
+    setupMat(material);
+    FragColor = material.Base;
+}
+"""
+        match linkProgram gl vs fs with
+        | Error e -> Error e
+        | Ok prog ->
+        gl.UseProgram prog
+        let quad = [|
+            -1.0f; -1.0f;
+             1.0f; -1.0f;
+             1.0f;  1.0f;
+            -1.0f; -1.0f;
+             1.0f;  1.0f;
+            -1.0f;  1.0f
+        |]
+        let vbo = gl.CreateBuffer()
+        gl.BindBuffer(GL_ARRAY_BUFFER, vbo)
+        gl.BufferData(GL_ARRAY_BUFFER, uint64 (quad.Length * 4), Some (floatsToBytes quad), GL_STATIC_DRAW)
+        gl.EnableVertexAttribArray 0u
+        gl.VertexAttribPointer(0u, 2, GL_FLOAT, false, 8, 0UL)
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+        gl.Clear GL_COLOR_BUFFER_BIT
+        gl.DrawArrays(GL_TRIANGLES, 0, 6)
+        let px = Array.zeroCreate<byte> (32 * 32 * 4)
+        gl.ReadPixels(0, 0, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, px)
+        let i = (16 * 32 + 16) * 4
+        let r, g, b, a = int px.[i], int px.[i + 1], int px.[i + 2], int px.[i + 3]
+        if r < 250 || abs (g - 64) > 3 || abs (b - 128) > 3 || a <> 255 then
+            Error (sprintf "inout shadowed struct mismatch: (%d,%d,%d,%d)" r g b a)
+        elif gl.GetError() <> GL_NO_ERROR then
+            Error "unexpected GL error after inout shadowed struct draw"
+        else Ok ())
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "glsl_es300_compile_features", testGlslEs300Features
     "gles3_clear_and_readpixels", testGles3Clear
@@ -628,4 +687,5 @@ let tests : (string * (unit -> Result<unit, string>)) list = [
     "gles3_texstorage_and_blit_framebuffer", testGles3TexStorageAndBlit
     "gles3_uniforms_state_and_reflection", testGles3UniformsAndReflection
     "gles3_clear_buffers", testGles3ClearBuffers
+    "gles3_inout_shadowed_struct", testGles3InOutShadowedStruct
 ]

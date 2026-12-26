@@ -1756,11 +1756,13 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 returnSlotStack.Push(retSlot, Some flagSlot)
                 execStmtList fn.Body
                 returnSlotStack.Pop() |> ignore
-                for (aExpr, slot) in outBindings do
-                    assignTo aExpr (loadStorage slot)
+                let outVals = [ for (aExpr, slot) in outBindings -> aExpr, loadStorage slot ]
+                let retVal = match retSlot with Some s -> loadStorage s | None -> RVoid
                 popScope ()
                 inlineDepth <- inlineDepth - 1
-                match retSlot with Some s -> loadStorage s | None -> RVoid
+                for (aExpr, v) in outVals do
+                    assignTo aExpr v
+                retVal
             | _ ->
                 let args = argExprs |> List.map evalExpr
                 match constructType name args with
