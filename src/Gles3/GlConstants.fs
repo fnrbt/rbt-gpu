@@ -56,6 +56,20 @@ let GL_NOTEQUAL = 0x0205u
 let GL_GEQUAL = 0x0206u
 let GL_ALWAYS = 0x0207u
 
+// Stencil ops
+let GL_KEEP = 0x1E00u
+let GL_REPLACE = 0x1E01u
+let GL_INCR = 0x1E02u
+let GL_DECR = 0x1E03u
+let GL_INVERT = 0x150Au
+let GL_INCR_WRAP = 0x8507u
+let GL_DECR_WRAP = 0x8508u
+
+// Buffer selectors (glClearBuffer*)
+let GL_COLOR = 0x1800u
+let GL_DEPTH = 0x1801u
+let GL_STENCIL = 0x1802u
+
 // Culling / Face
 let GL_FRONT = 0x0404u
 let GL_BACK = 0x0405u
@@ -81,6 +95,28 @@ let GL_INT = 0x1404u
 let GL_UNSIGNED_INT = 0x1405u
 let GL_FLOAT = 0x1406u
 let GL_HALF_FLOAT = 0x140Bu
+
+// GLSL active uniform/attribute types
+let GL_FLOAT_VEC2 = 0x8B50u
+let GL_FLOAT_VEC3 = 0x8B51u
+let GL_FLOAT_VEC4 = 0x8B52u
+let GL_INT_VEC2 = 0x8B53u
+let GL_INT_VEC3 = 0x8B54u
+let GL_INT_VEC4 = 0x8B55u
+let GL_BOOL = 0x8B56u
+let GL_BOOL_VEC2 = 0x8B57u
+let GL_BOOL_VEC3 = 0x8B58u
+let GL_BOOL_VEC4 = 0x8B59u
+let GL_FLOAT_MAT2 = 0x8B5Au
+let GL_FLOAT_MAT3 = 0x8B5Bu
+let GL_FLOAT_MAT4 = 0x8B5Cu
+let GL_SAMPLER_2D = 0x8B5Eu
+let GL_SAMPLER_3D = 0x8B5Fu
+let GL_SAMPLER_CUBE = 0x8B60u
+let GL_SAMPLER_2D_ARRAY = 0x8DC1u
+let GL_UNSIGNED_INT_VEC2 = 0x8DC6u
+let GL_UNSIGNED_INT_VEC3 = 0x8DC7u
+let GL_UNSIGNED_INT_VEC4 = 0x8DC8u
 
 // Pixel formats
 let GL_DEPTH_COMPONENT = 0x1902u

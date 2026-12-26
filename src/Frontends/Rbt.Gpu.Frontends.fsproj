@@ -12,6 +12,7 @@
     <Compile Include="Quotation.fs" />
     <Compile Include="Glsl.fs" />
     <Compile Include="Wgsl.fs" />
+    <Compile Include="SpirVReader.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

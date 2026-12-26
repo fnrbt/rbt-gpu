@@ -939,6 +939,7 @@ let private tests : Test list =
     @ [ for (n, f) in VulkanTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in Gles3Tests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in WgslTests.tests -> { Name = n; Run = f } ]
+    @ [ for (n, f) in SpirVReaderTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in VirglTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in HardwareDeviceTests.tests -> { Name = n; Run = f } ]
 

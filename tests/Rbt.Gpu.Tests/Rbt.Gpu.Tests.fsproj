@@ -13,6 +13,7 @@
     <Compile Include="VulkanTests.fs" />
     <Compile Include="Gles3Tests.fs" />
     <Compile Include="WgslTests.fs" />
+    <Compile Include="SpirVReaderTests.fs" />
     <Compile Include="VirglTests.fs" />
     <Compile Include="HardwareDeviceTests.fs" />
     <Compile Include="Tests.fs" />
