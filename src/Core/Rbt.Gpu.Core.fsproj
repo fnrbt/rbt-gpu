@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Rbt.Gpu.Core</RootNamespace>
+    <PackageId>Rbt.Gpu.Core</PackageId>
+    <Version>0.1.0</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Ir.fs" />
+    <Compile Include="IrBinary.fs" />
+    <Compile Include="Device.fs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu.Intel</RootNamespace>
+    <PackageId>Rbt.Gpu.Intel</PackageId>
+    <Version>0.1.0</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Gen12Types.fs" />
+    <Compile Include="Gen12Tables.fs" />
+    <Compile Include="Gen12Decode.fs" />
+    <Compile Include="Gen12Print.fs" />
+    <Compile Include="Gen12Encode.fs" />
+    <Compile Include="Gen12Swsb.fs" />
+    <Compile Include="Gen12Math.fs" />
+    <Compile Include="Gen12Emu.fs" />
+    <Compile Include="Gen12Payload.fs" />
+    <Compile Include="Gen12Package.fs" />
+  </ItemGroup>
+</Project>

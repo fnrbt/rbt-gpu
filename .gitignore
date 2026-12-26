@@ -1,0 +1,14 @@
+# .NET build output
+bin/
+obj/
+
+# Editor / OS
+.vs/
+.idea/
+*.user
+.DS_Store
+
+# Temporary shader / image dumps
+*.spv
+*.ppm
+out/

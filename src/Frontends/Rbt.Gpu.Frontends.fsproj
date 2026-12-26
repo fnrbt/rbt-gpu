@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu</RootNamespace>
+    <PackageId>Rbt.Gpu.Frontends</PackageId>
+    <Version>0.1.0</Version>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Quotation.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu</RootNamespace>
+    <PackageId>Rbt.Gpu.Backends</PackageId>
+    <Version>0.1.0</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="AmdGcn3.fs" />
+    <Compile Include="IntelGen12.fs" />
+    <Compile Include="AmdEmu.fs" />
+    <Compile Include="IntelEmu.fs" />
+    <Compile Include="AmdBackend.fs" />
+    <Compile Include="SpirV.fs" />
+    <Compile Include="IntelBackend.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+    <ProjectReference Include="../Intel/Rbt.Gpu.Intel.fsproj" />
+  </ItemGroup>
+</Project>

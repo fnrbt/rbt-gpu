@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Rbt.Gpu.Vulkan</RootNamespace>
+    <PackageId>Rbt.Gpu.Vulkan</PackageId>
+    <Version>0.1.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="VkNative.fs" />
+    <Compile Include="VulkanDevice.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+    <ProjectReference Include="../Backends/Rbt.Gpu.Backends.fsproj" />
+  </ItemGroup>
+</Project>
