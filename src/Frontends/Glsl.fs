@@ -1301,6 +1301,8 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                     RVal(vid, t)
                 | None -> fail (sprintf "cannot read uniform of type %A" gty)
 
+        let outputShadows = Dictionary<int, ValueId>()
+        let builtinOutShadows = Dictionary<Builtin, ValueId>()
         let rec loadStorage (st: Storage) : RVal =
             match st with
             | SLocal(slot, t) -> RVal(emitLoadLocal t slot, t)
@@ -1309,8 +1311,16 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | SStruct(n, fs) -> RStruct(n, fs |> List.map (fun (fn, s) -> fn, loadStorage s))
             | SInput(loc, t, _) ->
                 let id = b.Fresh() in b.Emit(Instr.LoadInput(id, t, loc)); RVal(id, t)
+            | SOutput(loc, t, _) ->
+                match outputShadows.TryGetValue loc with
+                | true, slot -> RVal(emitLoadLocal t slot, t)
+                | _ -> fail (sprintf "cannot read output location %d (no shadow slot)" loc)
             | SBuiltinIn(btn, t) ->
                 let id = b.Fresh() in b.Emit(Instr.LoadBuiltin(id, t, btn)); RVal(id, t)
+            | SBuiltinOut(btn, t) ->
+                match builtinOutShadows.TryGetValue btn with
+                | true, slot -> RVal(emitLoadLocal t slot, t)
+                | _ -> fail (sprintf "cannot read builtin output %A (no shadow slot)" btn)
             | SUniform(binding, baseOff, gty, _) ->
                 readUniformAt binding (constI32 baseOff) gty
             | SSampler(binding, gty) ->
@@ -1356,9 +1366,17 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | SLocal(slot, t), _ ->
                 emitStoreLocal slot (coerceTy rv t)
             | SOutput(loc, t, _), _ ->
-                b.Emit(Instr.StoreOutput(loc, coerceTy rv t))
+                let v = coerceTy rv t
+                match outputShadows.TryGetValue loc with
+                | true, slot -> emitStoreLocal slot v
+                | _ -> ()
+                b.Emit(Instr.StoreOutput(loc, v))
             | SBuiltinOut(btn, t), _ ->
-                b.Emit(Instr.StoreBuiltin(btn, coerceTy rv t))
+                let v = coerceTy rv t
+                match builtinOutShadows.TryGetValue btn with
+                | true, slot -> emitStoreLocal slot v
+                | _ -> ()
+                b.Emit(Instr.StoreBuiltin(btn, v))
             | SMat dstCols, RMat srcCols ->
                 List.iter2 (fun (slot, _) (vid, _) -> emitStoreLocal slot vid) dstCols srcCols
             | SArray dstEls, RArray srcEls ->
@@ -2142,6 +2160,15 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | None -> fail "GLSL shader missing 'void main()'"
 
         pushScope ()
+        // Allocate shadow locals for all output/builtin-output variables so GLSL
+        // code can read back from `out` variables and `gl_Position` in the same stage.
+        for kv in globalEnv do
+            match kv.Value with
+            | SOutput(loc, t, _) when not (outputShadows.ContainsKey loc) ->
+                outputShadows.[loc] <- emitAlloc t
+            | SBuiltinOut(btn, t) when not (builtinOutShadows.ContainsKey btn) ->
+                builtinOutShadows.[btn] <- emitAlloc t
+            | _ -> ()
         for (gn, gty, init) in globalConsts do
             let st = allocStorage gty
             storeStorage st (evalExpr init)
