@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Quotation.fs" />
+    <Compile Include="Glsl.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

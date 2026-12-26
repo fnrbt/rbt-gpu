@@ -11,6 +11,7 @@
     <Compile Include="IntelBackendTests.fs" />
     <Compile Include="IrBinaryTests.fs" />
     <Compile Include="VulkanTests.fs" />
+    <Compile Include="Gles3Tests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
@@ -19,6 +20,7 @@
     <ProjectReference Include="../../src/Intel/Rbt.Gpu.Intel.fsproj" />
     <ProjectReference Include="../../src/Backends/Rbt.Gpu.Backends.fsproj" />
     <ProjectReference Include="../../src/Frontends/Rbt.Gpu.Frontends.fsproj" />
+    <ProjectReference Include="../../src/Gles3/Rbt.Gpu.Gles3.fsproj" />
     <ProjectReference Include="../../src/Vulkan/Rbt.Gpu.Vulkan.fsproj" />
   </ItemGroup>
 </Project>

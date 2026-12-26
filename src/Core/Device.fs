@@ -339,6 +339,7 @@ type IGpuComputePass =
 type IGpuCommandEncoder =
     abstract BeginRenderPass : RenderPassDescriptor -> IGpuRenderPass
     abstract BeginComputePass : string -> IGpuComputePass
+    abstract PrepareSampledTexture : GpuTexture -> unit
     abstract CopyBufferToBuffer : GpuBuffer * uint64 * GpuBuffer * uint64 * uint64 -> unit
     abstract CopyBufferToTexture : GpuBuffer * uint64 * uint32 * GpuTexture * uint32 * uint32 * uint32 * uint32 -> unit
     abstract CopyTextureToBuffer : GpuTexture * uint32 * uint32 * uint32 * uint32 * GpuBuffer * uint64 * uint32 -> unit

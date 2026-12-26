@@ -1,0 +1,1401 @@
+module Rbt.Gpu.Gles3.Gles3Context
+
+// Pure-F# OpenGL ES 3.0 / WebGL2 state machine sitting solely on IGpuDevice
+// and Gpu.Glsl. Zero OS or Vulkan dependencies.
+//
+// Coordinate convention:
+//   Render targets store row 0 = OpenGL bottom (NDC y=-1, gl_FragCoord.y=0, v=0),
+//   so gl_Position, gl_FragCoord, dFdy, texImage2D, FBO sampling, glReadPixels,
+//   glViewport and glScissor all match GLES 3.0 natively with zero shader flips.
+//   Only FrontFace winding is inverted on pipeline creation, and
+//   PresentRgbaTopDown() flips rows bottom-to-top for 2D canvas/window output.
+
+open System
+open System.Collections.Generic
+open Gpu.Ir
+open Gpu.Glsl
+open Rbt.Gpu.Device
+open Rbt.Gpu.Gles3.GlConstants
+
+// --- Internal GL object types -----------------------------------------------
+
+type private BufferObj = {
+    mutable Gpu: GpuBuffer option
+    mutable Size: uint64
+    mutable Data: byte[]
+}
+
+type private AttribState = {
+    mutable Enabled: bool
+    mutable Size: int
+    mutable GlType: uint32
+    mutable Normalized: bool
+    mutable IsInteger: bool
+    mutable Stride: int
+    mutable Offset: uint64
+    mutable BufferId: uint32
+    mutable Divisor: uint32
+}
+
+type private VaoObj = {
+    Attribs: AttribState[]
+    mutable ElementBufferId: uint32
+}
+
+type private ShaderObj = {
+    Stage: Stage
+    mutable Source: string
+    mutable Compiled: bool
+    mutable InfoLog: string
+}
+
+type private UniformTarget = {
+    IsFragment: bool
+    ByteOffset: int
+    ByteSize: int
+    GlslTy: GlslType
+    ArrayLen: int
+}
+
+type private UniformEntry = {
+    Name: string
+    GlslTy: GlslType
+    IsSampler: bool
+    SamplerBindings: int list
+    Targets: UniformTarget list
+}
+
+type private UniformBlockState = {
+    Name: string
+    DefaultBinding: int
+    mutable AssignedSlot: int // glUniformBlockBinding slot
+    ByteSize: int
+    Members: (string * GlslType * int * int) list
+}
+
+type private ProgramObj = {
+    mutable VsId: uint32
+    mutable FsId: uint32
+    ExplicitAttribs: Dictionary<string, int>
+    mutable Linked: bool
+    mutable InfoLog: string
+    mutable VsModule: GpuShaderModule option
+    mutable FsModule: GpuShaderModule option
+    mutable VsCompiled: CompiledShader option
+    mutable FsCompiled: CompiledShader option
+    mutable BindGroupLayout: GpuBindGroupLayout option
+    mutable VsUboData: byte[]
+    mutable FsUboData: byte[]
+    mutable VsUboBuf: GpuBuffer option
+    mutable FsUboBuf: GpuBuffer option
+    mutable SamplerUnits: Dictionary<int, int> // texture binding -> GL texture unit index
+    Uniforms: List<UniformEntry>
+    UniformLocMap: Dictionary<string, int>
+    AttribLocMap: Dictionary<string, int>
+    UniformBlocks: List<UniformBlockState>
+    PipeCache: Dictionary<string, GpuRenderPipeline>
+}
+
+type private TextureObj = {
+    mutable Gpu: GpuTexture option
+    mutable View: GpuTextureView option
+    mutable Width: uint32
+    mutable Height: uint32
+    mutable Format: TextureFormat
+    mutable MinFilter: FilterMode
+    mutable MagFilter: FilterMode
+    mutable WrapS: AddressMode
+    mutable WrapT: AddressMode
+    mutable WrapR: AddressMode
+    mutable MipLevels: uint32
+}
+
+type private SamplerObj = {
+    mutable Gpu: GpuSampler option
+    mutable MinFilter: FilterMode
+    mutable MagFilter: FilterMode
+    mutable WrapS: AddressMode
+    mutable WrapT: AddressMode
+    mutable WrapR: AddressMode
+    mutable Dirty: bool
+}
+
+type private RenderbufferObj = {
+    mutable Gpu: GpuTexture option
+    mutable View: GpuTextureView option
+    mutable Width: uint32
+    mutable Height: uint32
+    mutable Format: TextureFormat
+}
+
+type private FboAttachment =
+    | AttNone
+    | AttTexture of texId: uint32
+    | AttRenderbuffer of rbId: uint32
+
+type private FramebufferObj = {
+    mutable Color0: FboAttachment
+    mutable Depth: FboAttachment
+    mutable Stencil: FboAttachment
+}
+
+type private UboSlotBinding = {
+    mutable BufferId: uint32
+    mutable Offset: uint64
+    mutable Size: uint64
+}
+
+// --- Format & enum conversion helpers ---------------------------------------
+
+let private isDepthTexFormat = function
+    | Depth16Unorm | Depth24Plus | Depth32Float | Depth24PlusStencil8 -> true
+    | _ -> false
+
+let private mapGlFormat (internalFmt: uint32) (format: uint32) (glType: uint32) : TextureFormat =
+    match internalFmt with
+    | f when f = GL_RGBA8 -> RGBA8Unorm
+    | f when f = GL_SRGB8_ALPHA8 -> RGBA8UnormSrgb
+    | f when f = GL_RGBA16F -> RGBA16Float
+    | f when f = GL_RGBA32F -> RGBA32Float
+    | f when f = GL_R8 -> R8Unorm
+    | f when f = GL_RG8 -> RG8Unorm
+    | f when f = GL_DEPTH_COMPONENT16 -> Depth16Unorm
+    | f when f = GL_DEPTH_COMPONENT24 -> Depth24Plus
+    | f when f = GL_DEPTH_COMPONENT32F -> Depth32Float
+    | f when f = GL_DEPTH24_STENCIL8 -> Depth24PlusStencil8
+    | _ ->
+        match format, glType with
+        | f, _ when f = GL_DEPTH_COMPONENT -> Depth32Float
+        | f, _ when f = GL_DEPTH_STENCIL -> Depth24PlusStencil8
+        | _, t when t = GL_FLOAT -> RGBA32Float
+        | _, t when t = GL_HALF_FLOAT -> RGBA16Float
+        | _ -> RGBA8Unorm
+
+let private mapCompare = function
+    | c when c = GL_NEVER -> CompareFunction.Never
+    | c when c = GL_LESS -> CompareFunction.Less
+    | c when c = GL_EQUAL -> CompareFunction.Equal
+    | c when c = GL_LEQUAL -> CompareFunction.LessEqual
+    | c when c = GL_GREATER -> CompareFunction.Greater
+    | c when c = GL_NOTEQUAL -> CompareFunction.NotEqual
+    | c when c = GL_GEQUAL -> CompareFunction.GreaterEqual
+    | _ -> CompareFunction.Always
+
+let private mapBlendFactor = function
+    | f when f = GL_ZERO -> BlendFactor.Zero
+    | f when f = GL_ONE -> BlendFactor.One
+    | f when f = GL_SRC_COLOR -> BlendFactor.Src
+    | f when f = GL_ONE_MINUS_SRC_COLOR -> BlendFactor.OneMinusSrc
+    | f when f = GL_SRC_ALPHA -> BlendFactor.SrcAlpha
+    | f when f = GL_ONE_MINUS_SRC_ALPHA -> BlendFactor.OneMinusSrcAlpha
+    | f when f = GL_DST_ALPHA -> BlendFactor.DstAlpha
+    | f when f = GL_ONE_MINUS_DST_ALPHA -> BlendFactor.OneMinusDstAlpha
+    | f when f = GL_DST_COLOR -> BlendFactor.Dst
+    | f when f = GL_ONE_MINUS_DST_COLOR -> BlendFactor.OneMinusDst
+    | f when f = GL_CONSTANT_COLOR || f = GL_CONSTANT_ALPHA -> BlendFactor.Constant
+    | f when f = GL_ONE_MINUS_CONSTANT_COLOR || f = GL_ONE_MINUS_CONSTANT_ALPHA -> BlendFactor.OneMinusConstant
+    | _ -> BlendFactor.One
+
+let private mapBlendOp = function
+    | e when e = GL_FUNC_ADD -> BlendOperation.Add
+    | e when e = GL_FUNC_SUBTRACT -> BlendOperation.Subtract
+    | e when e = GL_FUNC_REVERSE_SUBTRACT -> BlendOperation.ReverseSubtract
+    | e when e = GL_MIN -> BlendOperation.Min
+    | e when e = GL_MAX -> BlendOperation.Max
+    | _ -> BlendOperation.Add
+
+let private mapFilter = function
+    | f when f = GL_NEAREST || f = GL_NEAREST_MIPMAP_NEAREST || f = GL_NEAREST_MIPMAP_LINEAR -> FilterMode.Nearest
+    | _ -> FilterMode.Linear
+
+let private mapWrap = function
+    | w when w = GL_REPEAT -> AddressMode.Repeat
+    | w when w = GL_MIRRORED_REPEAT -> AddressMode.MirrorRepeat
+    | _ -> AddressMode.ClampToEdge
+
+let private mapTopology = function
+    | m when m = GL_POINTS -> PrimitiveTopology.PointList
+    | m when m = GL_LINES -> PrimitiveTopology.LineList
+    | m when m = GL_LINE_STRIP || m = GL_LINE_LOOP -> PrimitiveTopology.LineStrip
+    | m when m = GL_TRIANGLE_STRIP || m = GL_TRIANGLE_FAN -> PrimitiveTopology.TriangleStrip
+    | _ -> PrimitiveTopology.TriangleList
+
+let private mapVertexFormat (size: int) (glType: uint32) (normalized: bool) : VertexFormat * int =
+    match glType, size with
+    | t, 1 when t = GL_FLOAT -> VertexFormat.Float32, 4
+    | t, 2 when t = GL_FLOAT -> VertexFormat.Float32x2, 8
+    | t, 3 when t = GL_FLOAT -> VertexFormat.Float32x3, 12
+    | t, 4 when t = GL_FLOAT -> VertexFormat.Float32x4, 16
+    | t, 1 when t = GL_INT -> VertexFormat.Int32, 4
+    | t, 2 when t = GL_INT -> VertexFormat.Int32x2, 8
+    | t, 3 when t = GL_INT -> VertexFormat.Int32x3, 12
+    | t, 4 when t = GL_INT -> VertexFormat.Int32x4, 16
+    | t, 1 when t = GL_UNSIGNED_INT -> VertexFormat.Uint32, 4
+    | t, 2 when t = GL_UNSIGNED_INT -> VertexFormat.Uint32x2, 8
+    | t, 3 when t = GL_UNSIGNED_INT -> VertexFormat.Uint32x3, 12
+    | t, 4 when t = GL_UNSIGNED_INT -> VertexFormat.Uint32x4, 16
+    | t, 4 when t = GL_UNSIGNED_BYTE && normalized -> VertexFormat.Unorm8x4, 4
+    | _ -> VertexFormat.Float32x4, size * 4
+
+let private convertPixelsToRgba8 (w: int) (h: int) (srcFmt: uint32) (srcType: uint32) (unpackAlign: int) (flipY: bool) (src: byte[]) : byte[] =
+    let comps =
+        match srcFmt with
+        | f when f = GL_RGBA -> 4
+        | f when f = GL_RGB -> 3
+        | f when f = GL_RG || f = GL_LUMINANCE_ALPHA -> 2
+        | _ -> 1
+    let compBytes = if srcType = GL_FLOAT then 4 else 1
+    let rawRow = w * comps * compBytes
+    let align = max 1 unpackAlign
+    let srcStride = ((rawRow + align - 1) / align) * align
+    let dst = Array.zeroCreate<byte> (w * h * 4)
+    let toByte (off: int) =
+        if srcType = GL_FLOAT then
+            let f = BitConverter.ToSingle(src, off)
+            byte (Math.Clamp(int (f * 255.0f + 0.5f), 0, 255))
+        else src.[off]
+    for y in 0 .. h - 1 do
+        let sy = if flipY then h - 1 - y else y
+        let rowOff = sy * srcStride
+        let dstOff = y * w * 4
+        for x in 0 .. w - 1 do
+            let p = rowOff + x * comps * compBytes
+            let d = dstOff + x * 4
+            if p + comps * compBytes <= src.Length then
+                if srcFmt = GL_RGBA then
+                    dst.[d] <- toByte p
+                    dst.[d + 1] <- toByte (p + compBytes)
+                    dst.[d + 2] <- toByte (p + compBytes * 2)
+                    dst.[d + 3] <- toByte (p + compBytes * 3)
+                elif srcFmt = GL_RGB then
+                    dst.[d] <- toByte p
+                    dst.[d + 1] <- toByte (p + compBytes)
+                    dst.[d + 2] <- toByte (p + compBytes * 2)
+                    dst.[d + 3] <- 255uy
+                elif srcFmt = GL_LUMINANCE_ALPHA then
+                    let l = toByte p
+                    dst.[d] <- l; dst.[d + 1] <- l; dst.[d + 2] <- l; dst.[d + 3] <- toByte (p + compBytes)
+                elif srcFmt = GL_LUMINANCE then
+                    let l = toByte p
+                    dst.[d] <- l; dst.[d + 1] <- l; dst.[d + 2] <- l; dst.[d + 3] <- 255uy
+                elif srcFmt = GL_ALPHA then
+                    dst.[d] <- 0uy; dst.[d + 1] <- 0uy; dst.[d + 2] <- 0uy; dst.[d + 3] <- toByte p
+                elif srcFmt = GL_RG then
+                    dst.[d] <- toByte p; dst.[d + 1] <- toByte (p + compBytes); dst.[d + 2] <- 0uy; dst.[d + 3] <- 255uy
+                else
+                    dst.[d] <- toByte p; dst.[d + 1] <- 0uy; dst.[d + 2] <- 0uy; dst.[d + 3] <- 255uy
+    dst
+
+// --- Gles3Context -----------------------------------------------------------
+
+type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
+    let mutable backW = max 1 initialWidth
+    let mutable backH = max 1 initialHeight
+    let mutable backColor : GpuTexture = Unchecked.defaultof<_>
+    let mutable backColorView : GpuTextureView = Unchecked.defaultof<_>
+    let mutable backDepth : GpuTexture = Unchecked.defaultof<_>
+    let mutable backDepthView : GpuTextureView = Unchecked.defaultof<_>
+
+    let mutable fallbackTex : GpuTexture = Unchecked.defaultof<_>
+    let mutable fallbackView : GpuTextureView = Unchecked.defaultof<_>
+    let mutable fallbackSampler : GpuSampler = Unchecked.defaultof<_>
+    let samplerCache = Dictionary<string, GpuSampler>()
+
+    let initBackbuffer (w: int) (h: int) =
+        backW <- max 1 w
+        backH <- max 1 h
+        backColor <- device.CreateTexture {
+            Width = uint32 backW; Height = uint32 backH; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+            Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm
+            Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst ||| TextureUsage.TextureBinding
+            Label = "gles3_backbuffer_color"
+        }
+        backColorView <- device.CreateTextureView(backColor, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
+        backDepth <- device.CreateTexture {
+            Width = uint32 backW; Height = uint32 backH; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+            Dimension = TextureDimension.D2; Format = TextureFormat.Depth32Float
+            Usage = TextureUsage.RenderAttachment
+            Label = "gles3_backbuffer_depth"
+        }
+        backDepthView <- device.CreateTextureView(backDepth, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
+
+    do
+        initBackbuffer backW backH
+        fallbackTex <- device.CreateTexture {
+            Width = 1u; Height = 1u; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+            Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm
+            Usage = TextureUsage.TextureBinding ||| TextureUsage.CopyDst; Label = "gles3_fallback_tex"
+        }
+        device.WriteTexture(fallbackTex, [| 0uy; 0uy; 0uy; 255uy |], 4u, 1u, 1u)
+        fallbackView <- device.CreateTextureView(fallbackTex, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
+        fallbackSampler <- device.CreateSampler {
+            AddressModeU = AddressMode.ClampToEdge; AddressModeV = AddressMode.ClampToEdge; AddressModeW = AddressMode.ClampToEdge
+            MagFilter = FilterMode.Nearest; MinFilter = FilterMode.Nearest; MipmapFilter = FilterMode.Nearest
+            MaxAnisotropy = 1.0f; Compare = Option.None
+        }
+
+    // Object tables (1-based IDs)
+    let mutable nextId = 1u
+    let allocId () = let i = nextId in nextId <- nextId + 1u; i
+
+    let buffers = Dictionary<uint32, BufferObj>()
+    let vaos = Dictionary<uint32, VaoObj>()
+    let shaders = Dictionary<uint32, ShaderObj>()
+    let programs = Dictionary<uint32, ProgramObj>()
+    let textures = Dictionary<uint32, TextureObj>()
+    let samplers = Dictionary<uint32, SamplerObj>()
+    let renderbuffers = Dictionary<uint32, RenderbufferObj>()
+    let framebuffers = Dictionary<uint32, FramebufferObj>()
+    let pendingFences = List<GpuFence>()
+
+    let makeVao () : VaoObj = {
+        Attribs = Array.init 16 (fun _ -> {
+            Enabled = false; Size = 4; GlType = GL_FLOAT; Normalized = false; IsInteger = false
+            Stride = 0; Offset = 0UL; BufferId = 0u; Divisor = 0u
+        })
+        ElementBufferId = 0u
+    }
+    let defaultVao = makeVao ()
+
+    // GL state
+    let mutable lastError = GL_NO_ERROR
+    let mutable currentProgram = 0u
+    let mutable boundVao = 0u
+    let mutable boundArrayBuffer = 0u
+    let mutable boundUniformBuffer = 0u
+    let mutable boundCopyReadBuffer = 0u
+    let mutable boundCopyWriteBuffer = 0u
+    let mutable boundPixelPackBuffer = 0u
+    let mutable boundPixelUnpackBuffer = 0u
+    let mutable boundDrawFbo = 0u
+    let mutable boundReadFbo = 0u
+    let mutable boundRenderbuffer = 0u
+    let mutable activeTexUnit = 0
+    let texUnits = Array.zeroCreate<uint32> 32
+    let samplerUnits = Array.zeroCreate<uint32> 32
+    let uboSlots = Array.init 32 (fun _ -> { BufferId = 0u; Offset = 0UL; Size = 0UL })
+
+    let mutable unpackAlignment = 4
+    let mutable packAlignment = 4
+    let mutable unpackFlipY = false
+    let mutable unpackPremul = false
+
+    let mutable vpX = 0
+    let mutable vpY = 0
+    let mutable vpW = backW
+    let mutable vpH = backH
+    let mutable scX = 0
+    let mutable scY = 0
+    let mutable scW = backW
+    let mutable scH = backH
+    let mutable scissorEnabled = false
+
+    let mutable depthTestEnabled = false
+    let mutable depthWriteEnabled = true
+    let mutable depthFunc = GL_LESS
+    let mutable blendEnabled = false
+    let mutable blendSrcRgb = GL_ONE
+    let mutable blendDstRgb = GL_ZERO
+    let mutable blendSrcAlpha = GL_ONE
+    let mutable blendDstAlpha = GL_ZERO
+    let mutable blendEqRgb = GL_FUNC_ADD
+    let mutable blendEqAlpha = GL_FUNC_ADD
+    let mutable blendConst = { R = 0.0f; G = 0.0f; B = 0.0f; A = 0.0f }
+    let mutable cullEnabled = false
+    let mutable cullFace = GL_BACK
+    let mutable frontFace = GL_CCW
+    let mutable colorMask = ColorWriteMask.All
+    let mutable clearR = 0.0f
+    let mutable clearG = 0.0f
+    let mutable clearB = 0.0f
+    let mutable clearA = 0.0f
+    let mutable clearDepthVal = 1.0f
+    let mutable clearStencilVal = 0u
+    let mutable pendingClearColor = false
+    let mutable pendingClearDepth = false
+    let mutable disposed = false
+
+    let getVao () =
+        if boundVao = 0u then defaultVao
+        else
+            match vaos.TryGetValue boundVao with
+            | true, v -> v
+            | _ -> defaultVao
+
+    let getOrCreateSampler (minF: FilterMode) (magF: FilterMode) (ws: AddressMode) (wt: AddressMode) (wr: AddressMode) : GpuSampler =
+        let key = sprintf "%A|%A|%A|%A|%A" minF magF ws wt wr
+        match samplerCache.TryGetValue key with
+        | true, s -> s
+        | _ ->
+            let s = device.CreateSampler {
+                AddressModeU = ws; AddressModeV = wt; AddressModeW = wr
+                MagFilter = magF; MinFilter = minF; MipmapFilter = minF
+                MaxAnisotropy = 1.0f; Compare = Option.None
+            }
+            samplerCache.[key] <- s
+            s
+
+    let getTargetAttachments (fboId: uint32) : (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32) option * (GpuTexture * GpuTextureView * TextureFormat) option =
+        if fboId = 0u then
+            Some (backColor, backColorView, RGBA8Unorm, uint32 backW, uint32 backH),
+            Some (backDepth, backDepthView, Depth32Float)
+        else
+            match framebuffers.TryGetValue fboId with
+            | false, _ -> Option.None, Option.None
+            | true, fb ->
+                let resolveColor = function
+                    | AttTexture tid ->
+                        match textures.TryGetValue tid with
+                        | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format, t.Width, t.Height)
+                        | _ -> Option.None
+                    | AttRenderbuffer rid ->
+                        match renderbuffers.TryGetValue rid with
+                        | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format, r.Width, r.Height)
+                        | _ -> Option.None
+                    | AttNone -> Option.None
+                let resolveDepth = function
+                    | AttTexture tid ->
+                        match textures.TryGetValue tid with
+                        | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format)
+                        | _ -> Option.None
+                    | AttRenderbuffer rid ->
+                        match renderbuffers.TryGetValue rid with
+                        | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format)
+                        | _ -> Option.None
+                    | AttNone -> Option.None
+                resolveColor fb.Color0, resolveDepth fb.Depth
+
+    let flushFences () =
+        for f in pendingFences do
+            device.WaitFence(f, UInt64.MaxValue) |> ignore
+        pendingFences.Clear()
+
+    let ensureClearExecuted () =
+        if pendingClearColor || pendingClearDepth then
+            match getTargetAttachments boundDrawFbo with
+            | Some (_, cView, _, _, _), depthOpt ->
+                let enc = device.CreateCommandEncoder()
+                let da =
+                    depthOpt |> Option.map (fun (_, dv, _) ->
+                        { View = dv
+                          DepthLoadOp = if pendingClearDepth then LoadOp.Clear else LoadOp.Load
+                          DepthStoreOp = StoreOp.Store
+                          DepthClearValue = clearDepthVal
+                          StencilLoadOp = LoadOp.Load
+                          StencilStoreOp = StoreOp.Discard
+                          StencilClearValue = clearStencilVal })
+                let pass = enc.BeginRenderPass {
+                    Label = "gles3_clear"
+                    ColorAttachments = [| {
+                        View = cView
+                        LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
+                        StoreOp = StoreOp.Store
+                        ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA }
+                    } |]
+                    DepthStencilAttachment = da
+                }
+                pass.End()
+                let f = device.Submit [| enc.Finish() |]
+                pendingFences.Add f
+            | _ -> ()
+            pendingClearColor <- false
+            pendingClearDepth <- false
+
+    let resolveBufferTarget (target: uint32) : uint32 =
+        match target with
+        | t when t = GL_ARRAY_BUFFER -> boundArrayBuffer
+        | t when t = GL_ELEMENT_ARRAY_BUFFER -> (getVao ()).ElementBufferId
+        | t when t = GL_UNIFORM_BUFFER -> boundUniformBuffer
+        | t when t = GL_COPY_READ_BUFFER -> boundCopyReadBuffer
+        | t when t = GL_COPY_WRITE_BUFFER -> boundCopyWriteBuffer
+        | t when t = GL_PIXEL_PACK_BUFFER -> boundPixelPackBuffer
+        | t when t = GL_PIXEL_UNPACK_BUFFER -> boundPixelUnpackBuffer
+        | _ -> 0u
+
+    // --- Public API ---
+
+    member _.Device = device
+    member _.Width = backW
+    member _.Height = backH
+
+    member _.Resize(w: int, h: int) =
+        let nw, nh = max 1 w, max 1 h
+        if nw <> backW || nh <> backH then
+            flushFences ()
+            device.DestroyTextureView backColorView
+            device.DestroyTexture backColor
+            device.DestroyTextureView backDepthView
+            device.DestroyTexture backDepth
+            initBackbuffer nw nh
+            vpX <- 0; vpY <- 0; vpW <- nw; vpH <- nh
+            scX <- 0; scY <- 0; scW <- nw; scH <- nh
+
+    member _.GetError() =
+        let e = lastError
+        lastError <- GL_NO_ERROR
+        e
+
+    member _.GetString(name: uint32) =
+        match name with
+        | n when n = GL_VENDOR -> "Rbt.Gpu"
+        | n when n = GL_RENDERER -> device.DeviceName
+        | n when n = GL_VERSION -> "OpenGL ES 3.0 (WebGL 2.0 Rbt.Gpu)"
+        | n when n = GL_SHADING_LANGUAGE_VERSION -> "OpenGL ES GLSL ES 3.00"
+        | _ -> ""
+
+    member _.GetParameterInt(name: uint32) =
+        match name with
+        | n when n = GL_MAX_TEXTURE_SIZE -> 8192
+        | n when n = GL_MAX_VERTEX_ATTRIBS -> 16
+        | n when n = GL_MAX_TEXTURE_IMAGE_UNITS -> 16
+        | n when n = GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS -> 32
+        | n when n = GL_MAX_UNIFORM_BUFFER_BINDINGS -> 32
+        | n when n = GL_CURRENT_PROGRAM -> int currentProgram
+        | n when n = GL_ARRAY_BUFFER_BINDING -> int boundArrayBuffer
+        | n when n = GL_ELEMENT_ARRAY_BUFFER_BINDING -> int (getVao ()).ElementBufferId
+        | n when n = GL_FRAMEBUFFER_BINDING -> int boundDrawFbo
+        | _ -> 0
+
+    // State
+    member _.Viewport(x: int, y: int, w: int, h: int) = vpX <- x; vpY <- y; vpW <- max 0 w; vpH <- max 0 h
+    member _.Scissor(x: int, y: int, w: int, h: int) = scX <- x; scY <- y; scW <- max 0 w; scH <- max 0 h
+    member _.ClearColor(r: float32, g: float32, b: float32, a: float32) = clearR <- r; clearG <- g; clearB <- b; clearA <- a
+    member _.ClearDepth(d: float32) = clearDepthVal <- Math.Clamp(d, 0.0f, 1.0f)
+    member _.ClearStencil(s: int) = clearStencilVal <- uint32 s
+    member _.DepthFunc(f: uint32) = depthFunc <- f
+    member _.DepthMask(flag: bool) = depthWriteEnabled <- flag
+    member _.ColorMask(r: bool, g: bool, b: bool, a: bool) =
+        let mutable m = ColorWriteMask.None
+        if r then m <- m ||| ColorWriteMask.Red
+        if g then m <- m ||| ColorWriteMask.Green
+        if b then m <- m ||| ColorWriteMask.Blue
+        if a then m <- m ||| ColorWriteMask.Alpha
+        colorMask <- m
+    member _.BlendFunc(src: uint32, dst: uint32) = blendSrcRgb <- src; blendDstRgb <- dst; blendSrcAlpha <- src; blendDstAlpha <- dst
+    member _.BlendFuncSeparate(sr: uint32, dr: uint32, sa: uint32, da: uint32) = blendSrcRgb <- sr; blendDstRgb <- dr; blendSrcAlpha <- sa; blendDstAlpha <- da
+    member _.BlendEquation(mode: uint32) = blendEqRgb <- mode; blendEqAlpha <- mode
+    member _.BlendEquationSeparate(mr: uint32, ma: uint32) = blendEqRgb <- mr; blendEqAlpha <- ma
+    member _.BlendColor(r: float32, g: float32, b: float32, a: float32) = blendConst <- { R = r; G = g; B = b; A = a }
+    member _.CullFace(mode: uint32) = cullFace <- mode
+    member _.FrontFace(mode: uint32) = frontFace <- mode
+    member _.PixelStorei(pname: uint32, param: int) =
+        if pname = GL_UNPACK_ALIGNMENT then unpackAlignment <- max 1 param
+        elif pname = GL_PACK_ALIGNMENT then packAlignment <- max 1 param
+        elif pname = GL_UNPACK_FLIP_Y_WEBGL then unpackFlipY <- param <> 0
+        elif pname = GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL then unpackPremul <- param <> 0
+
+    member _.Enable(cap: uint32) =
+        if cap = GL_DEPTH_TEST then depthTestEnabled <- true
+        elif cap = GL_BLEND then blendEnabled <- true
+        elif cap = GL_CULL_FACE then cullEnabled <- true
+        elif cap = GL_SCISSOR_TEST then scissorEnabled <- true
+
+    member _.Disable(cap: uint32) =
+        if cap = GL_DEPTH_TEST then depthTestEnabled <- false
+        elif cap = GL_BLEND then blendEnabled <- false
+        elif cap = GL_CULL_FACE then cullEnabled <- false
+        elif cap = GL_SCISSOR_TEST then scissorEnabled <- false
+
+    member _.Clear(mask: uint32) =
+        if (mask &&& GL_COLOR_BUFFER_BIT) <> 0u then pendingClearColor <- true
+        if (mask &&& GL_DEPTH_BUFFER_BIT) <> 0u then pendingClearDepth <- true
+
+    // Buffers
+    member _.CreateBuffer() =
+        let id = allocId ()
+        buffers.[id] <- { Gpu = Option.None; Size = 0UL; Data = [||] }
+        id
+
+    member _.DeleteBuffer(id: uint32) =
+        match buffers.TryGetValue id with
+        | true, b ->
+            buffers.Remove id |> ignore
+            b.Gpu |> Option.iter device.DestroyBuffer
+        | _ -> ()
+
+    member _.BindBuffer(target: uint32, id: uint32) =
+        match target with
+        | t when t = GL_ARRAY_BUFFER -> boundArrayBuffer <- id
+        | t when t = GL_ELEMENT_ARRAY_BUFFER -> (getVao ()).ElementBufferId <- id
+        | t when t = GL_UNIFORM_BUFFER -> boundUniformBuffer <- id
+        | t when t = GL_COPY_READ_BUFFER -> boundCopyReadBuffer <- id
+        | t when t = GL_COPY_WRITE_BUFFER -> boundCopyWriteBuffer <- id
+        | t when t = GL_PIXEL_PACK_BUFFER -> boundPixelPackBuffer <- id
+        | t when t = GL_PIXEL_UNPACK_BUFFER -> boundPixelUnpackBuffer <- id
+        | _ -> lastError <- GL_INVALID_ENUM
+
+    member _.BufferData(target: uint32, size: uint64, data: byte[] option, _usage: uint32) =
+        let bid = resolveBufferTarget target
+        match buffers.TryGetValue bid with
+        | false, _ -> lastError <- GL_INVALID_OPERATION
+        | true, b ->
+            let allocSz = max 16UL (if target = GL_UNIFORM_BUFFER then ((size + 15UL) / 16UL) * 16UL else size)
+            if b.Gpu.IsNone || b.Size < allocSz then
+                b.Gpu |> Option.iter device.DestroyBuffer
+                b.Gpu <- Some (device.CreateBuffer {
+                    Size = allocSz
+                    Usage = BufferUsage.Vertex ||| BufferUsage.Index ||| BufferUsage.Uniform ||| BufferUsage.CopyDst ||| BufferUsage.CopySrc
+                    Label = sprintf "gl_buf_%d" bid
+                })
+                b.Size <- allocSz
+            match data with
+            | Some bytes when bytes.Length > 0 ->
+                device.WriteBuffer(b.Gpu.Value, 0UL, bytes)
+                b.Data <- bytes
+            | _ -> ()
+
+    member _.BufferSubData(target: uint32, offset: uint64, data: byte[]) =
+        let bid = resolveBufferTarget target
+        match buffers.TryGetValue bid with
+        | true, b when b.Gpu.IsSome && data.Length > 0 ->
+            device.WriteBuffer(b.Gpu.Value, offset, data)
+        | _ -> lastError <- GL_INVALID_OPERATION
+
+    member _.BindBufferBase(target: uint32, index: uint32, bufId: uint32) =
+        if target = GL_UNIFORM_BUFFER && int index < uboSlots.Length then
+            boundUniformBuffer <- bufId
+            let sz = match buffers.TryGetValue bufId with true, b -> b.Size | _ -> 0UL
+            uboSlots.[int index] <- { BufferId = bufId; Offset = 0UL; Size = sz }
+
+    member _.BindBufferRange(target: uint32, index: uint32, bufId: uint32, offset: uint64, size: uint64) =
+        if target = GL_UNIFORM_BUFFER && int index < uboSlots.Length then
+            boundUniformBuffer <- bufId
+            uboSlots.[int index] <- { BufferId = bufId; Offset = offset; Size = size }
+
+    // VAOs
+    member _.CreateVertexArray() =
+        let id = allocId ()
+        vaos.[id] <- makeVao ()
+        id
+    member _.DeleteVertexArray(id: uint32) = vaos.Remove id |> ignore
+    member _.BindVertexArray(id: uint32) = boundVao <- id
+    member _.EnableVertexAttribArray(idx: uint32) =
+        if int idx < 16 then (getVao ()).Attribs.[int idx].Enabled <- true
+    member _.DisableVertexAttribArray(idx: uint32) =
+        if int idx < 16 then (getVao ()).Attribs.[int idx].Enabled <- false
+    member _.VertexAttribPointer(idx: uint32, size: int, glType: uint32, normalized: bool, stride: int, offset: uint64) =
+        if int idx < 16 then
+            let a = (getVao ()).Attribs.[int idx]
+            a.Size <- size; a.GlType <- glType; a.Normalized <- normalized; a.IsInteger <- false
+            a.Stride <- stride; a.Offset <- offset; a.BufferId <- boundArrayBuffer
+    member _.VertexAttribIPointer(idx: uint32, size: int, glType: uint32, stride: int, offset: uint64) =
+        if int idx < 16 then
+            let a = (getVao ()).Attribs.[int idx]
+            a.Size <- size; a.GlType <- glType; a.Normalized <- false; a.IsInteger <- true
+            a.Stride <- stride; a.Offset <- offset; a.BufferId <- boundArrayBuffer
+    member _.VertexAttribDivisor(idx: uint32, divisor: uint32) =
+        if int idx < 16 then (getVao ()).Attribs.[int idx].Divisor <- divisor
+
+    // Textures & Samplers
+    member _.ActiveTexture(unit: uint32) =
+        let idx = int (unit - GL_TEXTURE0)
+        if idx >= 0 && idx < texUnits.Length then activeTexUnit <- idx
+
+    member _.CreateTexture() =
+        let id = allocId ()
+        textures.[id] <- {
+            Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; Format = RGBA8Unorm
+            MinFilter = FilterMode.Nearest; MagFilter = FilterMode.Nearest
+            WrapS = AddressMode.Repeat; WrapT = AddressMode.Repeat; WrapR = AddressMode.Repeat
+            MipLevels = 1u
+        }
+        id
+
+    member _.DeleteTexture(id: uint32) =
+        match textures.TryGetValue id with
+        | true, t ->
+            textures.Remove id |> ignore
+            t.View |> Option.iter device.DestroyTextureView
+            t.Gpu |> Option.iter device.DestroyTexture
+        | _ -> ()
+
+    member _.BindTexture(_target: uint32, id: uint32) =
+        texUnits.[activeTexUnit] <- id
+
+    member _.TexParameteri(_target: uint32, pname: uint32, param: uint32) =
+        let tid = texUnits.[activeTexUnit]
+        match textures.TryGetValue tid with
+        | false, _ -> ()
+        | true, t ->
+            if pname = GL_TEXTURE_MIN_FILTER then t.MinFilter <- mapFilter param
+            elif pname = GL_TEXTURE_MAG_FILTER then t.MagFilter <- mapFilter param
+            elif pname = GL_TEXTURE_WRAP_S then t.WrapS <- mapWrap param
+            elif pname = GL_TEXTURE_WRAP_T then t.WrapT <- mapWrap param
+            elif pname = GL_TEXTURE_WRAP_R then t.WrapR <- mapWrap param
+
+    member _.TexImage2D(_target: uint32, level: int, internalFmt: uint32, width: int, height: int, format: uint32, glType: uint32, pixels: byte[] option) =
+        if level > 0 then () else
+        let tid = texUnits.[activeTexUnit]
+        match textures.TryGetValue tid with
+        | false, _ -> lastError <- GL_INVALID_OPERATION
+        | true, t ->
+            let fmt = mapGlFormat internalFmt format glType
+            let w, h = uint32 (max 1 width), uint32 (max 1 height)
+            if t.Gpu.IsNone || t.Width <> w || t.Height <> h || t.Format <> fmt then
+                t.View |> Option.iter device.DestroyTextureView
+                t.Gpu |> Option.iter device.DestroyTexture
+                let gpu = device.CreateTexture {
+                    Width = w; Height = h; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+                    Dimension = TextureDimension.D2; Format = fmt
+                    Usage = TextureUsage.TextureBinding ||| TextureUsage.RenderAttachment ||| TextureUsage.CopyDst ||| TextureUsage.CopySrc
+                    Label = sprintf "gl_tex_%d" tid
+                }
+                t.Gpu <- Some gpu
+                t.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }))
+                t.Width <- w; t.Height <- h; t.Format <- fmt
+            match pixels with
+            | Some raw when raw.Length > 0 && not (isDepthTexFormat fmt) ->
+                let rgba = convertPixelsToRgba8 width height format glType unpackAlignment unpackFlipY raw
+                device.WriteTexture(t.Gpu.Value, rgba, uint32 (width * 4), w, h)
+            | _ -> ()
+
+    member this.TexSubImage2D(target: uint32, level: int, xoff: int, yoff: int, w: int, h: int, format: uint32, glType: uint32, pixels: byte[]) =
+        if level > 0 || pixels.Length = 0 then () else
+        let tid = texUnits.[activeTexUnit]
+        match textures.TryGetValue tid with
+        | true, t when t.Gpu.IsSome && xoff = 0 && yoff = 0 && uint32 w = t.Width && uint32 h = t.Height ->
+            let rgba = convertPixelsToRgba8 w h format glType unpackAlignment unpackFlipY pixels
+            device.WriteTexture(t.Gpu.Value, rgba, uint32 (w * 4), t.Width, t.Height)
+        | true, t when t.Gpu.IsSome ->
+            // Stage sub-rect via CopyBufferToTexture
+            let rgba = convertPixelsToRgba8 w h format glType unpackAlignment unpackFlipY pixels
+            let staging = device.CreateBuffer { Size = uint64 rgba.Length; Usage = BufferUsage.CopySrc ||| BufferUsage.CopyDst; Label = "tex_sub" }
+            device.WriteBuffer(staging, 0UL, rgba)
+            let enc = device.CreateCommandEncoder()
+            enc.CopyBufferToTexture(staging, 0UL, uint32 (w * 4), t.Gpu.Value, uint32 xoff, uint32 yoff, uint32 w, uint32 h)
+            let f = device.Submit [| enc.Finish() |]
+            device.WaitFence(f, UInt64.MaxValue) |> ignore
+            device.DestroyBuffer staging
+        | _ -> ()
+
+    member _.GenerateMipmap(_target: uint32) = ()
+
+    member _.CreateSampler() =
+        let id = allocId ()
+        samplers.[id] <- {
+            Gpu = Option.None; MinFilter = FilterMode.Nearest; MagFilter = FilterMode.Nearest
+            WrapS = AddressMode.ClampToEdge; WrapT = AddressMode.ClampToEdge; WrapR = AddressMode.ClampToEdge
+            Dirty = true
+        }
+        id
+    member _.DeleteSampler(id: uint32) = samplers.Remove id |> ignore
+    member _.BindSampler(unit: uint32, id: uint32) =
+        if int unit < samplerUnits.Length then samplerUnits.[int unit] <- id
+    member _.SamplerParameteri(id: uint32, pname: uint32, param: uint32) =
+        match samplers.TryGetValue id with
+        | false, _ -> ()
+        | true, s ->
+            if pname = GL_TEXTURE_MIN_FILTER then s.MinFilter <- mapFilter param
+            elif pname = GL_TEXTURE_MAG_FILTER then s.MagFilter <- mapFilter param
+            elif pname = GL_TEXTURE_WRAP_S then s.WrapS <- mapWrap param
+            elif pname = GL_TEXTURE_WRAP_T then s.WrapT <- mapWrap param
+            elif pname = GL_TEXTURE_WRAP_R then s.WrapR <- mapWrap param
+            s.Dirty <- true
+
+    // Framebuffers & Renderbuffers
+    member _.CreateFramebuffer() =
+        let id = allocId ()
+        framebuffers.[id] <- { Color0 = AttNone; Depth = AttNone; Stencil = AttNone }
+        id
+    member _.DeleteFramebuffer(id: uint32) = framebuffers.Remove id |> ignore
+    member _.BindFramebuffer(target: uint32, id: uint32) =
+        if target = GL_FRAMEBUFFER || target = GL_DRAW_FRAMEBUFFER then
+            if id <> boundDrawFbo then
+                ensureClearExecuted ()
+            boundDrawFbo <- id
+        if target = GL_FRAMEBUFFER || target = GL_READ_FRAMEBUFFER then boundReadFbo <- id
+    member _.FramebufferTexture2D(_target: uint32, attachment: uint32, _texTarget: uint32, texId: uint32, _level: int) =
+        match framebuffers.TryGetValue boundDrawFbo with
+        | false, _ -> lastError <- GL_INVALID_OPERATION
+        | true, fb ->
+            let att = if texId = 0u then AttNone else AttTexture texId
+            if attachment = GL_COLOR_ATTACHMENT0 then fb.Color0 <- att
+            elif attachment = GL_DEPTH_ATTACHMENT then fb.Depth <- att
+            elif attachment = GL_DEPTH_STENCIL_ATTACHMENT then fb.Depth <- att; fb.Stencil <- att
+    member _.CreateRenderbuffer() =
+        let id = allocId ()
+        renderbuffers.[id] <- { Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; Format = RGBA8Unorm }
+        id
+    member _.DeleteRenderbuffer(id: uint32) =
+        match renderbuffers.TryGetValue id with
+        | true, r ->
+            renderbuffers.Remove id |> ignore
+            r.View |> Option.iter device.DestroyTextureView
+            r.Gpu |> Option.iter device.DestroyTexture
+        | _ -> ()
+    member _.BindRenderbuffer(_target: uint32, id: uint32) = boundRenderbuffer <- id
+    member _.RenderbufferStorage(_target: uint32, internalFmt: uint32, w: int, h: int) =
+        match renderbuffers.TryGetValue boundRenderbuffer with
+        | false, _ -> lastError <- GL_INVALID_OPERATION
+        | true, r ->
+            r.View |> Option.iter device.DestroyTextureView
+            r.Gpu |> Option.iter device.DestroyTexture
+            let fmt = mapGlFormat internalFmt GL_RGBA GL_UNSIGNED_BYTE
+            let gpu = device.CreateTexture {
+                Width = uint32 (max 1 w); Height = uint32 (max 1 h); DepthOrArrayLayers = 1u; MipLevelCount = 1u
+                Dimension = TextureDimension.D2; Format = fmt
+                Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+                Label = sprintf "gl_rb_%d" boundRenderbuffer
+            }
+            r.Gpu <- Some gpu
+            r.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }))
+            r.Width <- uint32 (max 1 w); r.Height <- uint32 (max 1 h); r.Format <- fmt
+    member _.FramebufferRenderbuffer(_target: uint32, attachment: uint32, _rbTarget: uint32, rbId: uint32) =
+        match framebuffers.TryGetValue boundDrawFbo with
+        | false, _ -> ()
+        | true, fb ->
+            let att = if rbId = 0u then AttNone else AttRenderbuffer rbId
+            if attachment = GL_COLOR_ATTACHMENT0 then fb.Color0 <- att
+            elif attachment = GL_DEPTH_ATTACHMENT then fb.Depth <- att
+            elif attachment = GL_DEPTH_STENCIL_ATTACHMENT then fb.Depth <- att; fb.Stencil <- att
+    member _.CheckFramebufferStatus(_target: uint32) = GL_FRAMEBUFFER_COMPLETE
+
+    // Shaders & Programs
+    member _.CreateShader(shaderType: uint32) =
+        let st = if shaderType = GL_VERTEX_SHADER then Stage.Vertex else Stage.Fragment
+        let id = allocId ()
+        shaders.[id] <- { Stage = st; Source = ""; Compiled = false; InfoLog = "" }
+        id
+    member _.DeleteShader(id: uint32) = shaders.Remove id |> ignore
+    member _.ShaderSource(id: uint32, src: string) =
+        match shaders.TryGetValue id with
+        | true, s -> s.Source <- src
+        | _ -> ()
+    member _.CompileShader(id: uint32) =
+        match shaders.TryGetValue id with
+        | false, _ -> ()
+        | true, s ->
+            match Gpu.Glsl.compile (Gpu.Glsl.defaultOptions s.Stage) s.Source with
+            | Ok _ -> s.Compiled <- true; s.InfoLog <- ""
+            | Error e -> s.Compiled <- false; s.InfoLog <- e
+    member _.GetShaderCompileStatus(id: uint32) =
+        match shaders.TryGetValue id with true, s -> s.Compiled | _ -> false
+    member _.GetShaderInfoLog(id: uint32) =
+        match shaders.TryGetValue id with true, s -> s.InfoLog | _ -> ""
+
+    member _.CreateProgram() =
+        let id = allocId ()
+        programs.[id] <- {
+            VsId = 0u; FsId = 0u; ExplicitAttribs = Dictionary(); Linked = false; InfoLog = ""
+            VsModule = Option.None; FsModule = Option.None; VsCompiled = Option.None; FsCompiled = Option.None
+            BindGroupLayout = Option.None; VsUboData = [||]; FsUboData = [||]
+            VsUboBuf = Option.None; FsUboBuf = Option.None
+            SamplerUnits = Dictionary(); Uniforms = List(); UniformLocMap = Dictionary()
+            AttribLocMap = Dictionary(); UniformBlocks = List(); PipeCache = Dictionary()
+        }
+        id
+    member _.DeleteProgram(id: uint32) =
+        match programs.TryGetValue id with
+        | true, p ->
+            programs.Remove id |> ignore
+            for kv in p.PipeCache do device.DestroyRenderPipeline kv.Value
+            p.VsModule |> Option.iter device.DestroyShaderModule
+            p.FsModule |> Option.iter device.DestroyShaderModule
+            p.BindGroupLayout |> Option.iter device.DestroyBindGroupLayout
+            p.VsUboBuf |> Option.iter device.DestroyBuffer
+            p.FsUboBuf |> Option.iter device.DestroyBuffer
+        | _ -> ()
+    member _.AttachShader(progId: uint32, shaderId: uint32) =
+        match programs.TryGetValue progId, shaders.TryGetValue shaderId with
+        | (true, p), (true, s) ->
+            match s.Stage with Stage.Vertex -> p.VsId <- shaderId | _ -> p.FsId <- shaderId
+        | _ -> ()
+    member _.BindAttribLocation(progId: uint32, index: uint32, name: string) =
+        match programs.TryGetValue progId with
+        | true, p -> p.ExplicitAttribs.[name] <- int index
+        | _ -> ()
+
+    member _.LinkProgram(progId: uint32) =
+        match programs.TryGetValue progId with
+        | false, _ -> ()
+        | true, p ->
+            match shaders.TryGetValue p.VsId, shaders.TryGetValue p.FsId with
+            | (true, vs), (true, fs) ->
+                // First pass to discover varying names and match locations
+                let explicitAttribs = p.ExplicitAttribs |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+                let vsPre = Gpu.Glsl.compile { Gpu.Glsl.defaultOptions Stage.Vertex with ExplicitAttribLocations = explicitAttribs } vs.Source
+                match vsPre with
+                | Error e -> p.Linked <- false; p.InfoLog <- "VS: " + e
+                | Ok vs0 ->
+                let varyingMap = vs0.Outputs |> List.mapi (fun i o -> o.Name, i) |> Map.ofList
+                let vsOpts = {
+                    Stage = Stage.Vertex
+                    ExplicitAttribLocations = explicitAttribs
+                    VaryingLocations = varyingMap
+                    DefaultUboBinding = 0
+                    FirstTextureBinding = 2
+                    FirstNamedUboBinding = 16
+                }
+                match Gpu.Glsl.compile vsOpts vs.Source with
+                | Error e -> p.Linked <- false; p.InfoLog <- "VS: " + e
+                | Ok vsComp ->
+                let fsOpts = {
+                    Stage = Stage.Fragment
+                    ExplicitAttribLocations = Map.empty
+                    VaryingLocations = varyingMap
+                    DefaultUboBinding = 1
+                    FirstTextureBinding = 2 + vsComp.Samplers.Length
+                    FirstNamedUboBinding = 16 + vsComp.UniformBlocks.Length
+                }
+                match Gpu.Glsl.compile fsOpts fs.Source with
+                | Error e -> p.Linked <- false; p.InfoLog <- "FS: " + e
+                | Ok fsComp ->
+                let remapGlDepthToVulkan (k: Kernel) : Kernel =
+                    // OpenGL NDC z is [-w, w]; Vulkan NDC z is [0, w].
+                    // Rewrite StoreBuiltin(Position, p) -> p' with z' = (p.z + p.w) * 0.5.
+                    let mutable nextId = k.NextId
+                    let fresh () = let id = nextId in nextId <- nextId + 1; id
+                    let rec rwBlock (blk: Block) : Block =
+                        let out = List<Instr>()
+                        for ins in blk.Instrs do
+                            match ins with
+                            | Instr.StoreBuiltin(Builtin.Position, p) ->
+                                let x = fresh () in out.Add(Instr.Extract(x, Scalar F32, p, 0))
+                                let y = fresh () in out.Add(Instr.Extract(y, Scalar F32, p, 1))
+                                let z = fresh () in out.Add(Instr.Extract(z, Scalar F32, p, 2))
+                                let w = fresh () in out.Add(Instr.Extract(w, Scalar F32, p, 3))
+                                let zw = fresh () in out.Add(Instr.Bin(zw, Scalar F32, BinOp.Add, z, w))
+                                let half = fresh () in out.Add(Instr.Const(half, Scalar F32, CF32 0.5f))
+                                let zn = fresh () in out.Add(Instr.Bin(zn, Scalar F32, BinOp.Mul, zw, half))
+                                let p2 = fresh () in out.Add(Instr.Compose(p2, Vec(F32, 4), [ x; y; zn; w ]))
+                                out.Add(Instr.StoreBuiltin(Builtin.Position, p2))
+                            | Instr.If(c, t, e) -> out.Add(Instr.If(c, rwBlock t, rwBlock e))
+                            | Instr.Loop body -> out.Add(Instr.Loop(rwBlock body))
+                            | other -> out.Add other
+                        { Instrs = List.ofSeq out }
+                    { k with Body = rwBlock k.Body; NextId = nextId }
+
+                match device.CreateShaderModule { Source = IrKernel (remapGlDepthToVulkan vsComp.Kernel); Label = "vs" },
+                      device.CreateShaderModule { Source = IrKernel fsComp.Kernel; Label = "fs" } with
+                | Error e, _ | _, Error e -> p.Linked <- false; p.InfoLog <- e
+                | Ok vsMod, Ok fsMod ->
+                    p.VsModule <- Some vsMod
+                    p.FsModule <- Some fsMod
+                    p.VsCompiled <- Some vsComp
+                    p.FsCompiled <- Some fsComp
+                    p.Uniforms.Clear(); p.UniformLocMap.Clear(); p.AttribLocMap.Clear(); p.UniformBlocks.Clear(); p.SamplerUnits.Clear()
+                    for a in vsComp.Inputs do p.AttribLocMap.[a.Name] <- a.Location
+
+                    // Build bind group layout entries
+                    let bglEntries = List<BindGroupLayoutEntry>()
+                    if vsComp.DefaultUboBytes > 0 then
+                        p.VsUboData <- Array.zeroCreate<byte> vsComp.DefaultUboBytes
+                        p.VsUboBuf <- Some (device.CreateBuffer { Size = uint64 vsComp.DefaultUboBytes; Usage = BufferUsage.Uniform ||| BufferUsage.CopyDst; Label = "vs_ubo" })
+                        bglEntries.Add { Binding = 0u; Visibility = ShaderStage.Vertex; Type = BindingType.UniformBuffer }
+                    if fsComp.DefaultUboBytes > 0 then
+                        p.FsUboData <- Array.zeroCreate<byte> fsComp.DefaultUboBytes
+                        p.FsUboBuf <- Some (device.CreateBuffer { Size = uint64 fsComp.DefaultUboBytes; Usage = BufferUsage.Uniform ||| BufferUsage.CopyDst; Label = "fs_ubo" })
+                        bglEntries.Add { Binding = 1u; Visibility = ShaderStage.Fragment; Type = BindingType.UniformBuffer }
+                    for (_, tb) in vsComp.Samplers do
+                        p.SamplerUnits.[tb] <- 0
+                        bglEntries.Add { Binding = uint32 tb; Visibility = ShaderStage.Vertex; Type = BindingType.CombinedImageSampler }
+                    for (_, tb) in fsComp.Samplers do
+                        p.SamplerUnits.[tb] <- 0
+                        bglEntries.Add { Binding = uint32 tb; Visibility = ShaderStage.Fragment; Type = BindingType.CombinedImageSampler }
+                    for ub in vsComp.UniformBlocks do
+                        p.UniformBlocks.Add { Name = ub.Name; DefaultBinding = ub.Binding; AssignedSlot = p.UniformBlocks.Count; ByteSize = ub.ByteSize; Members = ub.Members }
+                        bglEntries.Add { Binding = uint32 ub.Binding; Visibility = ShaderStage.Vertex; Type = BindingType.UniformBuffer }
+                    for ub in fsComp.UniformBlocks do
+                        p.UniformBlocks.Add { Name = ub.Name; DefaultBinding = ub.Binding; AssignedSlot = p.UniformBlocks.Count; ByteSize = ub.ByteSize; Members = ub.Members }
+                        bglEntries.Add { Binding = uint32 ub.Binding; Visibility = ShaderStage.Fragment; Type = BindingType.UniformBuffer }
+
+                    p.BindGroupLayout <- Some (device.CreateBindGroupLayout { Entries = bglEntries.ToArray(); Label = sprintf "gl_prog_%d" progId })
+
+                    // Merge uniforms by name
+                    let mergeUni (isFrag: bool) (u: ActiveUniform) =
+                        if u.BlockIndex >= 0 then () else
+                        match p.UniformLocMap.TryGetValue u.Name with
+                        | true, idx ->
+                            let prev = p.Uniforms.[idx]
+                            p.Uniforms.[idx] <- {
+                                prev with
+                                    SamplerBindings = if u.TextureBinding >= 0 then u.TextureBinding :: prev.SamplerBindings else prev.SamplerBindings
+                                    Targets = if u.TextureBinding < 0 then { IsFragment = isFrag; ByteOffset = u.ByteOffset; ByteSize = u.ByteSize; GlslTy = u.GlslTy; ArrayLen = u.ArrayLength } :: prev.Targets else prev.Targets
+                            }
+                        | _ ->
+                            let idx = p.Uniforms.Count
+                            p.UniformLocMap.[u.Name] <- idx
+                            p.Uniforms.Add {
+                                Name = u.Name
+                                GlslTy = u.GlslTy
+                                IsSampler = u.TextureBinding >= 0
+                                SamplerBindings = if u.TextureBinding >= 0 then [ u.TextureBinding ] else []
+                                Targets = if u.TextureBinding < 0 then [ { IsFragment = isFrag; ByteOffset = u.ByteOffset; ByteSize = u.ByteSize; GlslTy = u.GlslTy; ArrayLen = u.ArrayLength } ] else []
+                            }
+                    for u in vsComp.Uniforms do mergeUni false u
+                    for u in fsComp.Uniforms do mergeUni true u
+
+                    p.Linked <- true
+                    p.InfoLog <- ""
+            | _ -> p.Linked <- false; p.InfoLog <- "missing vertex or fragment shader"
+
+    member _.GetProgramLinkStatus(id: uint32) = match programs.TryGetValue id with true, p -> p.Linked | _ -> false
+    member _.GetProgramInfoLog(id: uint32) = match programs.TryGetValue id with true, p -> p.InfoLog | _ -> ""
+    member _.UseProgram(id: uint32) = currentProgram <- id
+    member _.GetAttribLocation(progId: uint32, name: string) =
+        match programs.TryGetValue progId with
+        | true, p -> match p.AttribLocMap.TryGetValue name with true, l -> l | _ -> -1
+        | _ -> -1
+    member _.GetUniformLocation(progId: uint32, name: string) =
+        match programs.TryGetValue progId with
+        | true, p -> match p.UniformLocMap.TryGetValue name with true, l -> l | _ -> -1
+        | _ -> -1
+    member _.GetUniformBlockIndex(progId: uint32, name: string) =
+        match programs.TryGetValue progId with
+        | true, p ->
+            match p.UniformBlocks |> Seq.tryFindIndex (fun b -> b.Name = name) with
+            | Some i -> uint32 i
+            | Option.None -> GL_INVALID_INDEX
+        | _ -> GL_INVALID_INDEX
+    member _.UniformBlockBinding(progId: uint32, blockIdx: uint32, slot: uint32) =
+        match programs.TryGetValue progId with
+        | true, p ->
+            for i in 0 .. p.UniformBlocks.Count - 1 do
+                if uint32 i = blockIdx || (int blockIdx < p.UniformBlocks.Count && p.UniformBlocks.[i].Name = p.UniformBlocks.[int blockIdx].Name) then
+                    p.UniformBlocks.[i].AssignedSlot <- int slot
+        | _ -> ()
+
+    // Uniform setters
+    member private _.WriteUniformBytes(loc: int, data: byte[]) =
+        match programs.TryGetValue currentProgram with
+        | true, p when loc >= 0 && loc < p.Uniforms.Count ->
+            let u = p.Uniforms.[loc]
+            for t in u.Targets do
+                let dst = if t.IsFragment then p.FsUboData else p.VsUboData
+                let n = min data.Length (min t.ByteSize (dst.Length - t.ByteOffset))
+                if n > 0 && t.ByteOffset >= 0 then
+                    Buffer.BlockCopy(data, 0, dst, t.ByteOffset, n)
+        | _ -> ()
+
+    member this.Uniform1f(loc: int, x: float32) = this.WriteUniformBytes(loc, BitConverter.GetBytes x)
+    member this.Uniform2f(loc: int, x: float32, y: float32) =
+        let bs = Array.zeroCreate<byte> 8
+        Buffer.BlockCopy([| x; y |], 0, bs, 0, 8)
+        this.WriteUniformBytes(loc, bs)
+    member this.Uniform3f(loc: int, x: float32, y: float32, z: float32) =
+        let bs = Array.zeroCreate<byte> 12
+        Buffer.BlockCopy([| x; y; z |], 0, bs, 0, 12)
+        this.WriteUniformBytes(loc, bs)
+    member this.Uniform4f(loc: int, x: float32, y: float32, z: float32, w: float32) =
+        let bs = Array.zeroCreate<byte> 16
+        Buffer.BlockCopy([| x; y; z; w |], 0, bs, 0, 16)
+        this.WriteUniformBytes(loc, bs)
+    member this.Uniform1fv(loc: int, values: float32[]) =
+        let bs = Array.zeroCreate<byte> (values.Length * 4)
+        Buffer.BlockCopy(values, 0, bs, 0, bs.Length)
+        this.WriteUniformBytes(loc, bs)
+    member this.Uniform4fv(loc: int, values: float32[]) = this.Uniform1fv(loc, values)
+    member this.Uniform1i(loc: int, x: int) =
+        match programs.TryGetValue currentProgram with
+        | true, p when loc >= 0 && loc < p.Uniforms.Count ->
+            let u = p.Uniforms.[loc]
+            if u.IsSampler then
+                for b in u.SamplerBindings do p.SamplerUnits.[b] <- x
+            else
+                this.WriteUniformBytes(loc, BitConverter.GetBytes x)
+        | _ -> ()
+    member this.UniformMatrix4fv(loc: int, transpose: bool, values: float32[]) =
+        if values.Length >= 16 then
+            let m = Array.zeroCreate<float32> 16
+            if transpose then
+                for c in 0 .. 3 do
+                    for r in 0 .. 3 do
+                        m.[c * 4 + r] <- values.[r * 4 + c]
+            else
+                Array.blit values 0 m 0 16
+            let bs = Array.zeroCreate<byte> 64
+            Buffer.BlockCopy(m, 0, bs, 0, 64)
+            this.WriteUniformBytes(loc, bs)
+    member this.UniformMatrix3fv(loc: int, transpose: bool, values: float32[]) =
+        if values.Length >= 9 then
+            let bs = Array.zeroCreate<byte> 48
+            for c in 0 .. 2 do
+                for r in 0 .. 2 do
+                    let v = if transpose then values.[r * 3 + c] else values.[c * 3 + r]
+                    Buffer.BlockCopy(BitConverter.GetBytes v, 0, bs, c * 16 + r * 4, 4)
+            this.WriteUniformBytes(loc, bs)
+    member this.UniformMatrix2fv(loc: int, transpose: bool, values: float32[]) =
+        if values.Length >= 4 then
+            let bs = Array.zeroCreate<byte> 32
+            for c in 0 .. 1 do
+                for r in 0 .. 1 do
+                    let v = if transpose then values.[r * 2 + c] else values.[c * 2 + r]
+                    Buffer.BlockCopy(BitConverter.GetBytes v, 0, bs, c * 16 + r * 4, 4)
+            this.WriteUniformBytes(loc, bs)
+
+    // Draws
+    member private _.ExecuteDraw(mode: uint32, firstVert: int, count: int, instCount: int, isIndexed: bool, indexType: uint32, indexOffset: uint64) =
+        if count <= 0 || instCount <= 0 then () else
+        match programs.TryGetValue currentProgram with
+        | false, _ -> ()
+        | true, p when not p.Linked || p.VsModule.IsNone || p.FsModule.IsNone || p.BindGroupLayout.IsNone -> ()
+        | true, p ->
+        match getTargetAttachments boundDrawFbo with
+        | Option.None, _ -> lastError <- GL_INVALID_FRAMEBUFFER_OPERATION
+        | Some (cTex, cView, cFmt, rtW, rtH), depthOpt ->
+            let vao = getVao ()
+            let vsComp = p.VsCompiled.Value
+            let fsComp = p.FsCompiled.Value
+
+            // Build vertex buffer layouts matching VS input locations
+            let vbLayouts = List<VertexBufferLayout>()
+            let vbBinds = List<uint32 * GpuBuffer * uint64>()
+            let layoutKey = System.Text.StringBuilder()
+            for inp in vsComp.Inputs do
+                if inp.Location >= 0 && inp.Location < 16 then
+                    let a = vao.Attribs.[inp.Location]
+                    if a.Enabled then
+                        match buffers.TryGetValue a.BufferId with
+                        | true, bo when bo.Gpu.IsSome ->
+                            let slot = uint32 vbLayouts.Count
+                            let vFmt, tight = mapVertexFormat a.Size a.GlType a.Normalized
+                            let stride = if a.Stride > 0 then uint64 a.Stride else uint64 tight
+                            let step = if a.Divisor > 0u then VertexStepMode.Instance else VertexStepMode.Vertex
+                            vbLayouts.Add {
+                                ArrayStride = stride; StepMode = step
+                                Attributes = [| { Format = vFmt; Offset = a.Offset; ShaderLocation = uint32 inp.Location } |]
+                            }
+                            vbBinds.Add(slot, bo.Gpu.Value, 0UL)
+                            layoutKey.Append(sprintf "%d:%A:%d:%A|" inp.Location vFmt stride step) |> ignore
+                        | _ -> ()
+
+            // Build pipeline cache key
+            let topo = mapTopology mode
+            let hasDepth = depthOpt.IsSome
+            let depthFmt = match depthOpt with Some (_, _, f) -> f | Option.None -> Depth32Float
+            // Invert winding because render targets use bottom-up GL coordinates!
+            let ff = if frontFace = GL_CCW then FrontFace.CW else FrontFace.CCW
+            let cull =
+                if not cullEnabled then CullMode.None
+                elif cullFace = GL_FRONT then CullMode.Front
+                else CullMode.Back
+            let pipeKey =
+                sprintf "%s|%A|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d"
+                    (layoutKey.ToString()) cFmt hasDepth depthFmt topo ff cull
+                    depthTestEnabled depthWriteEnabled depthFunc blendEnabled
+                    blendSrcRgb blendDstRgb blendSrcAlpha blendDstAlpha blendEqRgb blendEqAlpha (int colorMask)
+
+            let pipeOpt =
+                match p.PipeCache.TryGetValue pipeKey with
+                | true, cached -> Some cached
+                | _ ->
+                    let blend =
+                        if blendEnabled then
+                            Some {
+                                Color = { SrcFactor = mapBlendFactor blendSrcRgb; DstFactor = mapBlendFactor blendDstRgb; Operation = mapBlendOp blendEqRgb }
+                                Alpha = { SrcFactor = mapBlendFactor blendSrcAlpha; DstFactor = mapBlendFactor blendDstAlpha; Operation = mapBlendOp blendEqAlpha }
+                            }
+                        else Option.None
+                    let ds =
+                        if hasDepth then
+                            Some {
+                                Format = depthFmt
+                                DepthWriteEnabled = depthTestEnabled && depthWriteEnabled
+                                DepthCompare = if depthTestEnabled then mapCompare depthFunc else CompareFunction.Always
+                            }
+                        else Option.None
+                    match device.CreateRenderPipeline {
+                        Label = sprintf "gl_pipe_%d" currentProgram
+                        BindGroupLayouts = [| p.BindGroupLayout.Value |]
+                        VertexShader = p.VsModule.Value; VertexEntryPoint = "main"
+                        FragmentShader = Some p.FsModule.Value; FragmentEntryPoint = "main"
+                        VertexBuffers = vbLayouts.ToArray()
+                        Targets = [| { Format = cFmt; Blend = blend; WriteMask = colorMask } |]
+                        Primitive = { Topology = topo; FrontFace = ff; CullMode = cull }
+                        DepthStencil = ds
+                    } with
+                    | Ok rp -> p.PipeCache.[pipeKey] <- rp; Some rp
+                    | Error e -> p.InfoLog <- e; Option.None
+
+            match pipeOpt with
+            | Option.None -> ()
+            | Some pipe ->
+            // Flush pending UBO writes before uploading next frame's UBOs
+            if p.VsUboBuf.IsSome || p.FsUboBuf.IsSome then flushFences ()
+            match p.VsUboBuf with Some b -> device.WriteBuffer(b, 0UL, p.VsUboData) | _ -> ()
+            match p.FsUboBuf with Some b -> device.WriteBuffer(b, 0UL, p.FsUboData) | _ -> ()
+
+            // Build bind group
+            let bgEntries = List<BindGroupEntry>()
+            let sampledTexs = List<GpuTexture>()
+            match p.VsUboBuf with
+            | Some b -> bgEntries.Add { Binding = 0u; Resource = BufferBinding(b, 0UL, uint64 p.VsUboData.Length) }
+            | _ -> ()
+            match p.FsUboBuf with
+            | Some b -> bgEntries.Add { Binding = 1u; Resource = BufferBinding(b, 0UL, uint64 p.FsUboData.Length) }
+            | _ -> ()
+            for kv in p.SamplerUnits do
+                let unit = kv.Value
+                let texId = if unit >= 0 && unit < texUnits.Length then texUnits.[unit] else 0u
+                let tView, tObjOpt =
+                    match textures.TryGetValue texId with
+                    | true, t when t.View.IsSome && t.Gpu.IsSome ->
+                        sampledTexs.Add t.Gpu.Value
+                        t.View.Value, Some t
+                    | _ ->
+                        sampledTexs.Add fallbackTex
+                        fallbackView, Option.None
+                let sampId = if unit >= 0 && unit < samplerUnits.Length then samplerUnits.[unit] else 0u
+                let samp =
+                    match samplers.TryGetValue sampId with
+                    | true, s -> getOrCreateSampler s.MinFilter s.MagFilter s.WrapS s.WrapT s.WrapR
+                    | _ ->
+                        match tObjOpt with
+                        | Some t -> getOrCreateSampler t.MinFilter t.MagFilter t.WrapS t.WrapT t.WrapR
+                        | _ -> fallbackSampler
+                bgEntries.Add { Binding = uint32 kv.Key; Resource = CombinedImageSamplerBinding(tView, samp) }
+            for ub in p.UniformBlocks do
+                let slot = uboSlots.[ub.AssignedSlot]
+                match buffers.TryGetValue slot.BufferId with
+                | true, bo when bo.Gpu.IsSome ->
+                    let rng = if slot.Size > 0UL then slot.Size else bo.Size
+                    bgEntries.Add { Binding = uint32 ub.DefaultBinding; Resource = BufferBinding(bo.Gpu.Value, slot.Offset, rng) }
+                | _ -> ()
+
+            let bg = device.CreateBindGroup { Layout = p.BindGroupLayout.Value; Entries = bgEntries.ToArray(); Label = "gl_draw_bg" }
+
+            let enc = device.CreateCommandEncoder()
+            for st in sampledTexs do
+                enc.PrepareSampledTexture st
+
+            let da =
+                depthOpt |> Option.map (fun (_, dv, _) ->
+                    { View = dv
+                      DepthLoadOp = if pendingClearDepth then LoadOp.Clear else LoadOp.Load
+                      DepthStoreOp = StoreOp.Store
+                      DepthClearValue = clearDepthVal
+                      StencilLoadOp = LoadOp.Load
+                      StencilStoreOp = StoreOp.Discard
+                      StencilClearValue = clearStencilVal })
+            let pass = enc.BeginRenderPass {
+                Label = "gles3_draw"
+                ColorAttachments = [| {
+                    View = cView
+                    LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
+                    StoreOp = StoreOp.Store
+                    ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA }
+                } |]
+                DepthStencilAttachment = da
+            }
+            pendingClearColor <- false
+            pendingClearDepth <- false
+
+            pass.SetViewport(float32 vpX, float32 vpY, float32 vpW, float32 vpH, 0.0f, 1.0f)
+            if scissorEnabled then
+                let sx = Math.Clamp(scX, 0, int rtW)
+                let sy = Math.Clamp(scY, 0, int rtH)
+                let sw = Math.Clamp(scW, 0, int rtW - sx)
+                let sh = Math.Clamp(scH, 0, int rtH - sy)
+                pass.SetScissorRect(uint32 sx, uint32 sy, uint32 sw, uint32 sh)
+            else
+                pass.SetScissorRect(0u, 0u, rtW, rtH)
+            pass.SetBlendConstant blendConst
+            pass.SetPipeline pipe
+            pass.SetBindGroup(0u, bg)
+            for (slot, gBuf, off) in vbBinds do
+                pass.SetVertexBuffer(slot, gBuf, off)
+            if isIndexed then
+                match buffers.TryGetValue vao.ElementBufferId with
+                | true, ib when ib.Gpu.IsSome ->
+                    let iFmt = if indexType = GL_UNSIGNED_SHORT then IndexFormat.Uint16 else IndexFormat.Uint32
+                    pass.SetIndexBuffer(ib.Gpu.Value, iFmt, indexOffset)
+                    pass.DrawIndexed(uint32 count, uint32 instCount, 0u, 0, 0u)
+                | _ -> ()
+            else
+                pass.Draw(uint32 count, uint32 instCount, uint32 firstVert, 0u)
+            pass.End()
+            let fence = device.Submit [| enc.Finish() |]
+            device.WaitFence(fence, UInt64.MaxValue) |> ignore
+            device.DestroyBindGroup bg
+
+    member this.DrawArrays(mode: uint32, first: int, count: int) =
+        this.ExecuteDraw(mode, first, count, 1, false, 0u, 0UL)
+    member this.DrawArraysInstanced(mode: uint32, first: int, count: int, instCount: int) =
+        this.ExecuteDraw(mode, first, count, instCount, false, 0u, 0UL)
+    member this.DrawElements(mode: uint32, count: int, indexType: uint32, offset: uint64) =
+        this.ExecuteDraw(mode, 0, count, 1, true, indexType, offset)
+    member this.DrawElementsInstanced(mode: uint32, count: int, indexType: uint32, offset: uint64, instCount: int) =
+        this.ExecuteDraw(mode, 0, count, instCount, true, indexType, offset)
+
+    member _.Finish() =
+        ensureClearExecuted ()
+        flushFences ()
+        device.WaitIdle ()
+
+    member _.Flush() =
+        ensureClearExecuted ()
+
+    member _.ReadPixels(x: int, y: int, w: int, h: int, _format: uint32, _glType: uint32, dst: byte[]) =
+        ensureClearExecuted ()
+        flushFences ()
+        if w <= 0 || h <= 0 then () else
+        match getTargetAttachments boundReadFbo with
+        | Some (tex, _, _, rtW, rtH), _ ->
+            let rx = Math.Clamp(x, 0, int rtW - 1)
+            let ry = Math.Clamp(y, 0, int rtH - 1)
+            let rw = min w (int rtW - rx)
+            let rh = min h (int rtH - ry)
+            let bytes = uint64 (rw * rh * 4)
+            let rb = device.CreateBuffer { Size = bytes; Usage = BufferUsage.CopyDst; Label = "gl_read_pixels" }
+            let enc = device.CreateCommandEncoder()
+            enc.CopyTextureToBuffer(tex, uint32 rx, uint32 ry, uint32 rw, uint32 rh, rb, 0UL, uint32 (rw * 4))
+            let f = device.Submit [| enc.Finish() |]
+            device.WaitFence(f, UInt64.MaxValue) |> ignore
+            let tmp = Array.zeroCreate<byte> (int bytes)
+            device.ReadBuffer(rb, 0UL, tmp)
+            device.DestroyBuffer rb
+            Buffer.BlockCopy(tmp, 0, dst, 0, min tmp.Length dst.Length)
+        | _ -> ()
+
+    /// Copy the default backbuffer into a top-down RGBA8 buffer (row 0 = top)
+    /// suitable for presenting to HTML <canvas> or window compositors.
+    member _.PresentRgbaTopDown(dst: byte[]) =
+        ensureClearExecuted ()
+        flushFences ()
+        let rowBytes = backW * 4
+        let total = rowBytes * backH
+        let rb = device.CreateBuffer { Size = uint64 total; Usage = BufferUsage.CopyDst; Label = "gl_present" }
+        let enc = device.CreateCommandEncoder()
+        enc.CopyTextureToBuffer(backColor, 0u, 0u, uint32 backW, uint32 backH, rb, 0UL, uint32 rowBytes)
+        let f = device.Submit [| enc.Finish() |]
+        device.WaitFence(f, UInt64.MaxValue) |> ignore
+        let raw = Array.zeroCreate<byte> total
+        device.ReadBuffer(rb, 0UL, raw)
+        device.DestroyBuffer rb
+        if dst.Length >= total then
+            for y in 0 .. backH - 1 do
+                Buffer.BlockCopy(raw, (backH - 1 - y) * rowBytes, dst, y * rowBytes, rowBytes)
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not disposed then
+                disposed <- true
+                flushFences ()
+                for kv in programs do
+                    let p = kv.Value
+                    for pkv in p.PipeCache do device.DestroyRenderPipeline pkv.Value
+                    p.VsModule |> Option.iter device.DestroyShaderModule
+                    p.FsModule |> Option.iter device.DestroyShaderModule
+                    p.BindGroupLayout |> Option.iter device.DestroyBindGroupLayout
+                    p.VsUboBuf |> Option.iter device.DestroyBuffer
+                    p.FsUboBuf |> Option.iter device.DestroyBuffer
+                programs.Clear()
+                for kv in buffers do kv.Value.Gpu |> Option.iter device.DestroyBuffer
+                buffers.Clear()
+                for kv in textures do
+                    kv.Value.View |> Option.iter device.DestroyTextureView
+                    kv.Value.Gpu |> Option.iter device.DestroyTexture
+                textures.Clear()
+                for kv in renderbuffers do
+                    kv.Value.View |> Option.iter device.DestroyTextureView
+                    kv.Value.Gpu |> Option.iter device.DestroyTexture
+                renderbuffers.Clear()
+                for kv in samplerCache do device.DestroySampler kv.Value
+                samplerCache.Clear()
+                device.DestroySampler fallbackSampler
+                device.DestroyTextureView fallbackView
+                device.DestroyTexture fallbackTex
+                device.DestroyTextureView backColorView
+                device.DestroyTexture backColor
+                device.DestroyTextureView backDepthView
+                device.DestroyTexture backDepth

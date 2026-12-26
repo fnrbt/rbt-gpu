@@ -1237,6 +1237,9 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                             vkCmdDispatch(cmd, gx, gy, gz)
                         member _.End() = () }
 
+                member _.PrepareSampledTexture(tex) =
+                    transitionImage cmd textures.[tex.Id] VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+
                 member _.CopyBufferToBuffer(src, srcOff, dst, dstOff, size) =
                     let mutable r = Unchecked.defaultof<VkBufferCopy>
                     r.srcOffset <- srcOff; r.dstOffset <- dstOff; r.size <- size

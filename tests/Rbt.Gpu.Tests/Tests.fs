@@ -937,6 +937,7 @@ let private tests : Test list =
     @ [ for (n, f) in IntelBackendTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in IrBinaryTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in VulkanTests.tests -> { Name = n; Run = f } ]
+    @ [ for (n, f) in Gles3Tests.tests -> { Name = n; Run = f } ]
 
 let runAll (filter: string) : int =
     let mutable failed = 0
