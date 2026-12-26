@@ -16,7 +16,10 @@
     <Compile Include="IntelEmu.fs" />
     <Compile Include="AmdBackend.fs" />
     <Compile Include="SpirV.fs" />
+    <Compile Include="Virgl.fs" />
+    <Compile Include="VirglDevice.fs" />
     <Compile Include="IntelBackend.fs" />
+    <Compile Include="HardwareDevices.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

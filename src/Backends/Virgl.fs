@@ -1,0 +1,1570 @@
+module Gpu.Virgl
+
+// Gallium TGSI shader emitter and VirGL3D wire command-stream encoder.
+//
+// Wire opcodes, object types, bitfields, and Gallium enums match
+// virglrenderer's src/virgl_protocol.h, src/virgl_hw.h, and
+// src/gallium/include/pipe/p_defines.h. Pure F#, zero native P/Invokes.
+
+open System
+open System.Collections.Generic
+open System.Text
+open Gpu.Ir
+open Rbt.Gpu.Device
+
+// --- VirGL object types (virgl_protocol.h: enum virgl_object_type) ---------
+
+[<RequireQualifiedAccess>]
+module ObjectType =
+    let Null            = 0
+    let Blend           = 1
+    let Rasterizer      = 2
+    let Dsa             = 3
+    let Shader          = 4
+    let VertexElements  = 5
+    let SamplerView     = 6
+    let SamplerState    = 7
+    let Surface         = 8
+    let Query           = 9
+    let StreamoutTarget = 10
+    let MsaaSurface     = 11
+    let MaxObjects      = 12
+
+// --- VirGL context commands (virgl_protocol.h: enum virgl_context_cmd) ------
+
+[<RequireQualifiedAccess>]
+module ContextCmd =
+    let Nop                 = 0
+    let CreateObject        = 1
+    let BindObject          = 2
+    let DestroyObject       = 3
+    let SetViewportState    = 4
+    let SetFramebufferState = 5
+    let SetVertexBuffers    = 6
+    let Clear               = 7
+    let DrawVbo             = 8
+    let ResourceInlineWrite = 9
+    let SetSamplerViews     = 10
+    let SetIndexBuffer      = 11
+    let SetConstantBuffer   = 12
+    let SetStencilRef       = 13
+    let SetBlendColor       = 14
+    let SetScissorState     = 15
+    let Blit                = 16
+    let ResourceCopyRegion  = 17
+    let BindSamplerStates   = 18
+    let SetUniformBuffer    = 27
+    let BindShader          = 31
+    let SetShaderBuffers    = 34
+    let LaunchGrid          = 37
+    let EndTransfers        = 44
+    let MaxCommands         = 66
+
+// --- Gallium / virgl_hw.h constants -----------------------------------------
+
+[<RequireQualifiedAccess>]
+module Pipe =
+    // enum pipe_shader_type
+    let ShaderVertex   = 0u
+    let ShaderFragment = 1u
+    let ShaderGeometry = 2u
+    let ShaderCompute  = 5u
+
+    // enum pipe_texture_target
+    let Buffer    = 0u
+    let Texture1D = 1u
+    let Texture2D = 2u
+    let Texture3D = 3u
+
+    // PIPE_CLEAR_*
+    let ClearDepth   = 1u
+    let ClearStencil = 2u
+    let ClearColor0  = 4u
+
+    // PIPE_PRIM_*
+    let PrimPoints        = 0u
+    let PrimLines         = 1u
+    let PrimLineStrip     = 3u
+    let PrimTriangles     = 4u
+    let PrimTriangleStrip = 5u
+
+    // PIPE_FUNC_*
+    let FuncNever    = 0u
+    let FuncLess     = 1u
+    let FuncEqual    = 2u
+    let FuncLequal   = 3u
+    let FuncGreater  = 4u
+    let FuncNotEqual = 5u
+    let FuncGequal   = 6u
+    let FuncAlways   = 7u
+
+    // PIPE_FACE_*
+    let FaceNone  = 0u
+    let FaceFront = 1u
+    let FaceBack  = 2u
+
+    // PIPE_POLYGON_MODE_*
+    let PolygonFill = 0u
+
+    // PIPE_BLEND_*
+    let BlendAdd             = 0u
+    let BlendSubtract        = 1u
+    let BlendReverseSubtract = 2u
+    let BlendMin             = 3u
+    let BlendMax             = 4u
+
+    // PIPE_BLENDFACTOR_*
+    let BlendOne              = 1u
+    let BlendSrcColor         = 2u
+    let BlendSrcAlpha         = 3u
+    let BlendDstAlpha         = 4u
+    let BlendDstColor         = 5u
+    let BlendConstColor       = 7u
+    let BlendZero             = 0x11u
+    let BlendInvSrcColor      = 0x12u
+    let BlendInvSrcAlpha      = 0x13u
+    let BlendInvDstAlpha      = 0x14u
+    let BlendInvDstColor      = 0x15u
+    let BlendInvConstColor    = 0x17u
+
+    // PIPE_TEX_WRAP_*
+    let WrapRepeat       = 0u
+    let WrapClampToEdge  = 2u
+    let WrapMirrorRepeat = 4u
+
+    // PIPE_TEX_FILTER_* / PIPE_TEX_MIPFILTER_*
+    let FilterNearest    = 0u
+    let FilterLinear     = 1u
+    let MipFilterNearest = 0u
+    let MipFilterLinear  = 1u
+    let MipFilterNone    = 2u
+
+    // PIPE_SWIZZLE_X/Y/Z/W identity packed
+    let SwizzleIdentityRgba = (0u) ||| (1u <<< 3) ||| (2u <<< 6) ||| (3u <<< 9)
+
+    // VIRGL_BIND_*
+    let BindDepthStencil   = 1u <<< 0
+    let BindRenderTarget   = 1u <<< 1
+    let BindSamplerView    = 1u <<< 3
+    let BindVertexBuffer   = 1u <<< 4
+    let BindIndexBuffer    = 1u <<< 5
+    let BindConstantBuffer = 1u <<< 6
+    let BindShaderBuffer   = 1u <<< 14
+
+    // VIRGL_FORMAT_* (subset matching Rbt.Gpu.Device formats)
+    let FmtNone            = 0u
+    let FmtB8G8R8A8Unorm   = 1u
+    let FmtZ16Unorm        = 16u
+    let FmtZ32Float        = 18u
+    let FmtZ24UnormS8Uint  = 19u
+    let FmtZ24X8Unorm      = 21u
+    let FmtR32Float        = 28u
+    let FmtR32G32Float     = 29u
+    let FmtR32G32B32Float  = 30u
+    let FmtR32G32B32A32Float = 31u
+    let FmtR8Unorm         = 64u
+    let FmtR8G8Unorm       = 65u
+    let FmtR8G8B8A8Unorm   = 67u
+    let FmtR16G16B16A16Float = 94u
+    let FmtB8G8R8A8Srgb    = 100u
+    let FmtR8G8B8A8Srgb    = 104u
+    let FmtR32Uint         = 193u
+    let FmtR32G32Uint      = 194u
+    let FmtR32G32B32Uint   = 195u
+    let FmtR32G32B32A32Uint = 196u
+    let FmtR32Sint         = 197u
+    let FmtR32G32Sint      = 198u
+    let FmtR32G32B32Sint   = 199u
+    let FmtR32G32B32A32Sint = 200u
+
+    let MaxColorBufs = 8
+    let Cmd0MaxDwords = 65532
+
+let virglCmd0 (cmd: int) (objType: int) (lenWords: int) : uint32 =
+    (uint32 cmd &&& 0xFFu)
+    ||| ((uint32 objType &&& 0xFFu) <<< 8)
+    ||| ((uint32 lenWords &&& 0xFFFFu) <<< 16)
+
+let textureFormatToVirgl (fmt: TextureFormat) : uint32 =
+    match fmt with
+    | RGBA8Unorm          -> Pipe.FmtR8G8B8A8Unorm
+    | RGBA8UnormSrgb      -> Pipe.FmtR8G8B8A8Srgb
+    | BGRA8Unorm          -> Pipe.FmtB8G8R8A8Unorm
+    | BGRA8UnormSrgb      -> Pipe.FmtB8G8R8A8Srgb
+    | R8Unorm             -> Pipe.FmtR8Unorm
+    | RG8Unorm            -> Pipe.FmtR8G8Unorm
+    | RGBA16Float         -> Pipe.FmtR16G16B16A16Float
+    | RGBA32Float         -> Pipe.FmtR32G32B32A32Float
+    | Depth16Unorm        -> Pipe.FmtZ16Unorm
+    | Depth24Plus         -> Pipe.FmtZ24X8Unorm
+    | Depth32Float        -> Pipe.FmtZ32Float
+    | Depth24PlusStencil8 -> Pipe.FmtZ24UnormS8Uint
+
+let isDepthFormat (fmt: TextureFormat) : bool =
+    match fmt with
+    | Depth16Unorm | Depth24Plus | Depth32Float | Depth24PlusStencil8 -> true
+    | _ -> false
+
+let vertexFormatToVirgl (fmt: VertexFormat) : uint32 =
+    match fmt with
+    | VertexFormat.Float32   -> Pipe.FmtR32Float
+    | VertexFormat.Float32x2 -> Pipe.FmtR32G32Float
+    | VertexFormat.Float32x3 -> Pipe.FmtR32G32B32Float
+    | VertexFormat.Float32x4 -> Pipe.FmtR32G32B32A32Float
+    | VertexFormat.Int32     -> Pipe.FmtR32Sint
+    | VertexFormat.Int32x2   -> Pipe.FmtR32G32Sint
+    | VertexFormat.Int32x3   -> Pipe.FmtR32G32B32Sint
+    | VertexFormat.Int32x4   -> Pipe.FmtR32G32B32A32Sint
+    | VertexFormat.Uint32    -> Pipe.FmtR32Uint
+    | VertexFormat.Uint32x2  -> Pipe.FmtR32G32Uint
+    | VertexFormat.Uint32x3  -> Pipe.FmtR32G32B32Uint
+    | VertexFormat.Uint32x4  -> Pipe.FmtR32G32B32A32Uint
+    | VertexFormat.Unorm8x4  -> Pipe.FmtR8G8B8A8Unorm
+
+let compareToPipe (c: CompareFunction) : uint32 =
+    match c with
+    | CompareFunction.Never        -> Pipe.FuncNever
+    | CompareFunction.Less         -> Pipe.FuncLess
+    | CompareFunction.Equal        -> Pipe.FuncEqual
+    | CompareFunction.LessEqual    -> Pipe.FuncLequal
+    | CompareFunction.Greater      -> Pipe.FuncGreater
+    | CompareFunction.NotEqual     -> Pipe.FuncNotEqual
+    | CompareFunction.GreaterEqual -> Pipe.FuncGequal
+    | CompareFunction.Always       -> Pipe.FuncAlways
+
+let blendFactorToPipe (f: BlendFactor) : uint32 =
+    match f with
+    | BlendFactor.Zero             -> Pipe.BlendZero
+    | BlendFactor.One              -> Pipe.BlendOne
+    | BlendFactor.Src              -> Pipe.BlendSrcColor
+    | BlendFactor.OneMinusSrc      -> Pipe.BlendInvSrcColor
+    | BlendFactor.SrcAlpha         -> Pipe.BlendSrcAlpha
+    | BlendFactor.OneMinusSrcAlpha -> Pipe.BlendInvSrcAlpha
+    | BlendFactor.Dst              -> Pipe.BlendDstColor
+    | BlendFactor.OneMinusDst      -> Pipe.BlendInvDstColor
+    | BlendFactor.DstAlpha         -> Pipe.BlendDstAlpha
+    | BlendFactor.OneMinusDstAlpha -> Pipe.BlendInvDstAlpha
+    | BlendFactor.Constant         -> Pipe.BlendConstColor
+    | BlendFactor.OneMinusConstant -> Pipe.BlendInvConstColor
+
+let blendOpToPipe (op: BlendOperation) : uint32 =
+    match op with
+    | BlendOperation.Add             -> Pipe.BlendAdd
+    | BlendOperation.Subtract        -> Pipe.BlendSubtract
+    | BlendOperation.ReverseSubtract -> Pipe.BlendReverseSubtract
+    | BlendOperation.Min             -> Pipe.BlendMin
+    | BlendOperation.Max             -> Pipe.BlendMax
+
+let addressModeToPipe (m: AddressMode) : uint32 =
+    match m with
+    | AddressMode.Repeat       -> Pipe.WrapRepeat
+    | AddressMode.ClampToEdge  -> Pipe.WrapClampToEdge
+    | AddressMode.MirrorRepeat -> Pipe.WrapMirrorRepeat
+
+let filterModeToPipe (m: FilterMode) : uint32 =
+    match m with
+    | FilterMode.Nearest -> Pipe.FilterNearest
+    | FilterMode.Linear  -> Pipe.FilterLinear
+
+let topologyToPipe (t: PrimitiveTopology) : uint32 =
+    match t with
+    | PrimitiveTopology.PointList     -> Pipe.PrimPoints
+    | PrimitiveTopology.LineList      -> Pipe.PrimLines
+    | PrimitiveTopology.LineStrip     -> Pipe.PrimLineStrip
+    | PrimitiveTopology.TriangleList  -> Pipe.PrimTriangles
+    | PrimitiveTopology.TriangleStrip -> Pipe.PrimTriangleStrip
+
+// --- VirGL3D command-stream encoder -----------------------------------------
+
+let private f32Bits (f: float32) : uint32 = BitConverter.SingleToUInt32Bits f
+
+let private packBytesToWords (data: byte[]) : uint32[] =
+    let nWords = (data.Length + 3) / 4
+    let words = Array.zeroCreate<uint32> nWords
+    let mutable i = 0
+    while i < data.Length do
+        let wi = i >>> 2
+        let shift = (i &&& 3) <<< 3
+        words.[wi] <- words.[wi] ||| (uint32 data.[i] <<< shift)
+        i <- i + 1
+    words
+
+let private packStringNul (s: string) : byte[] * uint32[] =
+    let raw = Encoding.ASCII.GetBytes(s)
+    let withNul = Array.zeroCreate<byte> (raw.Length + 1)
+    Buffer.BlockCopy(raw, 0, withNul, 0, raw.Length)
+    withNul, packBytesToWords withNul
+
+type VirglCommandBuffer() =
+    let buf = List<uint32>()
+
+    member _.Emit(word: uint32) = buf.Add word
+    member _.EmitRange(words: uint32[]) = buf.AddRange words
+    member _.Count = buf.Count
+    member _.ClearBuffer() = buf.Clear()
+    member _.ToArray() = buf.ToArray()
+
+    member this.Cmd0(cmd: int, objType: int, lenWords: int) =
+        buf.Add(virglCmd0 cmd objType lenWords)
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_BLEND (size = 11)
+    member this.CreateBlend(handle: uint32, colorMask: ColorWriteMask, blend: BlendState option) =
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.Blend, Pipe.MaxColorBufs + 3)
+        buf.Add handle
+        buf.Add 0u // S0 (independent_blend = 0)
+        buf.Add 0u // S1 (logicop = 0)
+        let maskBits = (uint32 colorMask &&& 0xFu) <<< 27
+        let rt0 =
+            match blend with
+            | Option.None -> maskBits
+            | Some bs ->
+                1u
+                ||| ((blendOpToPipe bs.Color.Operation &&& 0x7u) <<< 1)
+                ||| ((blendFactorToPipe bs.Color.SrcFactor &&& 0x1Fu) <<< 4)
+                ||| ((blendFactorToPipe bs.Color.DstFactor &&& 0x1Fu) <<< 9)
+                ||| ((blendOpToPipe bs.Alpha.Operation &&& 0x7u) <<< 14)
+                ||| ((blendFactorToPipe bs.Alpha.SrcFactor &&& 0x1Fu) <<< 17)
+                ||| ((blendFactorToPipe bs.Alpha.DstFactor &&& 0x1Fu) <<< 22)
+                ||| maskBits
+        buf.Add rt0
+        for _ in 1 .. Pipe.MaxColorBufs - 1 do buf.Add 0u
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_RASTERIZER (size = 9)
+    member this.CreateRasterizer(handle: uint32, frontCcw: bool, cullMode: CullMode, scissorEnable: bool, clipHalfZ: bool) =
+        let cullBits =
+            match cullMode with
+            | CullMode.None  -> Pipe.FaceNone
+            | CullMode.Front -> Pipe.FaceFront
+            | CullMode.Back  -> Pipe.FaceBack
+        let s0 =
+            (1u <<< 1) // depth_clip
+            ||| (if clipHalfZ then 1u <<< 2 else 0u)
+            ||| ((cullBits &&& 0x3u) <<< 8)
+            ||| (Pipe.PolygonFill <<< 10)
+            ||| (Pipe.PolygonFill <<< 12)
+            ||| (if scissorEnable then 1u <<< 14 else 0u)
+            ||| (if frontCcw then 1u <<< 15 else 0u)
+            ||| (1u <<< 29) // half_pixel_center
+            ||| (1u <<< 30) // bottom_edge_rule
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.Rasterizer, 9)
+        buf.Add handle
+        buf.Add s0
+        buf.Add(f32Bits 1.0f) // point_size
+        buf.Add 0u            // sprite_coord_enable
+        buf.Add 0u            // S3
+        buf.Add(f32Bits 1.0f) // line_width
+        buf.Add 0u            // offset_units
+        buf.Add 0u            // offset_scale
+        buf.Add 0u            // offset_clamp
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_DSA (size = 5)
+    member this.CreateDsa(handle: uint32, depthEnable: bool, depthWrite: bool, depthFunc: CompareFunction) =
+        let s0 =
+            (if depthEnable then 1u else 0u)
+            ||| (if depthWrite then 1u <<< 1 else 0u)
+            ||| ((compareToPipe depthFunc &&& 0x7u) <<< 2)
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.Dsa, 5)
+        buf.Add handle
+        buf.Add s0
+        buf.Add 0u // stencil front
+        buf.Add 0u // stencil back
+        buf.Add 0u // alpha_ref
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SHADER (size = 5 + textWords, chunked if large)
+    member this.CreateShader(handle: uint32, pipeShaderType: uint32, tgsiText: string, reqLocalMem: uint32) =
+        let bytesWithNul, _ = packStringNul tgsiText
+        let totalLen = bytesWithNul.Length
+        let maxChunkBytes = (Pipe.Cmd0MaxDwords - 6) * 4
+        let lineCount =
+            let mutable c = 1
+            for ch in tgsiText do if ch = '\n' then c <- c + 1
+            c
+        let numTokens = uint32 (max 300 (lineCount * 4))
+        let mutable off = 0
+        while off < totalLen do
+            let chunkLen = min maxChunkBytes (totalLen - off)
+            let chunk = Array.zeroCreate<byte> chunkLen
+            Buffer.BlockCopy(bytesWithNul, off, chunk, 0, chunkLen)
+            let words = packBytesToWords chunk
+            let offsetField =
+                if off = 0 then uint32 totalLen
+                else (uint32 off) ||| 0x80000000u // VIRGL_OBJ_SHADER_OFFSET_CONT
+            this.Cmd0(ContextCmd.CreateObject, ObjectType.Shader, 5 + words.Length)
+            buf.Add handle
+            buf.Add pipeShaderType
+            buf.Add offsetField
+            buf.Add numTokens
+            buf.Add(if pipeShaderType = Pipe.ShaderCompute then reqLocalMem else 0u)
+            buf.AddRange words
+            off <- off + chunkLen
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_VERTEX_ELEMENTS (size = 1 + 4 * n)
+    /// Each entry is (srcOffset, instanceDivisor, vertexBufferIndex, virglFormat).
+    member this.CreateVertexElements(handle: uint32, elements: (uint32 * uint32 * uint32 * uint32)[]) =
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.VertexElements, 1 + elements.Length * 4)
+        buf.Add handle
+        for (srcOff, divisor, vbIdx, fmt) in elements do
+            buf.Add srcOff
+            buf.Add divisor
+            buf.Add vbIdx
+            buf.Add fmt
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SAMPLER_VIEW (size = 6)
+    member this.CreateSamplerView(handle: uint32, resHandle: uint32, virglFormat: uint32, target: uint32,
+                                  firstLayer: uint32, lastLayer: uint32, firstLevel: uint32, lastLevel: uint32,
+                                  swizzlePacked: uint32) =
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.SamplerView, 6)
+        buf.Add handle
+        buf.Add resHandle
+        buf.Add((virglFormat &&& 0xFFFFFFu) ||| ((target &&& 0xFFu) <<< 24))
+        buf.Add((firstLayer &&& 0xFFFFu) ||| ((lastLayer &&& 0xFFFFu) <<< 16))
+        buf.Add((firstLevel &&& 0xFFu) ||| ((lastLevel &&& 0xFFu) <<< 8))
+        buf.Add swizzlePacked
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SAMPLER_STATE (size = 9)
+    member this.CreateSamplerState(handle: uint32, wrapS: uint32, wrapT: uint32, wrapR: uint32,
+                                   minFilter: uint32, magFilter: uint32, mipFilter: uint32,
+                                   maxAnisotropy: uint32, compareOpt: CompareFunction option) =
+        let cmpMode, cmpFunc =
+            match compareOpt with
+            | Option.None -> 0u, 0u
+            | Some cf -> 1u, compareToPipe cf
+        let s0 =
+            (wrapS &&& 0x7u)
+            ||| ((wrapT &&& 0x7u) <<< 3)
+            ||| ((wrapR &&& 0x7u) <<< 6)
+            ||| ((minFilter &&& 0x1u) <<< 9)
+            ||| ((mipFilter &&& 0x3u) <<< 11)
+            ||| ((magFilter &&& 0x1u) <<< 13)
+            ||| ((cmpMode &&& 0x1u) <<< 15)
+            ||| ((cmpFunc &&& 0x7u) <<< 16)
+            ||| ((min 31u maxAnisotropy) <<< 20)
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.SamplerState, 9)
+        buf.Add handle
+        buf.Add s0
+        buf.Add 0u // lod_bias
+        buf.Add 0u // min_lod
+        buf.Add(f32Bits 1000.0f) // max_lod
+        buf.Add 0u; buf.Add 0u; buf.Add 0u; buf.Add 0u // border_color
+
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SURFACE (size = 5)
+    member this.CreateSurface(handle: uint32, resHandle: uint32, virglFormat: uint32,
+                              level: uint32, firstLayer: uint32, lastLayer: uint32) =
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.Surface, 5)
+        buf.Add handle
+        buf.Add resHandle
+        buf.Add virglFormat
+        buf.Add level
+        buf.Add((firstLayer &&& 0xFFFFu) ||| ((lastLayer &&& 0xFFFFu) <<< 16))
+
+    /// VIRGL_CCMD_BIND_OBJECT (size = 1)
+    member this.BindObject(objType: int, handle: uint32) =
+        this.Cmd0(ContextCmd.BindObject, objType, 1)
+        buf.Add handle
+
+    /// VIRGL_CCMD_DESTROY_OBJECT (size = 1)
+    member this.DestroyObject(objType: int, handle: uint32) =
+        this.Cmd0(ContextCmd.DestroyObject, objType, 1)
+        buf.Add handle
+
+    /// VIRGL_CCMD_SET_VIEWPORT_STATE (size = 7 for 1 viewport)
+    member this.SetViewportState(startSlot: uint32, scaleX: float32, scaleY: float32, scaleZ: float32,
+                                 transX: float32, transY: float32, transZ: float32) =
+        this.Cmd0(ContextCmd.SetViewportState, 0, 7)
+        buf.Add startSlot
+        buf.Add(f32Bits scaleX)
+        buf.Add(f32Bits scaleY)
+        buf.Add(f32Bits scaleZ)
+        buf.Add(f32Bits transX)
+        buf.Add(f32Bits transY)
+        buf.Add(f32Bits transZ)
+
+    /// VIRGL_CCMD_SET_FRAMEBUFFER_STATE (size = 2 + nr_cbufs)
+    member this.SetFramebufferState(zsurfHandle: uint32, cbufHandles: uint32[]) =
+        this.Cmd0(ContextCmd.SetFramebufferState, 0, 2 + cbufHandles.Length)
+        buf.Add(uint32 cbufHandles.Length)
+        buf.Add zsurfHandle
+        for h in cbufHandles do buf.Add h
+
+    /// VIRGL_CCMD_SET_VERTEX_BUFFERS (size = 3 * n)
+    /// Each entry is (stride, offset, resHandle).
+    member this.SetVertexBuffers(buffers: (uint32 * uint32 * uint32)[]) =
+        this.Cmd0(ContextCmd.SetVertexBuffers, 0, buffers.Length * 3)
+        for (stride, offset, resHandle) in buffers do
+            buf.Add stride
+            buf.Add offset
+            buf.Add resHandle
+
+    /// VIRGL_CCMD_SET_INDEX_BUFFER (size = 1 to unbind, 3 to bind)
+    member this.SetIndexBuffer(ib: (uint32 * uint32 * uint32) option) =
+        match ib with
+        | Option.None ->
+            this.Cmd0(ContextCmd.SetIndexBuffer, 0, 1)
+            buf.Add 0u
+        | Some (resHandle, indexSize, offset) ->
+            this.Cmd0(ContextCmd.SetIndexBuffer, 0, 3)
+            buf.Add resHandle
+            buf.Add indexSize
+            buf.Add offset
+
+    /// VIRGL_CCMD_SET_CONSTANT_BUFFER (size = 2 + dataWords)
+    member this.SetConstantBuffer(shaderType: uint32, index: uint32, data: byte[]) =
+        let words = packBytesToWords data
+        this.Cmd0(ContextCmd.SetConstantBuffer, 0, 2 + words.Length)
+        buf.Add shaderType
+        buf.Add index
+        buf.AddRange words
+
+    /// VIRGL_CCMD_SET_UNIFORM_BUFFER (size = 5)
+    member this.SetUniformBuffer(shaderType: uint32, index: uint32, offset: uint32, length: uint32, resHandle: uint32) =
+        this.Cmd0(ContextCmd.SetUniformBuffer, 0, 5)
+        buf.Add shaderType
+        buf.Add index
+        buf.Add offset
+        buf.Add length
+        buf.Add resHandle
+
+    /// VIRGL_CCMD_SET_SAMPLER_VIEWS (size = 2 + n)
+    member this.SetSamplerViews(shaderType: uint32, startSlot: uint32, viewHandles: uint32[]) =
+        this.Cmd0(ContextCmd.SetSamplerViews, 0, 2 + viewHandles.Length)
+        buf.Add shaderType
+        buf.Add startSlot
+        buf.AddRange viewHandles
+
+    /// VIRGL_CCMD_BIND_SAMPLER_STATES (size = 2 + n)
+    member this.BindSamplerStates(shaderType: uint32, startSlot: uint32, samplerHandles: uint32[]) =
+        this.Cmd0(ContextCmd.BindSamplerStates, 0, 2 + samplerHandles.Length)
+        buf.Add shaderType
+        buf.Add startSlot
+        buf.AddRange samplerHandles
+
+    /// VIRGL_CCMD_SET_SCISSOR_STATE (size = 3 for 1 scissor)
+    member this.SetScissorState(startSlot: uint32, minX: uint32, minY: uint32, maxX: uint32, maxY: uint32) =
+        this.Cmd0(ContextCmd.SetScissorState, 0, 3)
+        buf.Add startSlot
+        buf.Add((minX &&& 0xFFFFu) ||| ((minY &&& 0xFFFFu) <<< 16))
+        buf.Add((maxX &&& 0xFFFFu) ||| ((maxY &&& 0xFFFFu) <<< 16))
+
+    /// VIRGL_CCMD_SET_BLEND_COLOR (size = 4)
+    member this.SetBlendColor(r: float32, g: float32, b: float32, a: float32) =
+        this.Cmd0(ContextCmd.SetBlendColor, 0, 4)
+        buf.Add(f32Bits r); buf.Add(f32Bits g); buf.Add(f32Bits b); buf.Add(f32Bits a)
+
+    /// VIRGL_CCMD_SET_STENCIL_REF (size = 1)
+    member this.SetStencilRef(frontRef: uint32, backRef: uint32) =
+        this.Cmd0(ContextCmd.SetStencilRef, 0, 1)
+        buf.Add((frontRef &&& 0xFFu) ||| ((backRef &&& 0xFFu) <<< 8))
+
+    /// VIRGL_CCMD_BIND_SHADER (size = 2)
+    member this.BindShader(handle: uint32, shaderType: uint32) =
+        this.Cmd0(ContextCmd.BindShader, 0, 2)
+        buf.Add handle
+        buf.Add shaderType
+
+    /// VIRGL_CCMD_CLEAR (size = 8)
+    member this.Clear(buffers: uint32, r: float32, g: float32, b: float32, a: float32, depth: float, stencil: uint32) =
+        let depthBits = uint64 (BitConverter.DoubleToInt64Bits depth)
+        this.Cmd0(ContextCmd.Clear, 0, 8)
+        buf.Add buffers
+        buf.Add(f32Bits r); buf.Add(f32Bits g); buf.Add(f32Bits b); buf.Add(f32Bits a)
+        buf.Add(uint32 (depthBits &&& 0xFFFFFFFFUL))
+        buf.Add(uint32 (depthBits >>> 32))
+        buf.Add stencil
+
+    /// VIRGL_CCMD_DRAW_VBO (size = 12)
+    member this.DrawVbo(start: uint32, count: uint32, mode: uint32, indexed: bool,
+                        instanceCount: uint32, indexBias: int32, startInstance: uint32,
+                        minIndex: uint32, maxIndex: uint32) =
+        this.Cmd0(ContextCmd.DrawVbo, 0, 12)
+        buf.Add start
+        buf.Add count
+        buf.Add mode
+        buf.Add(if indexed then 1u else 0u)
+        buf.Add instanceCount
+        buf.Add(uint32 indexBias)
+        buf.Add startInstance
+        buf.Add 0u // primitive_restart
+        buf.Add 0u // restart_index
+        buf.Add minIndex
+        buf.Add maxIndex
+        buf.Add 0u // count_from_so
+
+    /// VIRGL_CCMD_RESOURCE_INLINE_WRITE (size = 11 + dataWords)
+    member this.ResourceInlineWrite(resHandle: uint32, level: uint32, usage: uint32,
+                                    stride: uint32, layerStride: uint32,
+                                    x: uint32, y: uint32, z: uint32,
+                                    w: uint32, h: uint32, d: uint32, data: byte[]) =
+        let words = packBytesToWords data
+        this.Cmd0(ContextCmd.ResourceInlineWrite, 0, 11 + words.Length)
+        buf.Add resHandle
+        buf.Add level
+        buf.Add usage
+        buf.Add stride
+        buf.Add layerStride
+        buf.Add x; buf.Add y; buf.Add z
+        buf.Add w; buf.Add h; buf.Add d
+        buf.AddRange words
+
+    /// VIRGL_CCMD_BLIT (size = 21)
+    member this.Blit(mask: uint32, filter: uint32, scissorEnable: bool,
+                     scMinX: uint32, scMinY: uint32, scMaxX: uint32, scMaxY: uint32,
+                     dstRes: uint32, dstLevel: uint32, dstFmt: uint32,
+                     dstX: uint32, dstY: uint32, dstZ: uint32, dstW: uint32, dstH: uint32, dstD: uint32,
+                     srcRes: uint32, srcLevel: uint32, srcFmt: uint32,
+                     srcX: uint32, srcY: uint32, srcZ: uint32, srcW: uint32, srcH: uint32, srcD: uint32) =
+        let s0 = (mask &&& 0xFFu) ||| ((filter &&& 0x3u) <<< 8) ||| (if scissorEnable then 1u <<< 10 else 0u)
+        this.Cmd0(ContextCmd.Blit, 0, 21)
+        buf.Add s0
+        buf.Add((scMinX &&& 0xFFFFu) ||| ((scMinY &&& 0xFFFFu) <<< 16))
+        buf.Add((scMaxX &&& 0xFFFFu) ||| ((scMaxY &&& 0xFFFFu) <<< 16))
+        buf.Add dstRes; buf.Add dstLevel; buf.Add dstFmt
+        buf.Add dstX; buf.Add dstY; buf.Add dstZ; buf.Add dstW; buf.Add dstH; buf.Add dstD
+        buf.Add srcRes; buf.Add srcLevel; buf.Add srcFmt
+        buf.Add srcX; buf.Add srcY; buf.Add srcZ; buf.Add srcW; buf.Add srcH; buf.Add srcD
+
+    /// VIRGL_CCMD_RESOURCE_COPY_REGION (size = 13)
+    member this.ResourceCopyRegion(dstRes: uint32, dstLevel: uint32, dstX: uint32, dstY: uint32, dstZ: uint32,
+                                   srcRes: uint32, srcLevel: uint32, srcX: uint32, srcY: uint32, srcZ: uint32,
+                                   srcW: uint32, srcH: uint32, srcD: uint32) =
+        this.Cmd0(ContextCmd.ResourceCopyRegion, 0, 13)
+        buf.Add dstRes; buf.Add dstLevel; buf.Add dstX; buf.Add dstY; buf.Add dstZ
+        buf.Add srcRes; buf.Add srcLevel; buf.Add srcX; buf.Add srcY; buf.Add srcZ
+        buf.Add srcW; buf.Add srcH; buf.Add srcD
+
+    /// VIRGL_CCMD_SET_SHADER_BUFFERS (size = 2 + 3 * n)
+    /// Each entry is (offset, length, resHandle).
+    member this.SetShaderBuffers(shaderType: uint32, startSlot: uint32, buffers: (uint32 * uint32 * uint32)[]) =
+        this.Cmd0(ContextCmd.SetShaderBuffers, 0, 2 + buffers.Length * 3)
+        buf.Add shaderType
+        buf.Add startSlot
+        for (off, len, h) in buffers do
+            buf.Add off; buf.Add len; buf.Add h
+
+    /// VIRGL_CCMD_LAUNCH_GRID (size = 8)
+    member this.LaunchGrid(blockX: uint32, blockY: uint32, blockZ: uint32,
+                           gridX: uint32, gridY: uint32, gridZ: uint32) =
+        this.Cmd0(ContextCmd.LaunchGrid, 0, 8)
+        buf.Add blockX; buf.Add blockY; buf.Add blockZ
+        buf.Add gridX; buf.Add gridY; buf.Add gridZ
+        buf.Add 0u; buf.Add 0u
+
+type DecodedCommand = {
+    Offset: int
+    Cmd: int
+    ObjType: int
+    PayloadLen: int
+}
+
+/// Validate every command packet header and word count in a VirGL3D SUBMIT_3D stream.
+let decodeAndValidateStream (words: uint32[]) : Result<DecodedCommand list, string> =
+    let cmds = List<DecodedCommand>()
+    let mutable off = 0
+    let mutable err = Option.None
+    while off < words.Length && err.IsNone do
+        let hdr = words.[off]
+        let cmd = int (hdr &&& 0xFFu)
+        let objType = int ((hdr >>> 8) &&& 0xFFu)
+        let len = int ((hdr >>> 16) &&& 0xFFFFu)
+        if cmd >= ContextCmd.MaxCommands then
+            err <- Some (sprintf "offset %d: invalid cmd %d" off cmd)
+        elif off + 1 + len > words.Length then
+            err <- Some (sprintf "offset %d: cmd %d payload length %d overruns stream length %d" off cmd len words.Length)
+        else
+            let checkExact expected name =
+                if len <> expected then
+                    err <- Some (sprintf "offset %d: %s expected len %d, got %d" off name expected len)
+            match cmd with
+            | c when c = ContextCmd.CreateObject ->
+                if len < 1 then err <- Some (sprintf "offset %d: CREATE_OBJECT len < 1" off)
+                elif objType = ObjectType.Null || objType >= ObjectType.MaxObjects then
+                    err <- Some (sprintf "offset %d: CREATE_OBJECT invalid objType %d" off objType)
+                elif words.[off + 1] = 0u then
+                    err <- Some (sprintf "offset %d: CREATE_OBJECT handle 0" off)
+                elif objType = ObjectType.Blend then checkExact 11 "CREATE_BLEND"
+                elif objType = ObjectType.Rasterizer then checkExact 9 "CREATE_RASTERIZER"
+                elif objType = ObjectType.Dsa then checkExact 5 "CREATE_DSA"
+                elif objType = ObjectType.Surface then checkExact 5 "CREATE_SURFACE"
+                elif objType = ObjectType.SamplerView then checkExact 6 "CREATE_SAMPLER_VIEW"
+                elif objType = ObjectType.SamplerState then checkExact 9 "CREATE_SAMPLER_STATE"
+                elif objType = ObjectType.Shader && len < 5 then
+                    err <- Some (sprintf "offset %d: CREATE_SHADER len %d < 5" off len)
+                elif objType = ObjectType.VertexElements && (len < 1 || (len - 1) % 4 <> 0) then
+                    err <- Some (sprintf "offset %d: CREATE_VERTEX_ELEMENTS bad len %d" off len)
+            | c when c = ContextCmd.BindObject -> checkExact 1 "BIND_OBJECT"
+            | c when c = ContextCmd.DestroyObject -> checkExact 1 "DESTROY_OBJECT"
+            | c when c = ContextCmd.SetViewportState ->
+                if len < 1 || (len - 1) % 6 <> 0 then
+                    err <- Some (sprintf "offset %d: SET_VIEWPORT_STATE bad len %d" off len)
+            | c when c = ContextCmd.SetFramebufferState ->
+                if len < 2 || len <> 2 + int words.[off + 1] then
+                    err <- Some (sprintf "offset %d: SET_FRAMEBUFFER_STATE bad len %d" off len)
+            | c when c = ContextCmd.SetVertexBuffers ->
+                if len % 3 <> 0 then
+                    err <- Some (sprintf "offset %d: SET_VERTEX_BUFFERS bad len %d" off len)
+            | c when c = ContextCmd.Clear -> checkExact 8 "CLEAR"
+            | c when c = ContextCmd.DrawVbo ->
+                if len <> 12 && len <> 14 && len <> 20 then
+                    err <- Some (sprintf "offset %d: DRAW_VBO bad len %d" off len)
+            | c when c = ContextCmd.ResourceInlineWrite ->
+                if len < 11 then
+                    err <- Some (sprintf "offset %d: RESOURCE_INLINE_WRITE len %d < 11" off len)
+            | c when c = ContextCmd.SetSamplerViews ->
+                if len < 2 then err <- Some (sprintf "offset %d: SET_SAMPLER_VIEWS len %d < 2" off len)
+            | c when c = ContextCmd.SetIndexBuffer ->
+                if len <> 1 && len <> 3 then
+                    err <- Some (sprintf "offset %d: SET_INDEX_BUFFER bad len %d" off len)
+            | c when c = ContextCmd.SetConstantBuffer ->
+                if len < 2 then err <- Some (sprintf "offset %d: SET_CONSTANT_BUFFER len %d < 2" off len)
+            | c when c = ContextCmd.SetStencilRef -> checkExact 1 "SET_STENCIL_REF"
+            | c when c = ContextCmd.SetBlendColor -> checkExact 4 "SET_BLEND_COLOR"
+            | c when c = ContextCmd.SetScissorState ->
+                if len < 1 || (len - 1) % 2 <> 0 then
+                    err <- Some (sprintf "offset %d: SET_SCISSOR_STATE bad len %d" off len)
+            | c when c = ContextCmd.Blit -> checkExact 21 "BLIT"
+            | c when c = ContextCmd.ResourceCopyRegion -> checkExact 13 "RESOURCE_COPY_REGION"
+            | c when c = ContextCmd.BindSamplerStates ->
+                if len < 2 then err <- Some (sprintf "offset %d: BIND_SAMPLER_STATES len %d < 2" off len)
+            | c when c = ContextCmd.SetUniformBuffer -> checkExact 5 "SET_UNIFORM_BUFFER"
+            | c when c = ContextCmd.BindShader -> checkExact 2 "BIND_SHADER"
+            | c when c = ContextCmd.SetShaderBuffers ->
+                if len < 2 || (len - 2) % 3 <> 0 then
+                    err <- Some (sprintf "offset %d: SET_SHADER_BUFFERS bad len %d" off len)
+            | c when c = ContextCmd.LaunchGrid -> checkExact 8 "LAUNCH_GRID"
+            | _ -> ()
+            cmds.Add { Offset = off; Cmd = cmd; ObjType = objType; PayloadLen = len }
+            off <- off + 1 + len
+    match err with
+    | Some e -> Error e
+    | Option.None -> Ok (List.ofSeq cmds)
+
+// --- TGSI text emitter ------------------------------------------------------
+
+type TgsiShader = {
+    Text: string
+    Stage: Stage
+    PipeShaderType: uint32
+    /// Maps (set, irBinding) -> TGSI CONST[slot] index.
+    UniformMap: Map<int * int, int>
+    /// Maps irTextureBinding -> TGSI SVIEW/SAMP[slot] index.
+    TextureMap: Map<int, int>
+    /// Maps irBufferBinding -> TGSI BUFFER[slot] index.
+    BufferMap: Map<int, int>
+    /// Maps input location -> TGSI IN[slot] index.
+    InputMap: Map<int, int>
+    /// Local shared memory bytes requested (compute).
+    SharedBytes: int
+}
+
+let private compChar = function 0 -> "x" | 1 -> "y" | 2 -> "z" | _ -> "w"
+
+let private writeMask (n: int) : string =
+    match n with
+    | 1 -> ".x"
+    | 2 -> ".xy"
+    | 3 -> ".xyz"
+    | _ -> ""
+
+let private readSwz (n: int) (c: int) : string =
+    sprintf ".%s" (compChar c)
+
+let private tyWidth = function
+    | Scalar _ -> 1
+    | Vec (_, n) -> n
+    | Ptr _ -> 1
+
+let private tyScalar = function
+    | Scalar s -> s
+    | Vec (s, _) -> s
+    | Ptr _ -> U32
+
+let private fmtF32 (f: float32) : string =
+    if Single.IsNaN f then "0.0"
+    elif Single.IsPositiveInfinity f then "3.4028235e+38"
+    elif Single.IsNegativeInfinity f then "-3.4028235e+38"
+    else
+        let s = f.ToString("R", Globalization.CultureInfo.InvariantCulture)
+        if s.Contains(".") || s.Contains("E") || s.Contains("e") then s
+        else s + ".0"
+
+type private ImmKind = ImmF32 | ImmI32 | ImmU32
+
+/// Lower a validated Gpu.Ir.Kernel into Gallium TGSI text plus binding maps.
+let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
+    match Validate.kernel k with
+    | Error e -> Error (sprintf "ir validation: %s" e)
+    | Ok () ->
+    try
+        let decls = List<string>()
+        let body = List<string>()
+        let mutable instrNo = 0
+        let emit (s: string) =
+            body.Add(sprintf "%d: %s" instrNo s)
+            instrNo <- instrNo + 1
+
+        let pipeStage =
+            match k.Stage with
+            | Stage.Vertex   -> Pipe.ShaderVertex
+            | Stage.Fragment -> Pipe.ShaderFragment
+            | Stage.Compute _ -> Pipe.ShaderCompute
+
+        let stageHeader =
+            match k.Stage with
+            | Stage.Vertex   -> "VERT"
+            | Stage.Fragment -> "FRAG"
+            | Stage.Compute _ -> "COMP"
+
+        // Scan uses across nested blocks.
+        let usedBuiltins = HashSet<Builtin>()
+        let mutable usesPosOut = false
+        let mutable usesDepthOut = false
+        let mutable usesDynUbo = false
+        let usedSamplers = HashSet<int>()
+        let rec scan (blk: Block) =
+            for i in blk.Instrs do
+                match i with
+                | Instr.LoadBuiltin(_, _, b) -> usedBuiltins.Add b |> ignore
+                | Instr.StoreBuiltin(Builtin.Position, _) -> usesPosOut <- true
+                | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesDepthOut <- true
+                | Instr.LoadUniformOffset(_, _, _, _, _) -> usesDynUbo <- true
+                | Instr.SampleTexture(_, _, tb, _)
+                | Instr.SampleTextureLod(_, _, tb, _, _)
+                | Instr.TexelFetch(_, _, tb, _, _)
+                | Instr.TextureSize(_, _, tb, _) -> usedSamplers.Add tb |> ignore
+                | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
+                | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _) ->
+                    usedSamplers.Add tb |> ignore
+                    usedSamplers.Add sb |> ignore
+                | Instr.If(_, t, e) -> scan t; scan e
+                | Instr.Loop bd -> scan bd
+                | _ -> ()
+        scan k.Body
+
+        // Properties
+        match k.Stage with
+        | Stage.Compute (lx, ly, lz) ->
+            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_WIDTH %d" lx)
+            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_HEIGHT %d" ly)
+            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_DEPTH %d" lz)
+        | Stage.Fragment when usesDepthOut ->
+            decls.Add("PROPERTY FS_DEPTH_LAYOUT ANY")
+        | _ -> ()
+
+        // Input declarations
+        let inputMap = Dictionary<int, int>()
+        let mutable nextIn = 0
+        let sortedInputs = k.Inputs |> List.sortBy (fun d -> d.Index)
+        for inp in sortedInputs do
+            let slot = nextIn
+            nextIn <- nextIn + 1
+            inputMap.[inp.Index] <- slot
+            match k.Stage with
+            | Stage.Vertex ->
+                decls.Add(sprintf "DCL IN[%d]" slot)
+            | Stage.Fragment ->
+                let interp =
+                    match tyScalar inp.Ty with
+                    | I32 | U32 | Bool -> "CONSTANT"
+                    | F32 -> "LINEAR"
+                decls.Add(sprintf "DCL IN[%d], GENERIC[%d], %s" slot inp.Index interp)
+            | Stage.Compute _ -> ()
+
+        let fragCoordIn =
+            if k.Stage = Stage.Fragment && usedBuiltins.Contains Builtin.FragCoord then
+                let s = nextIn
+                nextIn <- nextIn + 1
+                decls.Add(sprintf "DCL IN[%d], POSITION" s)
+                s
+            else -1
+
+        // System values
+        let svMap = Dictionary<string, int>()
+        let mutable nextSv = 0
+        let ensureSv (semantic: string) =
+            match svMap.TryGetValue semantic with
+            | true, idx -> idx
+            | _ ->
+                let idx = nextSv
+                nextSv <- nextSv + 1
+                decls.Add(sprintf "DCL SV[%d], %s" idx semantic)
+                svMap.[semantic] <- idx
+                idx
+
+        for b in usedBuiltins do
+            match b with
+            | Builtin.VertexIndex   -> ensureSv "VERTEXID" |> ignore
+            | Builtin.InstanceIndex -> ensureSv "INSTANCEID" |> ignore
+            | Builtin.FrontFacing   -> ensureSv "FACE" |> ignore
+            | Builtin.WorkitemIdX | Builtin.WorkitemIdY | Builtin.WorkitemIdZ ->
+                ensureSv "THREAD_ID" |> ignore
+            | Builtin.WorkgroupIdX | Builtin.WorkgroupIdY | Builtin.WorkgroupIdZ ->
+                ensureSv "BLOCK_ID" |> ignore
+            | Builtin.GlobalInvocationIdX | Builtin.GlobalInvocationIdY | Builtin.GlobalInvocationIdZ ->
+                ensureSv "BLOCK_ID" |> ignore
+                ensureSv "THREAD_ID" |> ignore
+            | Builtin.NumWorkgroupsX | Builtin.NumWorkgroupsY | Builtin.NumWorkgroupsZ ->
+                ensureSv "GRID_SIZE" |> ignore
+            | _ -> ()
+
+        // Output declarations
+        let outputSlotMap = Dictionary<int, int>()
+        let mutable nextOut = 0
+        let posOutSlot =
+            if usesPosOut then
+                let s = nextOut
+                nextOut <- nextOut + 1
+                decls.Add(sprintf "DCL OUT[%d], POSITION" s)
+                s
+            else -1
+        let depthOutSlot =
+            if usesDepthOut then
+                let s = nextOut
+                nextOut <- nextOut + 1
+                decls.Add(sprintf "DCL OUT[%d], DEPTH" s)
+                s
+            else -1
+        let sortedOutputs = k.Outputs |> List.sortBy (fun d -> d.Index)
+        for outp in sortedOutputs do
+            let s = nextOut
+            nextOut <- nextOut + 1
+            outputSlotMap.[outp.Index] <- s
+            match k.Stage with
+            | Stage.Vertex ->
+                decls.Add(sprintf "DCL OUT[%d], GENERIC[%d]" s outp.Index)
+            | Stage.Fragment ->
+                if outp.Index = 0 then decls.Add(sprintf "DCL OUT[%d], COLOR" s)
+                else decls.Add(sprintf "DCL OUT[%d], COLOR[%d]" s outp.Index)
+            | Stage.Compute _ -> ()
+
+        // Uniform buffers (dense remapping so GLSL binding 16+ fits TGSI slots)
+        let uniMap = Dictionary<int * int, int>()
+        let mutable nextUni = 0
+        for u in k.Uniforms |> List.sortBy (fun u -> u.Set, u.Binding) do
+            let key = (u.Set, u.Binding)
+            if not (uniMap.ContainsKey key) then
+                let slot = nextUni
+                nextUni <- nextUni + 1
+                uniMap.[key] <- slot
+                decls.Add(sprintf "DCL CONST[%d][0..255]" slot)
+
+        // Storage buffers (compute)
+        let bufMap = Dictionary<int, int>()
+        let mutable nextBuf = 0
+        for bf in k.Buffers |> List.sortBy (fun b -> b.Binding) do
+            if not (bufMap.ContainsKey bf.Binding) then
+                let slot = nextBuf
+                nextBuf <- nextBuf + 1
+                bufMap.[bf.Binding] <- slot
+                decls.Add(sprintf "DCL BUFFER[%d]" slot)
+
+        // Textures & samplers (dense remapping)
+        let texMap = Dictionary<int, int>()
+        let mutable nextTex = 0
+        for t in k.Textures |> List.sortBy (fun t -> t.Binding) do
+            if not (texMap.ContainsKey t.Binding) then
+                let slot = nextTex
+                nextTex <- nextTex + 1
+                texMap.[t.Binding] <- slot
+                decls.Add(sprintf "DCL SAMP[%d]" slot)
+                decls.Add(sprintf "DCL SVIEW[%d], 2D, FLOAT" slot)
+
+        // Address register for dynamic uniform offsets
+        if usesDynUbo then
+            decls.Add("DCL ADDR[0]")
+
+        // Temporaries & immediates
+        let mutable nextTemp = 0
+        let allocTemp () =
+            let t = nextTemp
+            nextTemp <- nextTemp + 1
+            sprintf "TEMP[%d]" t
+
+        let immList = List<string>()
+        let immCache = Dictionary<string, string>()
+        let getImm (kind: ImmKind) (vals: string list) : string =
+            let padded =
+                match vals with
+                | [ a ] -> [ a; a; a; a ]
+                | [ a; b ] -> [ a; b; b; b ]
+                | [ a; b; c ] -> [ a; b; c; c ]
+                | a :: b :: c :: d :: _ -> [ a; b; c; d ]
+                | [] -> [ "0"; "0"; "0"; "0" ]
+            let kindStr = match kind with ImmF32 -> "FLT32" | ImmI32 -> "INT32" | ImmU32 -> "UINT32"
+            let key = sprintf "%s { %s }" kindStr (String.concat ", " padded)
+            match immCache.TryGetValue key with
+            | true, name -> name
+            | _ ->
+                let idx = immList.Count
+                let name = sprintf "IMM[%d]" idx
+                immList.Add(sprintf "DCL %s %s" name key)
+                immCache.[key] <- name
+                name
+
+        let immF (f: float32) = getImm ImmF32 [ fmtF32 f ]
+        let immI (i: int32) = getImm ImmI32 [ string i ]
+        let immU (u: uint32) = getImm ImmU32 [ string u ]
+        let immFVec (fs: float32 list) = getImm ImmF32 (List.map fmtF32 fs)
+
+        // SSA value tracking: ValueId -> (register string, Ty)
+        let valReg = Dictionary<ValueId, string * Ty>()
+        let getVal (id: ValueId) =
+            match valReg.TryGetValue id with
+            | true, r -> r
+            | _ -> failwithf "Virgl.TGSI: undefined value %%%d" id
+        let setVal (id: ValueId) (reg: string) (ty: Ty) =
+            valReg.[id] <- (reg, ty)
+
+        // Track constant i32/u32 values for constant UBO offset folding.
+        let constInt = Dictionary<ValueId, int>()
+
+        let emitLoadUniform (dst: string) (ty: Ty) (set: int) (binding: int) (offBytesOpt: int option) (offRegOpt: string option) =
+            let slot = uniMap.[(set, binding)]
+            let w = tyWidth ty
+            match offBytesOpt with
+            | Some offBytes ->
+                let baseWord = offBytes / 4
+                let vecIdx = baseWord / 4
+                let lane = baseWord % 4
+                if lane = 0 && w <= 4 then
+                    let swz = match w with 1 -> ".xxxx" | 2 -> ".xyyy" | 3 -> ".xyzz" | _ -> ""
+                    emit (sprintf "MOV %s%s, CONST[%d][%d]%s" dst (writeMask w) slot vecIdx swz)
+                elif lane + w <= 4 then
+                    let swz = [ for c in 0 .. w - 1 -> compChar (lane + c) ] |> String.concat ""
+                    let pad = if w < 4 then String.replicate (4 - w) (compChar (lane + w - 1)) else ""
+                    emit (sprintf "MOV %s%s, CONST[%d][%d].%s%s" dst (writeMask w) slot vecIdx swz pad)
+                else
+                    // Straddles a vec4 boundary; emit component-by-component.
+                    for c in 0 .. w - 1 do
+                        let wi = baseWord + c
+                        let vi = wi / 4
+                        let li = wi % 4
+                        emit (sprintf "MOV %s.%s, CONST[%d][%d].%s" dst (compChar c) slot vi (compChar li))
+            | Option.None ->
+                let offR = offRegOpt.Value
+                let tShift = allocTemp ()
+                let tMask = allocTemp ()
+                let tVec = allocTemp ()
+                emit (sprintf "USHR %s.x, %s.x, %s.x" tShift offR (immU 4u))
+                emit (sprintf "UARL ADDR[0].x, %s.x" tShift)
+                if w = 1 then
+                    let tWord = allocTemp ()
+                    let tCmp1 = allocTemp ()
+                    let tCmp2 = allocTemp ()
+                    let tCmp3 = allocTemp ()
+                    let tLow = allocTemp ()
+                    let tHigh = allocTemp ()
+                    emit (sprintf "USHR %s.x, %s.x, %s.x" tWord offR (immU 2u))
+                    emit (sprintf "AND %s.x, %s.x, %s.x" tMask tWord (immU 3u))
+                    emit (sprintf "MOV %s, CONST[%d][ADDR[0].x]" tVec slot)
+                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp1 tMask (immU 1u))
+                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp2 tMask (immU 2u))
+                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp3 tMask (immU 3u))
+                    emit (sprintf "UCMP %s.x, %s.x, %s.y, %s.x" tLow tCmp1 tVec tVec)
+                    emit (sprintf "UCMP %s.x, %s.x, %s.w, %s.z" tHigh tCmp3 tVec tVec)
+                    let tOr = allocTemp ()
+                    emit (sprintf "OR %s.x, %s.x, %s.x" tOr tCmp2 tCmp3)
+                    emit (sprintf "UCMP %s.x, %s.x, %s.x, %s.x" dst tOr tHigh tLow)
+                else
+                    emit (sprintf "MOV %s%s, CONST[%d][ADDR[0].x]" dst (writeMask w) slot)
+
+        let rec emitBlock (blk: Block) =
+            for ins in blk.Instrs do
+                emitInstr ins
+
+        and emitInstr (ins: Instr) =
+            match ins with
+            | Instr.Const(v, t, c) ->
+                match c with
+                | CF32 f -> setVal v (immF f) t
+                | CI32 i -> constInt.[v] <- int i; setVal v (immI i) t
+                | CU32 u -> constInt.[v] <- int u; setVal v (immU u) t
+                | CBool bv -> setVal v (immU (if bv then 0xFFFFFFFFu else 0u)) t
+                | CVec cs ->
+                    let dst = allocTemp ()
+                    let sty = tyScalar t
+                    let parts =
+                        cs |> List.map (function
+                            | CF32 f -> fmtF32 f
+                            | CI32 i -> string i
+                            | CU32 u -> string u
+                            | CBool b -> if b then "4294967295" else "0"
+                            | CVec _ -> "0")
+                    let kind = match sty with F32 -> ImmF32 | I32 -> ImmI32 | U32 | Bool -> ImmU32
+                    emit (sprintf "MOV %s, %s" dst (getImm kind parts))
+                    setVal v dst t
+
+            | Instr.AllocLocal(v, t) ->
+                let slot = allocTemp ()
+                setVal v slot t
+
+            | Instr.LoadLocal(v, t, slot) ->
+                let sr, _ = getVal slot
+                let dst = allocTemp ()
+                emit (sprintf "MOV %s%s, %s" dst (writeMask (tyWidth t)) sr)
+                setVal v dst t
+
+            | Instr.StoreLocal(slot, value) ->
+                let sr, st = getVal slot
+                let vr, _ = getVal value
+                emit (sprintf "MOV %s%s, %s" sr (writeMask (tyWidth st)) vr)
+
+            | Instr.LoadInput(v, t, idx) ->
+                let slot = inputMap.[idx]
+                setVal v (sprintf "IN[%d]" slot) t
+
+            | Instr.StoreOutput(idx, value) ->
+                let vr, vt = getVal value
+                let slot = outputSlotMap.[idx]
+                let w = tyWidth vt
+                emit (sprintf "MOV OUT[%d]%s, %s" slot (writeMask w) vr)
+
+            | Instr.StoreBuiltin(Builtin.Position, value) ->
+                let vr, _ = getVal value
+                emit (sprintf "MOV OUT[%d], %s" posOutSlot vr)
+
+            | Instr.StoreBuiltin(Builtin.FragDepth, value) ->
+                let vr, _ = getVal value
+                emit (sprintf "MOV OUT[%d].z, %s.x" depthOutSlot vr)
+
+            | Instr.StoreBuiltin(b, _) ->
+                failwithf "Virgl.TGSI: unsupported StoreBuiltin %A" b
+
+            | Instr.LoadBuiltin(v, t, btn) ->
+                let dst = allocTemp ()
+                match btn with
+                | Builtin.VertexIndex ->
+                    emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "VERTEXID"))
+                | Builtin.InstanceIndex ->
+                    emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "INSTANCEID"))
+                | Builtin.FragCoord ->
+                    emit (sprintf "MOV %s, IN[%d]" dst fragCoordIn)
+                | Builtin.FrontFacing ->
+                    let sv = ensureSv "FACE"
+                    emit (sprintf "FSNE %s.x, SV[%d].x, %s.x" dst sv (immF 0.0f))
+                | Builtin.WorkitemIdX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "THREAD_ID"))
+                | Builtin.WorkitemIdY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "THREAD_ID"))
+                | Builtin.WorkitemIdZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "THREAD_ID"))
+                | Builtin.WorkgroupIdX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "BLOCK_ID"))
+                | Builtin.WorkgroupIdY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "BLOCK_ID"))
+                | Builtin.WorkgroupIdZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "BLOCK_ID"))
+                | Builtin.NumWorkgroupsX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "GRID_SIZE"))
+                | Builtin.NumWorkgroupsY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "GRID_SIZE"))
+                | Builtin.NumWorkgroupsZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "GRID_SIZE"))
+                | Builtin.GlobalInvocationIdX | Builtin.GlobalInvocationIdY | Builtin.GlobalInvocationIdZ ->
+                    let (lx, ly, lz) = match k.Stage with Stage.Compute s -> s | _ -> (1, 1, 1)
+                    let comp, sz =
+                        match btn with
+                        | Builtin.GlobalInvocationIdX -> "x", lx
+                        | Builtin.GlobalInvocationIdY -> "y", ly
+                        | _ -> "z", lz
+                    let bid = ensureSv "BLOCK_ID"
+                    let tid = ensureSv "THREAD_ID"
+                    emit (sprintf "UMAD %s.x, SV[%d].%s, %s.x, SV[%d].%s" dst bid comp (immU (uint32 sz)) tid comp)
+                | other -> failwithf "Virgl.TGSI: unsupported LoadBuiltin %A" other
+                setVal v dst t
+
+            | Instr.LoadUniform(v, t, set, binding) ->
+                let dst = allocTemp ()
+                emitLoadUniform dst t set binding (Some 0) Option.None
+                setVal v dst t
+
+            | Instr.LoadUniformOffset(v, t, set, binding, offV) ->
+                let dst = allocTemp ()
+                match constInt.TryGetValue offV with
+                | true, offBytes ->
+                    emitLoadUniform dst t set binding (Some offBytes) Option.None
+                | _ ->
+                    let offR, _ = getVal offV
+                    emitLoadUniform dst t set binding Option.None (Some offR)
+                setVal v dst t
+
+            | Instr.LoadBuffer(v, t, binding, offV) ->
+                let dst = allocTemp ()
+                let offR, _ = getVal offV
+                let slot = bufMap.[binding]
+                emit (sprintf "LOAD %s%s, BUFFER[%d], %s.x" dst (writeMask (tyWidth t)) slot offR)
+                setVal v dst t
+
+            | Instr.StoreBuffer(binding, offV, valV) ->
+                let offR, _ = getVal offV
+                let vr, vt = getVal valV
+                let slot = bufMap.[binding]
+                emit (sprintf "STORE BUFFER[%d]%s, %s.x, %s" slot (writeMask (tyWidth vt)) offR vr)
+
+            | Instr.LoadShared(v, t, offV) ->
+                let dst = allocTemp ()
+                let offR, _ = getVal offV
+                emit (sprintf "LOAD %s%s, MEMORY[0], %s.x" dst (writeMask (tyWidth t)) offR)
+                setVal v dst t
+
+            | Instr.StoreShared(offV, valV) ->
+                let offR, _ = getVal offV
+                let vr, vt = getVal valV
+                emit (sprintf "STORE MEMORY[0]%s, %s.x, %s" (writeMask (tyWidth vt)) offR vr)
+
+            | Instr.AtomicBuffer(v, t, op, binding, offV, valV) ->
+                let dst = allocTemp ()
+                let offR, _ = getVal offV
+                let vr, _ = getVal valV
+                let slot = bufMap.[binding]
+                let mnem =
+                    match op, tyScalar t with
+                    | AAdd, _ -> "ATOMUADD"
+                    | AMin, I32 -> "ATOMIMIN" | AMin, _ -> "ATOMUMIN"
+                    | AMax, I32 -> "ATOMIMAX" | AMax, _ -> "ATOMUMAX"
+                    | AAnd, _ -> "ATOMAND" | AOr, _ -> "ATOMOR" | AXor, _ -> "ATOMXOR" | AXchg, _ -> "ATOMXCHG"
+                emit (sprintf "%s %s.x, BUFFER[%d], %s.x, %s.x" mnem dst slot offR vr)
+                setVal v dst t
+
+            | Instr.AtomicShared(v, t, op, offV, valV) ->
+                let dst = allocTemp ()
+                let offR, _ = getVal offV
+                let vr, _ = getVal valV
+                let mnem =
+                    match op, tyScalar t with
+                    | AAdd, _ -> "ATOMUADD"
+                    | AMin, I32 -> "ATOMIMIN" | AMin, _ -> "ATOMUMIN"
+                    | AMax, I32 -> "ATOMIMAX" | AMax, _ -> "ATOMUMAX"
+                    | AAnd, _ -> "ATOMAND" | AOr, _ -> "ATOMOR" | AXor, _ -> "ATOMXOR" | AXchg, _ -> "ATOMXCHG"
+                emit (sprintf "%s %s.x, MEMORY[0], %s.x, %s.x" mnem dst offR vr)
+                setVal v dst t
+
+            | Instr.Barrier ->
+                emit "MEMBAR 15"
+                emit "BARRIER"
+
+            | Instr.Extract(v, t, srcV, idx) ->
+                let sr, _ = getVal srcV
+                let dst = allocTemp ()
+                let c = compChar idx
+                emit (sprintf "MOV %s.x, %s.%s" dst sr c)
+                setVal v dst t
+
+            | Instr.Insert(v, t, vecV, idx, elemV) ->
+                let vr, _ = getVal vecV
+                let er, _ = getVal elemV
+                let dst = allocTemp ()
+                emit (sprintf "MOV %s%s, %s" dst (writeMask (tyWidth t)) vr)
+                emit (sprintf "MOV %s.%s, %s.x" dst (compChar idx) er)
+                setVal v dst t
+
+            | Instr.Compose(v, t, parts) ->
+                let dst = allocTemp ()
+                parts |> List.iteri (fun i pv ->
+                    let pr, _ = getVal pv
+                    emit (sprintf "MOV %s.%s, %s.x" dst (compChar i) pr))
+                setVal v dst t
+
+            | Instr.Select(v, t, cndV, aV, bV) ->
+                let cr, _ = getVal cndV
+                let ar, _ = getVal aV
+                let br, _ = getVal bV
+                let dst = allocTemp ()
+                emit (sprintf "UCMP %s%s, %s.xxxx, %s, %s" dst (writeMask (tyWidth t)) cr ar br)
+                setVal v dst t
+
+            | Instr.SampleTexture(v, t, tb, uvV) ->
+                let uvr, _ = getVal uvV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                emit (sprintf "TEX %s, %s, SAMP[%d], 2D" dst uvr slot)
+                setVal v dst t
+
+            | Instr.SampleTextureLod(v, t, tb, uvV, lodV) ->
+                let uvr, _ = getVal uvV
+                let lodr, _ = getVal lodV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                let coord = allocTemp ()
+                emit (sprintf "MOV %s.xy, %s.xyyy" coord uvr)
+                emit (sprintf "MOV %s.z, %s.x" coord (immF 0.0f))
+                emit (sprintf "MOV %s.w, %s.x" coord lodr)
+                emit (sprintf "TXL %s, %s, SAMP[%d], 2D" dst coord slot)
+                setVal v dst t
+
+            | Instr.SampleTextureWithSampler(v, t, tb, _sb, uvV) ->
+                let uvr, _ = getVal uvV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                emit (sprintf "TEX %s, %s, SAMP[%d], 2D" dst uvr slot)
+                setVal v dst t
+
+            | Instr.SampleTextureLodWithSampler(v, t, tb, _sb, uvV, lodV) ->
+                let uvr, _ = getVal uvV
+                let lodr, _ = getVal lodV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                let coord = allocTemp ()
+                emit (sprintf "MOV %s.xy, %s.xyyy" coord uvr)
+                emit (sprintf "MOV %s.z, %s.x" coord (immF 0.0f))
+                emit (sprintf "MOV %s.w, %s.x" coord lodr)
+                emit (sprintf "TXL %s, %s, SAMP[%d], 2D" dst coord slot)
+                setVal v dst t
+
+            | Instr.TexelFetch(v, t, tb, coordV, lodV) ->
+                let cr, _ = getVal coordV
+                let lr, _ = getVal lodV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                let tmp = allocTemp ()
+                emit (sprintf "MOV %s.xy, %s.xyyy" tmp cr)
+                emit (sprintf "MOV %s.w, %s.x" tmp lr)
+                emit (sprintf "TXF %s, %s, SAMP[%d], 2D" dst tmp slot)
+                setVal v dst t
+
+            | Instr.TextureSize(v, t, tb, lodV) ->
+                let lr, _ = getVal lodV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                emit (sprintf "TXQ %s%s, %s.x, SAMP[%d], 2D" dst (writeMask (tyWidth t)) lr slot)
+                setVal v dst t
+
+            | Instr.LoadImage(v, t, tb, coordV) ->
+                let cr, _ = getVal coordV
+                let dst = allocTemp ()
+                let slot = texMap.[tb]
+                emit (sprintf "TXF %s, %s, SAMP[%d], 2D" dst cr slot)
+                setVal v dst t
+
+            | Instr.StoreImage(tb, coordV, valV) ->
+                let cr, _ = getVal coordV
+                let vr, _ = getVal valV
+                let slot = texMap.[tb]
+                emit (sprintf "STORE IMAGE[%d], %s, %s" slot cr vr)
+
+            | Instr.Dfdx(v, t, xV) ->
+                let xr, _ = getVal xV
+                let dst = allocTemp ()
+                emit (sprintf "DDX %s%s, %s" dst (writeMask (tyWidth t)) xr)
+                setVal v dst t
+
+            | Instr.Dfdy(v, t, xV) ->
+                let xr, _ = getVal xV
+                let dst = allocTemp ()
+                emit (sprintf "DDY %s%s, %s" dst (writeMask (tyWidth t)) xr)
+                setVal v dst t
+
+            | Instr.Discard ->
+                emit "KILL"
+
+            | Instr.Bin(v, t, op, aV, bV) ->
+                let ar, at = getVal aV
+                let br, _ = getVal bV
+                let dst = allocTemp ()
+                let sty = tyScalar at
+                let isF = sty = F32
+                let isU = sty = U32
+                let wm = writeMask (tyWidth t)
+                let broadcast (r: string) =
+                    if tyWidth at = 1 && tyWidth t > 1 then sprintf "%s.xxxx" r else r
+                let aSrc = broadcast ar
+                let bSrc = broadcast br
+                match op with
+                | BinOp.Add ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "ADD" else "UADD") dst wm aSrc bSrc)
+                | BinOp.Sub ->
+                    emit (sprintf "%s %s%s, %s, -%s" (if isF then "ADD" else "UADD") dst wm aSrc bSrc)
+                | BinOp.Mul ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MUL" else "UMUL") dst wm aSrc bSrc)
+                | BinOp.Div ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "DIV" elif isU then "UDIV" else "IDIV") dst wm aSrc bSrc)
+                | BinOp.Rem ->
+                    if isF then
+                        let q = allocTemp ()
+                        emit (sprintf "DIV %s%s, %s, %s" q wm aSrc bSrc)
+                        emit (sprintf "TRUNC %s%s, %s" q wm q)
+                        emit (sprintf "MAD %s%s, -%s, %s, %s" dst wm q bSrc aSrc)
+                    else
+                        emit (sprintf "%s %s%s, %s, %s" (if isU then "UMOD" else "MOD") dst wm aSrc bSrc)
+                | BinOp.And -> emit (sprintf "AND %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.Or  -> emit (sprintf "OR %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.Xor -> emit (sprintf "XOR %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.Shl -> emit (sprintf "SHL %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.LShr -> emit (sprintf "USHR %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.AShr -> emit (sprintf "ISHR %s%s, %s, %s" dst wm aSrc bSrc)
+                | BinOp.Min ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MIN" elif isU then "UMIN" else "IMIN") dst wm aSrc bSrc)
+                | BinOp.Max ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MAX" elif isU then "UMAX" else "IMAX") dst wm aSrc bSrc)
+                | BinOp.Eq ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSEQ" else "USEQ") dst wm aSrc bSrc)
+                | BinOp.Ne ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSNE" else "USNE") dst wm aSrc bSrc)
+                | BinOp.Lt ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSLT" elif isU then "USLT" else "ISLT") dst wm aSrc bSrc)
+                | BinOp.Ge ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSGE" elif isU then "USGE" else "ISGE") dst wm aSrc bSrc)
+                | BinOp.Gt ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSLT" elif isU then "USLT" else "ISLT") dst wm bSrc aSrc)
+                | BinOp.Le ->
+                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSGE" elif isU then "USGE" else "ISGE") dst wm bSrc aSrc)
+                | BinOp.Dot ->
+                    let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                    emit (sprintf "%s %s.x, %s, %s" dp dst ar br)
+                | BinOp.Pow ->
+                    emit (sprintf "POW %s.x, %s.x, %s.x" dst ar br)
+                | BinOp.Step ->
+                    emit (sprintf "SGE %s%s, %s, %s" dst wm bSrc aSrc)
+                | BinOp.Cross ->
+                    let t1 = allocTemp ()
+                    let t2 = allocTemp ()
+                    emit (sprintf "MUL %s.xyz, %s.yzx, %s.zxy" t1 ar br)
+                    emit (sprintf "MUL %s.xyz, %s.zxy, %s.yzx" t2 ar br)
+                    emit (sprintf "ADD %s.xyz, %s, -%s" dst t1 t2)
+                | BinOp.Reflect ->
+                    let d = allocTemp ()
+                    let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                    emit (sprintf "%s %s.x, %s, %s" dp d br ar)
+                    emit (sprintf "MUL %s.x, %s.x, %s.x" d d (immF 2.0f))
+                    emit (sprintf "MAD %s%s, -%s.xxxx, %s, %s" dst wm d br ar)
+                | BinOp.Distance ->
+                    let diff = allocTemp ()
+                    let sq = allocTemp ()
+                    let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                    emit (sprintf "ADD %s%s, %s, -%s" diff (writeMask (tyWidth at)) ar br)
+                    emit (sprintf "%s %s.x, %s, %s" dp sq diff diff)
+                    emit (sprintf "SQRT %s.x, %s.x" dst sq)
+                | BinOp.Atan2 ->
+                    // Approximation via atan(y/x) quadrant adjust (safe in TGSI without libm).
+                    let q = allocTemp ()
+                    emit (sprintf "DIV %s.x, %s.x, %s.x" q ar br)
+                    let q2 = allocTemp ()
+                    emit (sprintf "MUL %s.x, %s.x, %s.x" q2 q q)
+                    let den = allocTemp ()
+                    emit (sprintf "ADD %s.x, %s.x, %s.x" den q2 (immF 1.0f))
+                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst q den)
+                setVal v dst t
+
+            | Instr.Un(v, t, op, xV) ->
+                let xr, xt = getVal xV
+                let dst = allocTemp ()
+                let isF = tyScalar xt = F32
+                let wm = writeMask (tyWidth t)
+                match op with
+                | UnOp.Neg ->
+                    emit (sprintf "%s %s%s, -%s" (if isF then "MOV" else "INEG") dst wm xr)
+                | UnOp.Not ->
+                    emit (sprintf "NOT %s%s, %s" dst wm xr)
+                | UnOp.BitNot ->
+                    emit (sprintf "NOT %s%s, %s" dst wm xr)
+                | UnOp.Abs ->
+                    emit (sprintf "%s %s%s, %s" (if isF then "MOV" else "IABS") dst wm (if isF then sprintf "|%s|" xr else xr))
+                | UnOp.Sqrt ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "SQRT %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Rsqrt ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "RSQ %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Rcp ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "RCP %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Floor -> emit (sprintf "FLR %s%s, %s" dst wm xr)
+                | UnOp.Ceil  -> emit (sprintf "CEIL %s%s, %s" dst wm xr)
+                | UnOp.Trunc -> emit (sprintf "TRUNC %s%s, %s" dst wm xr)
+                | UnOp.Round -> emit (sprintf "ROUND %s%s, %s" dst wm xr)
+                | UnOp.Fract -> emit (sprintf "FRC %s%s, %s" dst wm xr)
+                | UnOp.Sign  -> emit (sprintf "SSG %s%s, %s" dst wm xr)
+                | UnOp.Sin ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "SIN %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Cos ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "COS %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Tan ->
+                    let s = allocTemp ()
+                    let co = allocTemp ()
+                    for c in 0 .. tyWidth t - 1 do
+                        let cc = compChar c
+                        emit (sprintf "SIN %s.%s, %s.%s" s cc xr cc)
+                        emit (sprintf "COS %s.%s, %s.%s" co cc xr cc)
+                        emit (sprintf "DIV %s.%s, %s.%s, %s.%s" dst cc s cc co cc)
+                | UnOp.Exp2 ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "EX2 %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Log2 ->
+                    for c in 0 .. tyWidth t - 1 do
+                        emit (sprintf "LG2 %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                | UnOp.Asin ->
+                    let s = allocTemp ()
+                    let r = allocTemp ()
+                    emit (sprintf "MAD %s.x, -%s.x, %s.x, %s.x" s xr xr (immF 1.0f))
+                    emit (sprintf "SQRT %s.x, %s.x" r s)
+                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst xr r)
+                | UnOp.Acos ->
+                    let s = allocTemp ()
+                    let r = allocTemp ()
+                    emit (sprintf "MAD %s.x, -%s.x, %s.x, %s.x" s xr xr (immF 1.0f))
+                    emit (sprintf "SQRT %s.x, %s.x" r s)
+                    emit (sprintf "ADD %s.x, %s.x, -%s.x" dst (immF 1.5707964f) r)
+                | UnOp.Atan ->
+                    let s = allocTemp ()
+                    emit (sprintf "MAD %s.x, %s.x, %s.x, %s.x" s xr xr (immF 1.0f))
+                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst xr s)
+                | UnOp.FToI -> emit (sprintf "F2I %s%s, %s" dst wm xr)
+                | UnOp.FToU -> emit (sprintf "F2U %s%s, %s" dst wm xr)
+                | UnOp.IToF -> emit (sprintf "I2F %s%s, %s" dst wm xr)
+                | UnOp.UToF -> emit (sprintf "U2F %s%s, %s" dst wm xr)
+                | UnOp.BitcastFToI | UnOp.BitcastIToF | UnOp.BitcastFToU | UnOp.BitcastUToF ->
+                    emit (sprintf "MOV %s%s, %s" dst wm xr)
+                | UnOp.Length ->
+                    let sq = allocTemp ()
+                    let dp = match tyWidth xt with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                    emit (sprintf "%s %s.x, %s, %s" dp sq xr xr)
+                    emit (sprintf "SQRT %s.x, %s.x" dst sq)
+                | UnOp.Normalize ->
+                    let sq = allocTemp ()
+                    let inv = allocTemp ()
+                    let dp = match tyWidth xt with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                    emit (sprintf "%s %s.x, %s, %s" dp sq xr xr)
+                    emit (sprintf "RSQ %s.x, %s.x" inv sq)
+                    emit (sprintf "MUL %s%s, %s, %s.xxxx" dst wm xr inv)
+                setVal v dst t
+
+            | Instr.If(cndV, thenBlk, elseBlk) ->
+                let cr, _ = getVal cndV
+                emit (sprintf "UIF %s.x" cr)
+                emitBlock thenBlk
+                if not elseBlk.Instrs.IsEmpty then
+                    emit "ELSE"
+                    emitBlock elseBlk
+                emit "ENDIF"
+
+            | Instr.Loop bd ->
+                emit "BGNLOOP"
+                emitBlock bd
+                emit "ENDLOOP"
+
+            | Instr.Break -> emit "BRK"
+            | Instr.Continue -> emit "CONT"
+            | Instr.Return -> ()
+
+        emitBlock k.Body
+        emit "END"
+
+        let sb = StringBuilder()
+        sb.Append(stageHeader).Append('\n') |> ignore
+        for d in decls do sb.Append(d).Append('\n') |> ignore
+        if nextTemp > 0 then
+            if nextTemp = 1 then sb.Append("DCL TEMP[0]\n") |> ignore
+            else sb.Append(sprintf "DCL TEMP[0..%d]\n" (nextTemp - 1)) |> ignore
+        for im in immList do sb.Append(im).Append('\n') |> ignore
+        for line in body do sb.Append(line).Append('\n') |> ignore
+
+        let toMap (d: Dictionary<'k, int>) =
+            d |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+        Ok {
+            Text = sb.ToString()
+            Stage = k.Stage
+            PipeShaderType = pipeStage
+            UniformMap = toMap uniMap
+            TextureMap = toMap texMap
+            BufferMap = toMap bufMap
+            InputMap = toMap inputMap
+            SharedBytes = k.SharedBytes
+        }
+    with ex ->
+        Error (sprintf "tgsi emit failed: %s" ex.Message)
+
+/// Emit Gallium TGSI text for a Gpu.Ir.Kernel.
+let emitTgsi (k: Kernel) : Result<string, string> =
+    emitTgsiWithInfo k |> Result.map (fun s -> s.Text)

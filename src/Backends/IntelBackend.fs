@@ -476,6 +476,11 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                 | UnOp.Neg -> l.Alu Ops.MOV d [ modded true false ] |> ignore
                 | UnOp.Abs -> l.Alu Ops.MOV d [ modded false true ] |> ignore
                 | UnOp.Not -> l.Alu OP_NOT d [ sa ] |> ignore
+                | UnOp.BitNot -> l.Alu OP_NOT d [ sa ] |> ignore
+                | UnOp.BitcastFToI | UnOp.BitcastIToF | UnOp.BitcastFToU | UnOp.BitcastUToF ->
+                    l.Alu Ops.MOV (cd r c Ty.UD) [ cs xa c Ty.UD ] |> ignore
+                | UnOp.FToI | UnOp.FToU | UnOp.IToF | UnOp.UToF ->
+                    l.Alu Ops.MOV d [ cs xa c (hw xa) ] |> ignore
                 | UnOp.Floor -> l.Alu OP_RNDD d [ sa ] |> ignore
                 | UnOp.Trunc -> l.Alu OP_RNDZ d [ sa ] |> ignore
                 | UnOp.Ceil ->

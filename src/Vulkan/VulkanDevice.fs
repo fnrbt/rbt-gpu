@@ -403,7 +403,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 app.applicationVersion <- 1u
                 app.pEngineName <- engName
                 app.engineVersion <- 1u
-                app.apiVersion <- (1u <<< 22) // VK_API_VERSION_1_0
+                app.apiVersion <- (1u <<< 22) ||| (1u <<< 12) // VK_API_VERSION_1_1 (negative viewport height)
 
                 let hApp = GCHandle.Alloc(app, GCHandleType.Pinned)
                 try
