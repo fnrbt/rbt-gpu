@@ -5,6 +5,7 @@
     <RootNamespace>Rbt.Gpu.Vulkan</RootNamespace>
     <PackageId>Rbt.Gpu.Vulkan</PackageId>
     <Version>0.1.0</Version>
+    <Description>Pure-F# Linux Vulkan 1.0 IGpuDevice backend over libvulkan.so.1 with Lavapipe fallback.</Description>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>

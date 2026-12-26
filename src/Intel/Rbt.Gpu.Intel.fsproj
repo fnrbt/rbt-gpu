@@ -5,6 +5,7 @@
     <RootNamespace>Gpu.Intel</RootNamespace>
     <PackageId>Rbt.Gpu.Intel</PackageId>
     <Version>0.1.0</Version>
+    <Description>Intel Gen12 (Xe-LP) EU ISA decoder, disassembler, encoder, SWSB scheduler, GKP packager, and emulator.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>

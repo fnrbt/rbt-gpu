@@ -128,6 +128,8 @@ type Instr =
     | StoreBuffer of int * ValueId * ValueId           // (binding, byte offset, value)
     | SampleTexture of ValueId * Ty * int * ValueId    // (binding, uv)
     | SampleTextureLod of ValueId * Ty * int * ValueId * ValueId // (binding, uv, lod)
+    | SampleTextureWithSampler of ValueId * Ty * texBinding: int * sampBinding: int * uv: ValueId
+    | SampleTextureLodWithSampler of ValueId * Ty * texBinding: int * sampBinding: int * uv: ValueId * lod: ValueId
     | TexelFetch of ValueId * Ty * int * ValueId * ValueId       // (binding, coord, lod)
     | TextureSize of ValueId * Ty * int * ValueId                // (binding, lod)
     | Dfdx of ValueId * Ty * ValueId
@@ -301,6 +303,10 @@ module Print =
             line (sprintf "%%%d : %s = sample tex[%d] %%%d" v (ty t) b uv)
         | Instr.SampleTextureLod(v, t, b, uv, lod) ->
             line (sprintf "%%%d : %s = sample_lod tex[%d] %%%d %%%d" v (ty t) b uv lod)
+        | Instr.SampleTextureWithSampler(v, t, tb, sb, uv) ->
+            line (sprintf "%%%d : %s = sample tex[%d] smp[%d] %%%d" v (ty t) tb sb uv)
+        | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) ->
+            line (sprintf "%%%d : %s = sample_lod tex[%d] smp[%d] %%%d %%%d" v (ty t) tb sb uv lod)
         | Instr.TexelFetch(v, t, b, coord, lod) ->
             line (sprintf "%%%d : %s = texel_fetch tex[%d] %%%d %%%d" v (ty t) b coord lod)
         | Instr.TextureSize(v, t, b, lod) ->
@@ -455,6 +461,8 @@ module Validate =
                 | Instr.Select(v, _, c, x, y)      -> useVal c; useVal x; useVal y; define v
                 | Instr.SampleTexture(v, _, b, uv) -> checkImage b; useVal uv; define v
                 | Instr.SampleTextureLod(v, _, b, uv, lod) -> checkImage b; useVal uv; useVal lod; define v
+                | Instr.SampleTextureWithSampler(v, _, tb, _, uv) -> checkImage tb; useVal uv; define v
+                | Instr.SampleTextureLodWithSampler(v, _, tb, _, uv, lod) -> checkImage tb; useVal uv; useVal lod; define v
                 | Instr.TexelFetch(v, _, b, c, lod) -> checkImage b; useVal c; useVal lod; define v
                 | Instr.TextureSize(v, _, b, lod)  -> checkImage b; useVal lod; define v
                 | Instr.Dfdx(v, _, x) ->
@@ -506,6 +514,8 @@ module Optimize =
         | Instr.StoreBuffer(b, off, x) -> Instr.StoreBuffer(b, f off, f x)
         | Instr.SampleTexture(v, t, b, uv) -> Instr.SampleTexture(v, t, b, f uv)
         | Instr.SampleTextureLod(v, t, b, uv, lod) -> Instr.SampleTextureLod(v, t, b, f uv, f lod)
+        | Instr.SampleTextureWithSampler(v, t, tb, sb, uv) -> Instr.SampleTextureWithSampler(v, t, tb, sb, f uv)
+        | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) -> Instr.SampleTextureLodWithSampler(v, t, tb, sb, f uv, f lod)
         | Instr.TexelFetch(v, t, b, c, lod) -> Instr.TexelFetch(v, t, b, f c, f lod)
         | Instr.TextureSize(v, t, b, lod) -> Instr.TextureSize(v, t, b, f lod)
         | Instr.Dfdx(v, t, x) -> Instr.Dfdx(v, t, f x)
@@ -559,6 +569,8 @@ module Optimize =
             | Instr.LoadUniformOffset(v, _, _, _, _)
             | Instr.SampleTexture(v, _, _, _)
             | Instr.SampleTextureLod(v, _, _, _, _)
+            | Instr.SampleTextureWithSampler(v, _, _, _, _)
+            | Instr.SampleTextureLodWithSampler(v, _, _, _, _, _)
             | Instr.TexelFetch(v, _, _, _, _)
             | Instr.TextureSize(v, _, _, _)
             | Instr.Dfdx(v, _, _)

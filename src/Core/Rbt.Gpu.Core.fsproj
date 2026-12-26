@@ -5,6 +5,7 @@
     <RootNamespace>Rbt.Gpu.Core</RootNamespace>
     <PackageId>Rbt.Gpu.Core</PackageId>
     <Version>0.1.0</Version>
+    <Description>Portable GPU shader IR (vertex/fragment/compute), RGIR binary codec, and WebGPU-shaped IGpuDevice contract.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>

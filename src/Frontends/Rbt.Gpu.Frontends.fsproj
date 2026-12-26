@@ -5,11 +5,13 @@
     <RootNamespace>Gpu</RootNamespace>
     <PackageId>Rbt.Gpu.Frontends</PackageId>
     <Version>0.1.0</Version>
+    <Description>Pure-F# shader frontends lowering F# quotations, GLSL ES 1.00/3.00, and WGSL to Gpu.Ir.</Description>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Quotation.fs" />
     <Compile Include="Glsl.fs" />
+    <Compile Include="Wgsl.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

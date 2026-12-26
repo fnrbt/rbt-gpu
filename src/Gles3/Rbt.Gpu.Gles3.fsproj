@@ -5,6 +5,7 @@
     <RootNamespace>Rbt.Gpu.Gles3</RootNamespace>
     <PackageId>Rbt.Gpu.Gles3</PackageId>
     <Version>0.1.0</Version>
+    <Description>Pure-F# OpenGL ES 3.0 / WebGL2 state machine layered on IGpuDevice and Gpu.Glsl.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>

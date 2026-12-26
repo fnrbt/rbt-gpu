@@ -178,6 +178,10 @@ and private writeInstr (w: BinaryWriter) (ins: Instr) =
         w.Write 35uy
     | Instr.Return ->
         w.Write 36uy
+    | Instr.SampleTextureWithSampler(v, t, tb, sb, uv) ->
+        w.Write 37uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write uv
+    | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) ->
+        w.Write 38uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write uv; w.Write lod
 
 let encode (k: Kernel) : byte[] =
     use ms = new MemoryStream()
@@ -395,6 +399,12 @@ and private readInstr (depth: int) (totalInstrs: int ref) (r: Reader) : Instr =
     | 34uy -> Instr.Break
     | 35uy -> Instr.Continue
     | 36uy -> Instr.Return
+    | 37uy ->
+        let v = r.I32() in let t = readTy 0 r in let tb = r.I32() in let sb = r.I32()
+        Instr.SampleTextureWithSampler(v, t, tb, sb, r.I32())
+    | 38uy ->
+        let v = r.I32() in let t = readTy 0 r in let tb = r.I32() in let sb = r.I32() in let uv = r.I32()
+        Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, r.I32())
     | x -> bad (sprintf "unknown instruction tag %d" x)
 
 let decode (bytes: byte[]) : Result<Kernel, string> =
