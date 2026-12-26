@@ -275,6 +275,22 @@ let private mapVertexFormat (size: int) (glType: uint32) (normalized: bool) : Ve
     | t, 4 when t = GL_UNSIGNED_BYTE && normalized -> VertexFormat.Unorm8x4, 4
     | _ -> VertexFormat.Float32x4, size * 4
 
+let private mapIrTyToVertexFormat (t: Gpu.Ir.Ty) : VertexFormat =
+    match t with
+    | Scalar F32 -> VertexFormat.Float32
+    | Vec(F32, 2) -> VertexFormat.Float32x2
+    | Vec(F32, 3) -> VertexFormat.Float32x3
+    | Vec(F32, 4) -> VertexFormat.Float32x4
+    | Scalar I32 -> VertexFormat.Int32
+    | Vec(I32, 2) -> VertexFormat.Int32x2
+    | Vec(I32, 3) -> VertexFormat.Int32x3
+    | Vec(I32, 4) -> VertexFormat.Int32x4
+    | Scalar U32 -> VertexFormat.Uint32
+    | Vec(U32, 2) -> VertexFormat.Uint32x2
+    | Vec(U32, 3) -> VertexFormat.Uint32x3
+    | Vec(U32, 4) -> VertexFormat.Uint32x4
+    | _ -> VertexFormat.Float32x4
+
 let private convertPixelsToRgba8 (w: int) (h: int) (srcFmt: uint32) (srcType: uint32) (unpackAlign: int) (flipY: bool) (src: byte[]) : byte[] =
     let comps =
         match srcFmt with
@@ -371,6 +387,19 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             MagFilter = FilterMode.Nearest; MinFilter = FilterMode.Nearest; MipmapFilter = FilterMode.Nearest
             MaxAnisotropy = 1.0f; Compare = Option.None
         }
+
+    // Constant (disabled) vertex attribute buffer: 16 slots x 16 bytes (default 0,0,0,1)
+    let defaultAttribData =
+        let arr = Array.zeroCreate<byte> 256
+        let one = BitConverter.GetBytes 1.0f
+        for i in 0 .. 15 do
+            Buffer.BlockCopy(one, 0, arr, i * 16 + 12, 4)
+        arr
+    let mutable defaultAttribDirty = true
+    let defaultAttribBuf =
+        device.CreateBuffer { Size = 256UL; Usage = BufferUsage.Vertex ||| BufferUsage.CopyDst; Label = "gl_default_attribs" }
+    let mutable fanIndexBuf : GpuBuffer option = Option.None
+    let mutable fanIndexCap = 0UL
 
     // Object tables (1-based IDs)
     let mutable nextId = 1u
@@ -798,10 +827,13 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                     Label = sprintf "gl_buf_%d" bid
                 })
                 b.Size <- allocSz
+            if b.Data.Length <> int allocSz then
+                b.Data <- Array.zeroCreate<byte> (int allocSz)
             match data with
             | Some bytes when bytes.Length > 0 ->
                 device.WriteBuffer(b.Gpu.Value, 0UL, bytes)
-                b.Data <- bytes
+                let n = min bytes.Length b.Data.Length
+                Buffer.BlockCopy(bytes, 0, b.Data, 0, n)
             | _ -> ()
 
     member _.BufferSubData(target: uint32, offset: uint64, data: byte[]) =
@@ -809,6 +841,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         match buffers.TryGetValue bid with
         | true, b when b.Gpu.IsSome && data.Length > 0 ->
             device.WriteBuffer(b.Gpu.Value, offset, data)
+            let off = int offset
+            if off >= 0 && off < b.Data.Length then
+                let n = min data.Length (b.Data.Length - off)
+                Buffer.BlockCopy(data, 0, b.Data, off, n)
         | _ -> lastError <- GL_INVALID_OPERATION
 
     member _.BindBufferBase(target: uint32, index: uint32, bufId: uint32) =
@@ -845,6 +881,24 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             a.Stride <- stride; a.Offset <- offset; a.BufferId <- boundArrayBuffer
     member _.VertexAttribDivisor(idx: uint32, divisor: uint32) =
         if int idx < 16 then (getVao ()).Attribs.[int idx].Divisor <- divisor
+    member this.VertexAttrib1f(idx: uint32, x: float32) = this.VertexAttrib4f(idx, x, 0.0f, 0.0f, 1.0f)
+    member this.VertexAttrib2f(idx: uint32, x: float32, y: float32) = this.VertexAttrib4f(idx, x, y, 0.0f, 1.0f)
+    member this.VertexAttrib3f(idx: uint32, x: float32, y: float32, z: float32) = this.VertexAttrib4f(idx, x, y, z, 1.0f)
+    member _.VertexAttrib4f(idx: uint32, x: float32, y: float32, z: float32, w: float32) =
+        if int idx < 16 then
+            let off = int idx * 16
+            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            defaultAttribDirty <- true
+    member _.VertexAttribI4i(idx: uint32, x: int, y: int, z: int, w: int) =
+        if int idx < 16 then
+            let off = int idx * 16
+            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            defaultAttribDirty <- true
+    member _.VertexAttribI4ui(idx: uint32, x: uint32, y: uint32, z: uint32, w: uint32) =
+        if int idx < 16 then
+            let off = int idx * 16
+            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            defaultAttribDirty <- true
 
     // Textures & Samplers
     member _.ActiveTexture(unit: uint32) =
@@ -1490,29 +1544,100 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             let fsComp = p.FsCompiled.Value
 
             // Build vertex buffer layouts matching VS input locations
+            if defaultAttribDirty then
+                flushFences ()
+                device.WriteBuffer(defaultAttribBuf, 0UL, defaultAttribData)
+                defaultAttribDirty <- false
             let vbLayouts = List<VertexBufferLayout>()
             let vbBinds = List<uint32 * GpuBuffer * uint64>()
             let layoutKey = System.Text.StringBuilder()
             for inp in vsComp.Inputs do
                 if inp.Location >= 0 && inp.Location < 16 then
                     let a = vao.Attribs.[inp.Location]
-                    if a.Enabled then
-                        match buffers.TryGetValue a.BufferId with
-                        | true, bo when bo.Gpu.IsSome ->
-                            let slot = uint32 vbLayouts.Count
-                            let vFmt, tight = mapVertexFormat a.Size a.GlType a.Normalized
-                            let stride = if a.Stride > 0 then uint64 a.Stride else uint64 tight
-                            let step = if a.Divisor > 0u then VertexStepMode.Instance else VertexStepMode.Vertex
-                            vbLayouts.Add {
-                                ArrayStride = stride; StepMode = step
-                                Attributes = [| { Format = vFmt; Offset = a.Offset; ShaderLocation = uint32 inp.Location } |]
-                            }
-                            vbBinds.Add(slot, bo.Gpu.Value, 0UL)
-                            layoutKey.Append(sprintf "%d:%A:%d:%A|" inp.Location vFmt stride step) |> ignore
-                        | _ -> ()
+                    let bound =
+                        if a.Enabled then
+                            match buffers.TryGetValue a.BufferId with
+                            | true, bo when bo.Gpu.IsSome -> Some bo.Gpu.Value
+                            | _ -> Option.None
+                        else Option.None
+                    match bound with
+                    | Some gBuf ->
+                        let slot = uint32 vbLayouts.Count
+                        let vFmt, tight = mapVertexFormat a.Size a.GlType a.Normalized
+                        let stride = if a.Stride > 0 then uint64 a.Stride else uint64 tight
+                        let step = if a.Divisor > 0u then VertexStepMode.Instance else VertexStepMode.Vertex
+                        vbLayouts.Add {
+                            ArrayStride = stride; StepMode = step
+                            Attributes = [| { Format = vFmt; Offset = a.Offset; ShaderLocation = uint32 inp.Location } |]
+                        }
+                        vbBinds.Add(slot, gBuf, 0UL)
+                        layoutKey.Append(sprintf "%d:%A:%d:%A|" inp.Location vFmt stride step) |> ignore
+                    | Option.None ->
+                        let slot = uint32 vbLayouts.Count
+                        let vFmt = mapIrTyToVertexFormat inp.IrTy
+                        vbLayouts.Add {
+                            ArrayStride = 0UL; StepMode = VertexStepMode.Vertex
+                            Attributes = [| { Format = vFmt; Offset = 0UL; ShaderLocation = uint32 inp.Location } |]
+                        }
+                        vbBinds.Add(slot, defaultAttribBuf, uint64 (inp.Location * 16))
+                        layoutKey.Append(sprintf "%d:Const:%A|" inp.Location vFmt) |> ignore
+
+            // Build triangle fan index buffer if needed (Vulkan lacks native TriangleFan on all paths/topologies)
+            let isFan = (mode = GL_TRIANGLE_FAN)
+            if isFan && count < 3 then () else
+            let fanTriCount = if isFan then (count - 2) * 3 else 0
+            let fanUpload =
+                if not isFan then Option.None
+                else
+                    let triIdx = Array.zeroCreate<uint32> fanTriCount
+                    if not isIndexed then
+                        let fv = uint32 firstVert
+                        for k in 0 .. count - 3 do
+                            triIdx.[k * 3] <- fv
+                            triIdx.[k * 3 + 1] <- fv + uint32 (k + 1)
+                            triIdx.[k * 3 + 2] <- fv + uint32 (k + 2)
+                        Some triIdx
+                    else
+                        match buffers.TryGetValue vao.ElementBufferId with
+                        | true, ib ->
+                            let src = ib.Data
+                            let off = int indexOffset
+                            let readIdx (k: int) : uint32 =
+                                if indexType = GL_UNSIGNED_BYTE then
+                                    let p = off + k
+                                    if p >= 0 && p < src.Length then uint32 src.[p] else 0u
+                                elif indexType = GL_UNSIGNED_SHORT then
+                                    let p = off + k * 2
+                                    if p >= 0 && p + 1 < src.Length then uint32 (BitConverter.ToUInt16(src, p)) else 0u
+                                else
+                                    let p = off + k * 4
+                                    if p >= 0 && p + 3 < src.Length then BitConverter.ToUInt32(src, p) else 0u
+                            let i0 = readIdx 0
+                            for k in 0 .. count - 3 do
+                                triIdx.[k * 3] <- i0
+                                triIdx.[k * 3 + 1] <- readIdx (k + 1)
+                                triIdx.[k * 3 + 2] <- readIdx (k + 2)
+                            Some triIdx
+                        | _ -> Option.None
+            if isFan && fanUpload.IsNone then () else
+            match fanUpload with
+            | Some triIdx ->
+                let needBytes = uint64 (triIdx.Length * 4)
+                if fanIndexBuf.IsNone || fanIndexCap < needBytes then
+                    flushFences ()
+                    fanIndexBuf |> Option.iter device.DestroyBuffer
+                    let cap = max 256UL ((needBytes + 255UL) &&& ~~~255UL)
+                    fanIndexBuf <- Some (device.CreateBuffer { Size = cap; Usage = BufferUsage.Index ||| BufferUsage.CopyDst; Label = "gl_fan_idx" })
+                    fanIndexCap <- cap
+                else
+                    flushFences ()
+                let bs = Array.zeroCreate<byte> (int needBytes)
+                Buffer.BlockCopy(triIdx, 0, bs, 0, bs.Length)
+                device.WriteBuffer(fanIndexBuf.Value, 0UL, bs)
+            | Option.None -> ()
 
             // Build pipeline cache key
-            let topo = mapTopology mode
+            let topo = if isFan then PrimitiveTopology.TriangleList else mapTopology mode
             let hasDepth = depthOpt.IsSome
             let depthFmt = match depthOpt with Some (_, _, f) -> f | Option.None -> Depth32Float
             // Invert winding because render targets use bottom-up GL coordinates!
@@ -1648,7 +1773,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             pass.SetBindGroup(0u, bg)
             for (slot, gBuf, off) in vbBinds do
                 pass.SetVertexBuffer(slot, gBuf, off)
-            if isIndexed then
+            if isFan then
+                pass.SetIndexBuffer(fanIndexBuf.Value, IndexFormat.Uint32, 0UL)
+                pass.DrawIndexed(uint32 fanTriCount, uint32 instCount, 0u, 0, 0u)
+            elif isIndexed then
                 match buffers.TryGetValue vao.ElementBufferId with
                 | true, ib when ib.Gpu.IsSome ->
                     let iFmt = if indexType = GL_UNSIGNED_SHORT then IndexFormat.Uint16 else IndexFormat.Uint32
@@ -1749,6 +1877,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 device.DestroySampler fallbackSampler
                 device.DestroyTextureView fallbackView
                 device.DestroyTexture fallbackTex
+                device.DestroyBuffer defaultAttribBuf
+                fanIndexBuf |> Option.iter device.DestroyBuffer
                 device.DestroyTextureView backColorView
                 device.DestroyTexture backColor
                 device.DestroyTextureView backDepthView

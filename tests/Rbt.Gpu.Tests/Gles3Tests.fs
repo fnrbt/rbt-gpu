@@ -677,6 +677,112 @@ void main() {
             Error "unexpected GL error after inout shadowed struct draw"
         else Ok ())
 
+// --- 11. GL_TRIANGLE_FAN triangulation (non-indexed & indexed) --------------
+
+let private testGles3TriangleFanQuad () =
+    withGl 32 32 (fun gl ->
+        let vs = """#version 300 es
+in vec2 aPos;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+        let fs = """#version 300 es
+precision mediump float;
+out vec4 FragColor;
+void main() {
+    FragColor = vec4(0.0, 1.0, 0.0, 1.0);
+}
+"""
+        match linkProgram gl vs fs with
+        | Error e -> Error e
+        | Ok prog ->
+        gl.UseProgram prog
+        let quad = [| -1.0f; -1.0f;  1.0f; -1.0f;  1.0f; 1.0f;  -1.0f; 1.0f |]
+        let vbo = gl.CreateBuffer()
+        gl.BindBuffer(GL_ARRAY_BUFFER, vbo)
+        gl.BufferData(GL_ARRAY_BUFFER, uint64 (quad.Length * 4), Some (floatsToBytes quad), GL_STATIC_DRAW)
+        gl.EnableVertexAttribArray 0u
+        gl.VertexAttribPointer(0u, 2, GL_FLOAT, false, 8, 0UL)
+
+        let checkAllGreen label =
+            let px = Array.zeroCreate<byte> (32 * 32 * 4)
+            gl.ReadPixels(0, 0, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, px)
+            let pts = [ (4, 4); (27, 4); (27, 27); (4, 27) ]
+            pts |> List.tryPick (fun (x, y) ->
+                let i = (y * 32 + x) * 4
+                let r, g, b, a = int px.[i], int px.[i + 1], int px.[i + 2], int px.[i + 3]
+                if r > 3 || g < 250 || b > 3 || a <> 255 then
+                    Some (sprintf "%s pixel (%d,%d) mismatch: (%d,%d,%d,%d)" label x y r g b a)
+                else Option.None)
+
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+        gl.Clear GL_COLOR_BUFFER_BIT
+        gl.DrawArrays(GL_TRIANGLE_FAN, 0, 4)
+        match checkAllGreen "DrawArrays" with
+        | Some e -> Error e
+        | Option.None ->
+        let idx = [| 0us; 1us; 2us; 3us |]
+        let ibBytes = Array.zeroCreate<byte> (idx.Length * 2)
+        Buffer.BlockCopy(idx, 0, ibBytes, 0, ibBytes.Length)
+        let ibo = gl.CreateBuffer()
+        gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo)
+        gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, uint64 ibBytes.Length, Some ibBytes, GL_STATIC_DRAW)
+        gl.Clear GL_COLOR_BUFFER_BIT
+        gl.DrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_SHORT, 0UL)
+        match checkAllGreen "DrawElements" with
+        | Some e -> Error e
+        | Option.None ->
+        if gl.GetError() <> GL_NO_ERROR then Error "unexpected GL error after GL_TRIANGLE_FAN"
+        else Ok ())
+
+// --- 12. Disabled vertex attribute via VertexAttrib4f -----------------------
+
+let private testGles3DisabledVertexAttrib4f () =
+    withGl 32 32 (fun gl ->
+        let vs = """#version 300 es
+in vec2 aPos;
+in vec4 aColor;
+out vec4 vColor;
+void main() {
+    vColor = aColor;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+        let fs = """#version 300 es
+precision mediump float;
+in vec4 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = vColor;
+}
+"""
+        match linkProgram gl vs fs with
+        | Error e -> Error e
+        | Ok prog ->
+        gl.UseProgram prog
+        let quad = [| -1.0f; -1.0f;  1.0f; -1.0f;  1.0f; 1.0f;  -1.0f; 1.0f |]
+        let vbo = gl.CreateBuffer()
+        gl.BindBuffer(GL_ARRAY_BUFFER, vbo)
+        gl.BufferData(GL_ARRAY_BUFFER, uint64 (quad.Length * 4), Some (floatsToBytes quad), GL_STATIC_DRAW)
+        gl.EnableVertexAttribArray 0u
+        gl.VertexAttribPointer(0u, 2, GL_FLOAT, false, 8, 0UL)
+        gl.DisableVertexAttribArray 1u
+        gl.VertexAttrib4f(1u, 0.25f, 0.75f, 1.0f, 1.0f)
+
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+        gl.Clear GL_COLOR_BUFFER_BIT
+        gl.DrawArrays(GL_TRIANGLE_FAN, 0, 4)
+        let px = Array.zeroCreate<byte> (32 * 32 * 4)
+        gl.ReadPixels(0, 0, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, px)
+        let i = (16 * 32 + 16) * 4
+        let r, g, b, a = int px.[i], int px.[i + 1], int px.[i + 2], int px.[i + 3]
+        if abs (r - 64) > 3 || abs (g - 191) > 3 || b < 250 || a <> 255 then
+            Error (sprintf "disabled attrib4f mismatch: (%d,%d,%d,%d)" r g b a)
+        elif gl.GetError() <> GL_NO_ERROR then
+            Error "unexpected GL error after disabled attrib4f draw"
+        else Ok ())
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "glsl_es300_compile_features", testGlslEs300Features
     "gles3_clear_and_readpixels", testGles3Clear
@@ -688,4 +794,6 @@ let tests : (string * (unit -> Result<unit, string>)) list = [
     "gles3_uniforms_state_and_reflection", testGles3UniformsAndReflection
     "gles3_clear_buffers", testGles3ClearBuffers
     "gles3_inout_shadowed_struct", testGles3InOutShadowedStruct
+    "gles3_triangle_fan_quad", testGles3TriangleFanQuad
+    "gles3_disabled_vertex_attrib_4f", testGles3DisabledVertexAttrib4f
 ]
