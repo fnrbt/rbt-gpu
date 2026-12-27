@@ -5,7 +5,7 @@
     <RootNamespace>Gpu.Intel</RootNamespace>
     <PackageId>Rbt.Gpu.Intel</PackageId>
     <Version>0.1.0</Version>
-    <Description>Intel Gen12 (Xe-LP) EU ISA decoder, disassembler, encoder, SWSB scheduler, GKP packager, and emulator.</Description>
+    <Description>Intel Gen9 and Gen12 (Xe-LP) EU ISA tools, GKP packager, and emulator.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>
@@ -13,11 +13,13 @@
     <Compile Include="Gen12Types.fs" />
     <Compile Include="Gen12Tables.fs" />
     <Compile Include="Gen12Decode.fs" />
+    <Compile Include="Gen9Encode.fs" />
     <Compile Include="Gen12Print.fs" />
     <Compile Include="Gen12Encode.fs" />
     <Compile Include="Gen12Swsb.fs" />
     <Compile Include="Gen12Math.fs" />
     <Compile Include="Gen12Emu.fs" />
+    <Compile Include="LegacyEu.fs" />
     <Compile Include="Gen12Payload.fs" />
     <Compile Include="Gen12Package.fs" />
   </ItemGroup>

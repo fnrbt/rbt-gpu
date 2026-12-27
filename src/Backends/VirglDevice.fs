@@ -48,17 +48,18 @@ type private VTexture = {
     ResId: uint32
     Desc: TextureDescriptor
     VirglFormat: uint32
-    Shadow: byte[]
-    mutable SurfaceHandle: uint32
-    mutable SamplerViewHandle: uint32
+    Target: uint32
 }
 
 type private VTextureView = {
     TexId: uint64
     Format: TextureFormat
     BaseMip: uint32
+    LastMip: uint32
     BaseLayer: uint32
-    ArrayLayers: uint32
+    LastLayer: uint32
+    mutable SurfaceHandle: uint32
+    mutable SamplerViewHandle: uint32
 }
 
 type private VSampler = {
@@ -160,59 +161,45 @@ type VirglDevice(transport: IVirglTransport) =
             pendingCmds.ClearBuffer()
             lastFence <- transport.Submit3d words
 
+    let waitForSubmission () =
+        if lastFence <> 0UL && not (transport.WaitFence(lastFence, UInt64.MaxValue)) then
+            invalidOp "VirGL submission did not complete"
+
+    let releaseView (v: VTextureView) =
+        if v.SurfaceHandle <> 0u then pendingCmds.DestroyObject(ObjectType.Surface, v.SurfaceHandle)
+        if v.SamplerViewHandle <> 0u then pendingCmds.DestroyObject(ObjectType.SamplerView, v.SamplerViewHandle)
+
     let ensureSurface (tex: VTexture) (v: VTextureView) (cb: VirglCommandBuffer) : uint32 =
-        if tex.SurfaceHandle <> 0u then tex.SurfaceHandle
-        else
+        if v.SurfaceHandle = 0u then
             let h = allocObj ()
-            let fmt = textureFormatToVirgl v.Format
-            let lastLayer = if v.ArrayLayers > 0u then v.BaseLayer + v.ArrayLayers - 1u else v.BaseLayer
-            cb.CreateSurface(h, tex.ResId, fmt, v.BaseMip, v.BaseLayer, lastLayer)
-            tex.SurfaceHandle <- h
-            h
+            cb.CreateSurface(h, tex.ResId, textureFormatToVirgl v.Format, v.BaseMip, v.BaseLayer, v.LastLayer)
+            v.SurfaceHandle <- h
+        v.SurfaceHandle
 
     let ensureSamplerView (tex: VTexture) (v: VTextureView) (cb: VirglCommandBuffer) : uint32 =
-        if tex.SamplerViewHandle <> 0u then tex.SamplerViewHandle
-        else
+        if v.SamplerViewHandle = 0u then
             let h = allocObj ()
-            let fmt = textureFormatToVirgl v.Format
-            let target =
-                match tex.Desc.Dimension with
-                | TextureDimension.D1 -> Pipe.Texture1D
-                | TextureDimension.D2 -> Pipe.Texture2D
-                | TextureDimension.D3 -> Pipe.Texture3D
-            let lastLayer = if v.ArrayLayers > 0u then v.BaseLayer + v.ArrayLayers - 1u else v.BaseLayer
-            let lastLevel = if tex.Desc.MipLevelCount > 0u then tex.Desc.MipLevelCount - 1u else 0u
-            cb.CreateSamplerView(h, tex.ResId, fmt, target, v.BaseLayer, lastLayer, v.BaseMip, lastLevel, Pipe.SwizzleIdentityRgba)
-            tex.SamplerViewHandle <- h
-            h
+            cb.CreateSamplerView(h, tex.ResId, textureFormatToVirgl v.Format, tex.Target,
+                                 v.BaseLayer, v.LastLayer, v.BaseMip, v.LastMip, Pipe.SwizzleIdentityRgba)
+            v.SamplerViewHandle <- h
+        v.SamplerViewHandle
 
     let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOp list) =
         // Resolve color & depth surfaces and dimensions
         let mutable fbW = 1u
         let mutable fbH = 1u
         let cbufHandles = List<uint32>()
+        let surface viewId =
+            let v = views.[viewId]
+            let t = textures.[v.TexId]
+            fbW <- max 1u (t.Desc.Width >>> int v.BaseMip)
+            fbH <- max 1u (t.Desc.Height >>> int v.BaseMip)
+            ensureSurface t v cb
         for ca in rpDesc.ColorAttachments do
-            match views.TryGetValue ca.View.Id with
-            | true, v ->
-                match textures.TryGetValue v.TexId with
-                | true, t ->
-                    fbW <- max 1u t.Desc.Width
-                    fbH <- max 1u t.Desc.Height
-                    cbufHandles.Add(ensureSurface t v cb)
-                | _ -> ()
-            | _ -> ()
+            cbufHandles.Add(surface ca.View.Id)
         let zHandle =
             match rpDesc.DepthStencilAttachment with
-            | Some da ->
-                match views.TryGetValue da.View.Id with
-                | true, v ->
-                    match textures.TryGetValue v.TexId with
-                    | true, t ->
-                        fbW <- max 1u t.Desc.Width
-                        fbH <- max 1u t.Desc.Height
-                        ensureSurface t v cb
-                    | _ -> 0u
-                | _ -> 0u
+            | Some da -> surface da.View.Id
             | Option.None -> 0u
 
         cb.SetFramebufferState(zHandle, cbufHandles.ToArray())
@@ -440,6 +427,7 @@ type VirglDevice(transport: IVirglTransport) =
         member _.DeviceName = sprintf "VirGL (%s)" transport.DeviceName
 
         member _.CreateBuffer(desc) =
+            if desc.Size > uint64 System.Array.MaxLength then invalidArg "desc" "VirGL buffer exceeds addressable size"
             let id = allocId ()
             let resId = allocRes ()
             let size = max 16UL desc.Size
@@ -460,28 +448,28 @@ type VirglDevice(transport: IVirglTransport) =
         member _.DestroyBuffer(buf) =
             match buffers.TryGetValue buf.Id with
             | true, bo ->
-                buffers.Remove buf.Id |> ignore
+                waitForSubmission ()
                 transport.DestroyResource bo.ResId
+                buffers.Remove buf.Id |> ignore
             | _ -> ()
 
         member _.WriteBuffer(buf, offset, data) =
             match buffers.TryGetValue buf.Id with
             | true, bo when data.Length > 0 ->
-                let off = int offset
-                let n = min data.Length (bo.Shadow.Length - off)
-                if n > 0 && off >= 0 then
-                    Buffer.BlockCopy(data, 0, bo.Shadow, off, n)
-                    transport.UploadResource(bo.ResId, 0u, uint32 off, 0u, 0u, uint32 n, 1u, 1u, uint32 n,
-                                             (if n = data.Length then data else data.[0 .. n - 1]))
+                if offset > bo.Size || uint64 data.Length > bo.Size - offset then invalidArg "offset" "VirGL write out of bounds"
+                waitForSubmission ()
+                let n = uint32 data.Length
+                transport.UploadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, data)
+                Buffer.BlockCopy(data, 0, bo.Shadow, int offset, data.Length)
             | _ -> ()
 
         member _.ReadBuffer(buf, offset, dst) =
             match buffers.TryGetValue buf.Id with
             | true, bo when dst.Length > 0 ->
-                let off = int offset
-                let n = min dst.Length (bo.Shadow.Length - off)
-                if n > 0 && off >= 0 then
-                    transport.DownloadResource(bo.ResId, 0u, uint32 off, 0u, 0u, uint32 n, 1u, 1u, uint32 n, dst)
+                if offset > bo.Size || uint64 dst.Length > bo.Size - offset then invalidArg "offset" "VirGL read out of bounds"
+                waitForSubmission ()
+                let n = uint32 dst.Length
+                transport.DownloadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, dst)
             | _ -> ()
 
         member _.CreateTexture(desc) =
@@ -490,8 +478,8 @@ type VirglDevice(transport: IVirglTransport) =
             let vFmt = textureFormatToVirgl desc.Format
             let target =
                 match desc.Dimension with
-                | TextureDimension.D1 -> Pipe.Texture1D
-                | TextureDimension.D2 -> Pipe.Texture2D
+                | TextureDimension.D1 -> if desc.DepthOrArrayLayers > 1u then Pipe.Texture1DArray else Pipe.Texture1D
+                | TextureDimension.D2 -> if desc.DepthOrArrayLayers > 1u then Pipe.Texture2DArray else Pipe.Texture2D
                 | TextureDimension.D3 -> Pipe.Texture3D
             let mutable bind = 0u
             if desc.Usage.HasFlag TextureUsage.RenderAttachment then
@@ -509,48 +497,61 @@ type VirglDevice(transport: IVirglTransport) =
                 LastLevel = (if desc.MipLevelCount > 0u then desc.MipLevelCount - 1u else 0u)
                 NrSamples = 0u; Flags = 0u
             })
-            let total = int w * int h * bytesPerTexel desc.Format
-            textures.[id] <- {
-                ResId = resId; Desc = desc; VirglFormat = vFmt
-                Shadow = Array.zeroCreate<byte> total
-                SurfaceHandle = 0u; SamplerViewHandle = 0u
-            }
+            textures.[id] <- { ResId = resId; Desc = desc; VirglFormat = vFmt; Target = target }
             { Id = id }
 
         member _.DestroyTexture(tex) =
             match textures.TryGetValue tex.Id with
             | true, t ->
-                textures.Remove tex.Id |> ignore
-                if t.SurfaceHandle <> 0u then pendingCmds.DestroyObject(ObjectType.Surface, t.SurfaceHandle)
-                if t.SamplerViewHandle <> 0u then pendingCmds.DestroyObject(ObjectType.SamplerView, t.SamplerViewHandle)
+                for entry in views do
+                    if entry.Value.TexId = tex.Id then
+                        releaseView entry.Value
+                        views.Remove entry.Key |> ignore
+                flushPendingOnly ()
+                waitForSubmission ()
                 transport.DestroyResource t.ResId
+                textures.Remove tex.Id |> ignore
             | _ -> ()
 
         member _.WriteTexture(tex, data, rowStride, width, height) =
             match textures.TryGetValue tex.Id with
-            | true, t when data.Length > 0 ->
-                let n = min data.Length t.Shadow.Length
-                Buffer.BlockCopy(data, 0, t.Shadow, 0, n)
-                transport.UploadResource(t.ResId, 0u, 0u, 0u, 0u, width, height, 1u, rowStride, data)
+            | true, t when width > 0u && height > 0u ->
+                let row = uint64 width * uint64 (bytesPerTexel t.Desc.Format)
+                let pitch = if rowStride = 0u then row else uint64 rowStride
+                if width > t.Desc.Width || height > t.Desc.Height || pitch < row || row > uint64 data.Length ||
+                   uint64 (height - 1u) > (uint64 data.Length - row) / pitch then
+                    invalidArg "data" "VirGL texture write out of bounds"
+                waitForSubmission ()
+                transport.UploadResource(t.ResId, 0u, 0u, 0u, 0u, width, height, 1u, uint32 pitch, data)
             | _ -> ()
 
         member _.CreateTextureView(tex, desc) =
             let id = allocId ()
-            let fmt =
-                match desc.Format with
-                | Some f -> f
-                | Option.None ->
-                    match textures.TryGetValue tex.Id with
-                    | true, t -> t.Desc.Format
-                    | _ -> TextureFormat.RGBA8Unorm
+            let t = textures.[tex.Id]
+            let levels = max 1u t.Desc.MipLevelCount
+            let mipCount = max 1u desc.MipLevelCount
+            if desc.BaseMipLevel >= levels || desc.BaseMipLevel >= 32u || mipCount > levels - desc.BaseMipLevel then
+                invalidArg "desc" "Texture view mip range exceeds resource"
+            let layers =
+                if t.Target = Pipe.Texture3D then max 1u (t.Desc.DepthOrArrayLayers >>> int desc.BaseMipLevel)
+                else max 1u t.Desc.DepthOrArrayLayers
+            let layerCount = max 1u desc.ArrayLayerCount
+            if desc.BaseArrayLayer >= layers || layerCount > layers - desc.BaseArrayLayer then
+                invalidArg "desc" "Texture view layer range exceeds resource"
             views.[id] <- {
-                TexId = tex.Id; Format = fmt
-                BaseMip = desc.BaseMipLevel; BaseLayer = desc.BaseArrayLayer; ArrayLayers = max 1u desc.ArrayLayerCount
+                TexId = tex.Id; Format = defaultArg desc.Format t.Desc.Format
+                BaseMip = desc.BaseMipLevel; LastMip = desc.BaseMipLevel + mipCount - 1u
+                BaseLayer = desc.BaseArrayLayer; LastLayer = desc.BaseArrayLayer + layerCount - 1u
+                SurfaceHandle = 0u; SamplerViewHandle = 0u
             }
             { Id = id }
 
         member _.DestroyTextureView(view) =
-            views.Remove view.Id |> ignore
+            match views.TryGetValue view.Id with
+            | true, v ->
+                releaseView v
+                views.Remove view.Id |> ignore
+            | _ -> ()
 
         member _.CreateSampler(desc) =
             let id = allocId ()
@@ -730,6 +731,37 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.Submit(cbs) =
             let cb = VirglCommandBuffer()
+            let finishForTransfer () =
+                if cb.Count > 0 then
+                    lastFence <- transport.Submit3d (cb.ToArray())
+                    cb.ClearBuffer()
+                waitForSubmission ()
+
+            // Only texel bytes participate in a copy. Padding belongs to the
+            // buffer and must survive a texture readback unchanged.
+            let copyRows upload (bo: VBuffer) offset stride (tex: VTexture) x y w h =
+                if w <> 0u && h <> 0u then
+                    let row = uint64 w * uint64 (bytesPerTexel tex.Desc.Format)
+                    let pitch = if stride = 0u then row else uint64 stride
+                    if row > uint64 Int32.MaxValue || pitch < row || offset > bo.Size || row > bo.Size - offset ||
+                       uint64 (h - 1u) > (bo.Size - offset - row) / pitch ||
+                       x > tex.Desc.Width || w > tex.Desc.Width - x || y > tex.Desc.Height || h > tex.Desc.Height - y then
+                        invalidArg "cbs" "Texture copy out of bounds"
+                    finishForTransfer ()
+                    let rows = if pitch = row then h else 1u
+                    let count = uint32 (row * uint64 rows)
+                    let tmp = Array.zeroCreate<byte> (int count)
+                    let mutable i = 0u
+                    while i < h do
+                        let off = uint32 (offset + uint64 i * pitch)
+                        if upload then
+                            transport.DownloadResource(bo.ResId, 0u, off, 0u, 0u, count, 1u, 1u, count, tmp)
+                            transport.UploadResource(tex.ResId, 0u, x, y + i, 0u, w, rows, 1u, uint32 row, tmp)
+                        else
+                            transport.DownloadResource(tex.ResId, 0u, x, y + i, 0u, w, rows, 1u, uint32 row, tmp)
+                            transport.UploadResource(bo.ResId, 0u, off, 0u, 0u, count, 1u, 1u, count, tmp)
+                            Buffer.BlockCopy(tmp, 0, bo.Shadow, int off, int count)
+                        i <- i + rows
             if pendingCmds.Count > 0 then
                 cb.EmitRange(pendingCmds.ToArray())
                 pendingCmds.ClearBuffer()
@@ -746,34 +778,22 @@ type VirglDevice(transport: IVirglTransport) =
                         | CmdCopyBufToBuf(srcId, sOff, dstId, dOff, size) ->
                             match buffers.TryGetValue srcId, buffers.TryGetValue dstId with
                             | (true, s), (true, d) ->
-                                cb.ResourceCopyRegion(d.ResId, 0u, uint32 dOff, 0u, 0u, s.ResId, 0u, uint32 sOff, 0u, 0u, uint32 size, 1u, 1u)
-                                let n = min (int size) (min (s.Shadow.Length - int sOff) (d.Shadow.Length - int dOff))
-                                if n > 0 then Buffer.BlockCopy(s.Shadow, int sOff, d.Shadow, int dOff, n)
+                                if sOff > s.Size || size > s.Size - sOff || dOff > d.Size || size > d.Size - dOff ||
+                                   (srcId = dstId && sOff < dOff + size && dOff < sOff + size) then
+                                    invalidArg "cbs" "Invalid VirGL buffer copy region"
+                                if size > 0UL then
+                                    cb.ResourceCopyRegion(d.ResId, 0u, uint32 dOff, 0u, 0u, s.ResId, 0u, uint32 sOff, 0u, 0u, uint32 size, 1u, 1u)
+                                    Buffer.BlockCopy(s.Shadow, int sOff, d.Shadow, int dOff, int size)
                             | _ -> ()
                         | CmdCopyBufToTex(srcId, sOff, stride, dstId, x, y, w, h) ->
                             match buffers.TryGetValue srcId, textures.TryGetValue dstId with
                             | (true, s), (true, d) ->
-                                let byteLen = int stride * int h
-                                let slice = Array.zeroCreate<byte> byteLen
-                                let n = min byteLen (s.Shadow.Length - int sOff)
-                                if n > 0 then Buffer.BlockCopy(s.Shadow, int sOff, slice, 0, n)
-                                cb.ResourceInlineWrite(d.ResId, 0u, 0u, stride, 0u, x, y, 0u, w, h, 1u, slice)
+                                copyRows true s sOff stride d x y w h
                             | _ -> ()
                         | CmdCopyTexToBuf(srcId, x, y, w, h, dstId, dOff, stride) ->
                             match textures.TryGetValue srcId, buffers.TryGetValue dstId with
                             | (true, s), (true, d) ->
-                                if cb.Count > 0 then
-                                    let f = transport.Submit3d (cb.ToArray())
-                                    cb.ClearBuffer()
-                                    transport.WaitFence(f, UInt64.MaxValue) |> ignore
-                                let byteLen = int stride * int h
-                                let tmp = Array.zeroCreate<byte> byteLen
-                                transport.DownloadResource(s.ResId, 0u, x, y, 0u, w, h, 1u, stride, tmp)
-                                let n = min byteLen (d.Shadow.Length - int dOff)
-                                if n > 0 then
-                                    Buffer.BlockCopy(tmp, 0, d.Shadow, int dOff, n)
-                                    transport.UploadResource(d.ResId, 0u, uint32 dOff, 0u, 0u, uint32 n, 1u, 1u, uint32 n,
-                                                             (if n = tmp.Length then tmp else tmp.[0 .. n - 1]))
+                                copyRows false d dOff stride s x y w h
                             | _ -> ()
                         | CmdCopyTexToTex(srcId, dstId, w, h) ->
                             match textures.TryGetValue srcId, textures.TryGetValue dstId with
@@ -793,13 +813,19 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.WaitIdle() =
             flushPendingOnly ()
-            if lastFence <> 0UL then
-                transport.WaitFence(lastFence, UInt64.MaxValue) |> ignore
+            waitForSubmission ()
 
         member _.Dispose() =
             if not disposed then
-                disposed <- true
+                for v in views.Values do releaseView v
+                views.Clear()
                 flushPendingOnly ()
+                waitForSubmission ()
+                for t in textures.Values do transport.DestroyResource t.ResId
+                textures.Clear()
+                for b in buffers.Values do transport.DestroyResource b.ResId
+                buffers.Clear()
+                disposed <- true
 
 // --- Pure exported sample scene builder (for rbt-os QEMU virglrenderer) -----
 

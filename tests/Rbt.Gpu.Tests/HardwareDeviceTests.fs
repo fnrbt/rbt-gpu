@@ -27,9 +27,13 @@ let private bytesToFloats (bs: byte[]) =
 
 // --- 1. IntelGen12Device (via Gen12Emu): IR vadd i32 ------------------------
 
-let private testIntelDeviceIrVadd () : Result<unit, string> =
-    let k = IrKernels.pointwiseBinaryI32 BinOp.Add 64
-    use dev = new IntelGen12Device(Gen12EmuTransport(true)) :> IGpuDevice
+let private testPointwise (device: IGpuDevice) ty op : Result<unit, string> =
+    let local = IrKernels.pointwiseBinary ty op 64
+    let globalId = function
+        | Instr.LoadBuiltin(id, ty, Builtin.WorkitemIdX) -> Instr.LoadBuiltin(id, ty, Builtin.GlobalInvocationIdX)
+        | instr -> instr
+    let k = { local with Body = { Instrs = List.map globalId local.Body.Instrs } }
+    use dev = device
     match dev.CreateShaderModule { Source = IrKernel k; Label = "vadd" } with
     | Error e -> Error (sprintf "shader: %s" e)
     | Ok sm ->
@@ -44,14 +48,14 @@ let private testIntelDeviceIrVadd () : Result<unit, string> =
     match dev.CreateComputePipeline { BindGroupLayouts = [| bgl |]; Shader = sm; EntryPoint = "main"; Label = "pipe" } with
     | Error e -> Error (sprintf "pipe: %s" e)
     | Ok pipe ->
-    let n = 64
+    let n = 256
     let byteLen = uint64 (n * 4)
     let su = BufferUsage.Storage ||| BufferUsage.CopyDst ||| BufferUsage.CopySrc
     let ba = dev.CreateBuffer { Size = byteLen; Usage = su; Label = "a" }
     let bb = dev.CreateBuffer { Size = byteLen; Usage = su; Label = "b" }
     let bc = dev.CreateBuffer { Size = byteLen; Usage = su; Label = "c" }
-    let a = Array.init n (fun i -> i * 5 + 3)
-    let b = Array.init n (fun i -> 200 - i * 2)
+    let a = Array.init n (fun i -> if i = 0 then Int32.MinValue else i * 0x3fff1235 + 3)
+    let b = Array.init n (fun i -> if i % 3 = 1 then -7 else i * 2 + 1)
     dev.WriteBuffer(ba, 0UL, intsToBytes a)
     dev.WriteBuffer(bb, 0UL, intsToBytes b)
     let bg = dev.CreateBindGroup {
@@ -66,19 +70,29 @@ let private testIntelDeviceIrVadd () : Result<unit, string> =
     let pass = enc.BeginComputePass("vadd")
     pass.SetPipeline pipe
     pass.SetBindGroup(0u, bg)
-    pass.DispatchWorkgroups(1u, 1u, 1u)
+    pass.DispatchWorkgroups(uint32 (n / 64), 1u, 1u)
     pass.End()
+    enc.CopyBufferToBuffer(bc, 0UL, ba, 0UL, byteLen)
     let f = dev.Submit [| enc.Finish() |]
     dev.WaitFence(f, UInt64.MaxValue) |> ignore
     let outBs = Array.zeroCreate<byte> (n * 4)
-    dev.ReadBuffer(bc, 0UL, outBs)
+    dev.ReadBuffer(ba, 0UL, outBs)
     let got = bytesToInts outBs
     let mutable err = Option.None
     for i in 0 .. n - 1 do
-        let exp = a.[i] + b.[i]
+        let exp =
+            match ty, op with
+            | U32, BinOp.Div -> int (uint32 a.[i] / uint32 b.[i])
+            | U32, BinOp.Rem -> int (uint32 a.[i] % uint32 b.[i])
+            | I32, BinOp.Div -> a.[i] / b.[i]
+            | I32, BinOp.Rem -> a.[i] % b.[i]
+            | _, BinOp.Add -> a.[i] + b.[i]
+            | _ -> invalidArg "op" "not covered"
         if err.IsNone && got.[i] <> exp then
-            err <- Some (sprintf "intel vadd[%d]: expected %d got %d" i exp got.[i])
+            err <- Some (sprintf "%s %A[%d]: expected %d got %d" dev.DeviceName op i exp got.[i])
     match err with Some e -> Error e | Option.None -> Ok ()
+
+let private testDeviceIrVadd device = testPointwise device I32 BinOp.Add
 
 // --- 2. IntelGen12Device (via Gen12Emu): WGSL saxpy with UBO ----------------
 
@@ -161,7 +175,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 let private testAmdDeviceIrVaddF32 () : Result<unit, string> =
     let k = IrKernels.pointwiseBinary F32 BinOp.Add 64
-    use dev = new AmdGcn3Device(AmdEmuTransport()) :> IGpuDevice
+    use dev = new AmdGcnDevice(AmdGcn3.Target.Gcn3, AmdEmuTransport()) :> IGpuDevice
     match dev.CreateShaderModule { Source = IrKernel k; Label = "vadd_f32" } with
     | Error e -> Error (sprintf "shader: %s" e)
     | Ok sm ->
@@ -228,7 +242,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     match Gpu.Wgsl.compileEntryPoint (Some "main") Option.None src with
     | Error e -> Error (sprintf "wgsl: %s" e)
     | Ok ep ->
-    use dev = new AmdGcn3Device(AmdEmuTransport()) :> IGpuDevice
+    use dev = new AmdGcnDevice(AmdGcn3.Target.Gcn3, AmdEmuTransport()) :> IGpuDevice
     match dev.CreateShaderModule { Source = IrKernel ep.Kernel; Label = "wgsl_mul" } with
     | Error e -> Error (sprintf "shader: %s" e)
     | Ok sm ->
@@ -280,8 +294,19 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     match err with Some e -> Error e | Option.None -> Ok ()
 
 let tests : (string * (unit -> Result<unit, string>)) list = [
-    "hw_intel_gen12_ir_vadd_i32", testIntelDeviceIrVadd
+    "hw_intel_gen8_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen8Device(Gen8EmuTransport()))
+    "hw_intel_gen11_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen11Device(Gen11EmuTransport()))
+    "hw_intel_dg2_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelXeHpgDevice(XeHpgEmuTransport()))
+    "hw_intel_dg2_idiv", fun () -> testPointwise (new IntelXeHpgDevice(XeHpgEmuTransport())) I32 BinOp.Div
+    "hw_intel_dg2_irem", fun () -> testPointwise (new IntelXeHpgDevice(XeHpgEmuTransport())) I32 BinOp.Rem
+    "hw_intel_dg2_udiv", fun () -> testPointwise (new IntelXeHpgDevice(XeHpgEmuTransport())) U32 BinOp.Div
+    "hw_intel_dg2_urem", fun () -> testPointwise (new IntelXeHpgDevice(XeHpgEmuTransport())) U32 BinOp.Rem
+    "hw_intel_gen9_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen9Device(Gen9EmuTransport()))
+    "hw_intel_gen12_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen12Device(Gen12EmuTransport(true)))
     "hw_intel_gen12_wgsl_saxpy_ubo", testIntelDeviceWgslSaxpyUbo
+    "hw_amd_gcn3_global_x", fun () -> testDeviceIrVadd (new AmdGcnDevice(AmdGcn3.Target.Gcn3, AmdEmuTransport()))
+    "hw_amd_gcn4_global_x", fun () -> testDeviceIrVadd (new AmdGcnDevice(AmdGcn3.Target.Gcn4, AmdEmuTransport()))
+    "hw_amd_gcn5_global_x", fun () -> testDeviceIrVadd (new AmdGcnDevice(AmdGcn3.Target.Gcn5, AmdEmuTransport()))
     "hw_amd_gcn3_ir_vadd_f32", testAmdDeviceIrVaddF32
     "hw_amd_gcn3_wgsl_mul_i32", testAmdDeviceWgslMulI32
 ]

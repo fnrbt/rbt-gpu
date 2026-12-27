@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Rbt.Gpu.Software</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+    <Compile Include="Memory.fs" />
+    <Compile Include="Shader.fs" />
+    <Compile Include="Execution.fs" />
+    <Compile Include="Raster.fs" />
+    <Compile Include="SoftwareDevice.fs" />
+  </ItemGroup>
+</Project>

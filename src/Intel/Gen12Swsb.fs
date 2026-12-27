@@ -129,7 +129,7 @@ let private noSwsb : Swsb = { RegDist = 0; Pipe = Pipe.None; Sbid = 0; Mode = 0 
 /// insert SYNC instructions. WHILE JIPs, which must be set on input, are
 /// remapped; other jump targets are left unset (File.Bad) for
 /// Gen12Encode.fillJumps.
-let schedule (insts: Inst[]) : Inst[] =
+let private scheduleFor hpg (insts: Inst[]) : Inst[] =
     let out = List<Inst>()
     let firstOut = Array.zeroCreate (insts.Length + 1)
     // in-order state
@@ -163,12 +163,12 @@ let schedule (insts: Inst[]) : Inst[] =
             pend.Clear()
         let c = jp
         let (reads, writes) = footprint inst
-        let live (p: int64) = p > doneUpTo && c - p <= 10L
+        let live (p: int64) = p > doneUpTo && (hpg || c - p <= 10L)
         // ordered dependencies: (distance, producer NoMask)
         let ordered = List<int64 * bool>()
         for r in reads do
             if live wJp.[r] then ordered.Add((c - wJp.[r], wNoMask.[r]))
-        if unord then
+        if unord || hpg then
             for r in writes do
                 if live wJp.[r] then ordered.Add((c - wJp.[r], wNoMask.[r]))
                 if live rJp.[r] then ordered.Add((c - rJp.[r], rNoMask.[r]))
@@ -184,8 +184,14 @@ let schedule (insts: Inst[]) : Inst[] =
         let mutable dist = if isBranch then 1L else (if ordered.Count = 0 then 0L else ordered |> Seq.map fst |> Seq.min)
         let distNoMask = ordered |> Seq.exists (fun (d, nm) -> nm && d <= 10L)
         let mutable sw = noSwsb
-        let bakeDist = dist > 0L && (inst.NoMask || not distNoMask || isBranch)
-        if dist > 0L && not bakeDist then
+        // HPG has separate float, integer and long pipelines. A distance
+        // measured across mixed instructions cannot be used as a per-pipe
+        // distance. A@1 waits for the latest producer on each pipeline.
+        let bakeDist = not hpg && dist > 0L && (inst.NoMask || not distNoMask || isBranch)
+        if hpg && dist > 0L then
+            dist <- 1L
+            out.Add (sync 0 { noSwsb with RegDist = 1; Pipe = Pipe.All })
+        elif dist > 0L && not bakeDist then
             out.Add (sync 0 { noSwsb with RegDist = int (min 7L dist) })
         if bakeDist then sw <- { sw with RegDist = int (min 7L dist) }
         // unordered waits: bake at most one into the instruction itself
@@ -247,3 +253,6 @@ let schedule (insts: Inst[]) : Inst[] =
         let at = firstOut.[k] + (res.[firstOut.[k] ..] |> Array.findIndex (fun i -> obj.ReferenceEquals(i, insts.[k])))
         insts.[k].Src0 <- Operand(File = File.Imm, Type = Ty.D, Imm = uint64 (uint32 (16 * (firstOut.[start] - at))))
     res
+
+let schedule insts = scheduleFor false insts
+let scheduleHpg insts = scheduleFor true insts

@@ -75,6 +75,8 @@ module Pipe =
     let Texture1D = 1u
     let Texture2D = 2u
     let Texture3D = 3u
+    let Texture1DArray = 6u
+    let Texture2DArray = 7u
 
     // PIPE_CLEAR_*
     let ClearDepth   = 1u

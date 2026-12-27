@@ -5,7 +5,7 @@
     <RootNamespace>Gpu</RootNamespace>
     <PackageId>Rbt.Gpu.Backends</PackageId>
     <Version>0.1.0</Version>
-    <Description>Pure-F# shader backends lowering Gpu.Ir to AMD GCN3, Intel Gen12, and Vulkan 1.0 SPIR-V.</Description>
+    <Description>Shader backends for AMD GCN and RDNA, Intel EU, NVIDIA PTX and Vulkan SPIR-V.</Description>
     <IsAotCompatible>true</IsAotCompatible>
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>
@@ -15,10 +15,14 @@
     <Compile Include="AmdEmu.fs" />
     <Compile Include="IntelEmu.fs" />
     <Compile Include="AmdBackend.fs" />
+    <Compile Include="Rdna.fs" />
+    <Compile Include="Nvidia.fs" />
     <Compile Include="SpirV.fs" />
+    <Compile Include="Mobile.fs" />
     <Compile Include="Virgl.fs" />
     <Compile Include="VirglDevice.fs" />
     <Compile Include="IntelBackend.fs" />
+    <Compile Include="ComputeRaster.fs" />
     <Compile Include="HardwareDevices.fs" />
   </ItemGroup>
   <ItemGroup>

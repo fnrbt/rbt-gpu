@@ -1,6 +1,6 @@
 module Gpu.AmdEmu
 
-// AMD GCN3 wavefront emulator (level-zero).
+// AMD GFX8 / GFX9 wavefront emulator.
 //
 // First-slice scope: wave64, EXEC = all ones, no divergence, flat memory
 // only. Just enough to run the canonical LLVM-emitted vector-add kernel
@@ -96,6 +96,14 @@ let writeSgprPair64 (w: Wave) (lo: int) (v: uint64) =
         w.Sgpr.[lo]     <- uint32 (v &&& 0xFFFFFFFFuL)
         w.Sgpr.[lo + 1] <- uint32 (v >>> 32)
 
+/// One complete wave per workgroup; the first ten SGPRs are user data.
+let initDispatchWave (kernargVa: uint64) (groupX: int) =
+    let w = initWave ()
+    writeSgprPair64 w 8 kernargVa
+    w.Sgpr.[10] <- uint32 groupX
+    for lane = 0 to waveSize - 1 do w.Vgpr.[lane, 0] <- uint32 lane
+    w
+
 /// Read a 64-bit value from a consecutive VGPR pair on one lane.
 let readVgprPair64 (w: Wave) (lane: int) (lo: int) : uint64 =
     (uint64 w.Vgpr.[lane, lo]) ||| ((uint64 w.Vgpr.[lane, lo + 1]) <<< 32)
@@ -110,19 +118,18 @@ type Memory = {
 }
 
 let private read32 (m: Memory) (addr: uint64) : uint32 =
-    let off = int (addr - m.Base)
-    if off < 0 || off + 4 > m.Bytes.Length then
+    let off = addr - m.Base
+    if off > uint64 m.Bytes.Length || off + 4UL > uint64 m.Bytes.Length then
         failwithf "flat read out of bounds: addr=0x%016x base=0x%016x size=%d"
             addr m.Base m.Bytes.Length
-    System.BitConverter.ToUInt32(m.Bytes, off)
+    System.BitConverter.ToUInt32(m.Bytes, int off)
 
 let private write32 (m: Memory) (addr: uint64) (v: uint32) =
-    let off = int (addr - m.Base)
-    if off < 0 || off + 4 > m.Bytes.Length then
+    let off = addr - m.Base
+    if off > uint64 m.Bytes.Length || off + 4UL > uint64 m.Bytes.Length then
         failwithf "flat write out of bounds: addr=0x%016x base=0x%016x size=%d"
             addr m.Base m.Bytes.Length
-    let bs = System.BitConverter.GetBytes(v)
-    System.Buffer.BlockCopy(bs, 0, m.Bytes, off, 4)
+    System.BitConverter.TryWriteBytes(System.Span<byte>(m.Bytes, int off, 4), v) |> ignore
 
 /// Execute one instruction. Advances PC. Returns false when s_endpgm is hit.
 let private step (w: Wave) (mem: Memory) (p: Program) : bool =
@@ -156,6 +163,18 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 w.Vgpr.[lane, d] <- v <<< int shift
         w.Pc <- w.Pc + 1; true
 
+    | Instr.SLshlB32(d, s0, s1) ->
+        let value = readOperand w 0 s0 <<< int (readOperand w 0 s1 &&& 31u)
+        w.Sgpr.[d] <- value
+        w.Scc <- value <> 0u
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VAddNoCarryU32(d, s0, v1) ->
+        for lane = 0 to waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1UL <> 0UL then
+                w.Vgpr.[lane, d] <- readOperand w lane s0 + w.Vgpr.[lane, v1]
+        w.Pc <- w.Pc + 1; true
+
     | Instr.VAddU32(d, s0, v1) ->
         let mutable newVcc = 0uL
         for lane in 0 .. waveSize - 1 do
@@ -181,6 +200,20 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 if sum > 0xFFFFFFFFuL then
                     newVcc <- newVcc ||| (1uL <<< lane)
         w.Vcc <- newVcc
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.GlobalLoadDword(d, v, s) ->
+        let baseAddr = readSgprPair64 w s
+        for lane = 0 to waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1UL <> 0UL then
+                w.Vgpr.[lane, d] <- read32 mem (baseAddr + uint64 w.Vgpr.[lane, v])
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.GlobalStoreDword(v, data, s) ->
+        let baseAddr = readSgprPair64 w s
+        for lane = 0 to waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1UL <> 0UL then
+                write32 mem (baseAddr + uint64 w.Vgpr.[lane, v]) w.Vgpr.[lane, data]
         w.Pc <- w.Pc + 1; true
 
     | Instr.FlatLoadDword(d, a) ->

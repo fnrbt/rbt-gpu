@@ -1,6 +1,6 @@
 module Gpu.AmdGcn3
 
-// AMD GCN3 / GFX8 (Polaris) ISA: decode, encode, and a textual
+// AMD GFX8 and GFX9 ISA subset: decode, encode, and a textual
 // pretty-printer that matches the LLVM disassembler.
 //
 // Encoding source: AMD GCN3 ISA Reference Guide + LLVM AMDGPU backend.
@@ -9,6 +9,13 @@ module Gpu.AmdGcn3
 // This is the "level-zero" decoder: it handles exactly the instruction
 // families our first test kernel (vector add) uses. As we add kernels we
 // extend the tables here, not rewrite the structure.
+
+/// GCN3 (gfx802) and Polaris (gfx803) share the GFX8 instructions here.
+/// Vega (gfx900) adds GLOBAL, carry-free integer add and six-bit vmcnt.
+[<RequireQualifiedAccess>]
+type Target = Gcn3 | Gcn4 | Gcn5
+
+let maxVmcnt = function Target.Gcn5 -> 63 | _ -> 15
 
 [<Struct>]
 type Sgpr = Sgpr of int        // 0..101 (102..127 are special SGPR aliases)
@@ -31,7 +38,7 @@ type Operand =
     | OpLiteral of u:uint32     // appended 32-bit literal
     | OpVgpr of v:int           // 0..255
 
-/// One decoded GCN3 instruction. Mnemonics map 1:1 with LLVM/AMD docs.
+/// One decoded GCN instruction.
 [<RequireQualifiedAccess>]
 type Instr =
     /// SOPP s_waitcnt (op=0x0C). simm16 packs vmcnt[3:0], expcnt[6:4], lgkmcnt[11:8].
@@ -44,6 +51,11 @@ type Instr =
     | VMovB32 of vdst:int * src:Operand
     /// VOP2 v_add_u32 e32 (op=0x19). Implicit VCC dest.
     | VAddU32 of vdst:int * src0:Operand * vsrc1:int
+    | VAddNoCarryU32 of vdst:int * src0:Operand * vsrc1:int
+    /// GLOBAL with scalar base (low SGPR index) and per-lane byte offset.
+    | GlobalLoadDword of vdst:int * offsetV:int * baseS:int
+    | GlobalStoreDword of offsetV:int * data:int * baseS:int
+    | SLshlB32 of sdst:int * ssrc0:Operand * ssrc1:Operand
     /// VOP2 v_addc_u32 e32 (op=0x1C). Implicit VCC dest, implicit VCC src carry-in.
     | VAddcU32 of vdst:int * src0:Operand * vsrc1:int
     /// VOP2 v_lshlrev_b32 e32 (op=0x18). dst = src1 << src0[4:0].
@@ -161,7 +173,7 @@ let private bits (w: uint32) (hi: int) (lo: int) : int =
 /// `Instr` and the number of 32-bit words it consumed (1 or 2 for our
 /// supported subset; SMEM/FLAT are 2; SOPP/VOP1/VOP2 are 1 unless they
 /// reference a literal).
-let decodeOne (words: uint32 []) (i: int) : Instr * int =
+let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
     let w0 = words.[i]
     let next () = words.[i + 1]
     // SOPP: bits 31..23 = 101111111  -> top 9 bits = 0x17F  -> w0 >>> 23 = 0x17F
@@ -193,7 +205,8 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         | 0x09 -> Instr.SCBranchExecnz s16, 1
         | 0x0A -> Instr.SBarrier, 1
         | 0x0C ->
-            let vmcnt    = simm16 &&& 0xF
+            let vmcnt = (simm16 &&& 15) ||| ((simm16 >>> 10) &&& 0x30)
+            if vmcnt > maxVmcnt target then failwithf "Invalid vmcnt for %A" target
             let expcnt   = (simm16 >>> 4) &&& 0x7
             let lgkmcnt  = (simm16 >>> 8) &&& 0xF
             Instr.SWaitcnt(vmcnt, expcnt, lgkmcnt), 1
@@ -247,6 +260,7 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         let consumed = if ssrc0 = 255 || ssrc1 = 255 then 2 else 1
         match op with
         | 0x02 -> Instr.SAddI32(sdst, s0op, s1op), consumed
+        | 0x1C -> Instr.SLshlB32(sdst, s0op, s1op), consumed
         | 0x0D -> Instr.SAndB64(sdst, ssrc0, ssrc1), 1
         | 0x0F -> Instr.SOrB64 (sdst, ssrc0, ssrc1), 1
         | 0x11 -> Instr.SXorB64(sdst, ssrc0, ssrc1), 1
@@ -324,10 +338,16 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         let addr  = int (w1 &&& 0xFFu)
         let data  = int ((w1 >>> 8) &&& 0xFFu)
         let vdst  = int ((w1 >>> 24) &&& 0xFFu)
-        match op with
-        | 0x14 -> Instr.FlatLoadDword(vdst, addr), 2
-        | 0x1C -> Instr.FlatStoreDword(addr, data), 2
-        | _    -> failwithf "FLAT op 0x%x at +0x%x not implemented" op (i*4)
+        let baseS = bits w1 23 16
+        match bits w0 17 0, op with
+        | 0, 0x14 when baseS = 0 -> Instr.FlatLoadDword(vdst, addr), 2
+        | 0, 0x1C when baseS = 0 -> Instr.FlatStoreDword(addr, data), 2
+        | 0x8000, _ when target = Target.Gcn5 && baseS <= 100 && baseS % 2 = 0 ->
+            match op with
+            | 0x14 when data = 0 -> Instr.GlobalLoadDword(vdst, addr, baseS), 2
+            | 0x1C when vdst = 0 -> Instr.GlobalStoreDword(addr, data, baseS), 2
+            | _ -> failwithf "Unsupported GLOBAL at +0x%x" (i*4)
+        | _ -> failwithf "Unsupported FLAT encoding for %A at +0x%x" target (i*4)
     elif top7 = 0x3F then
         // VOP1: src0[8:0], op[16:9], vdst[24:17]
         let src0f = bits w0 8 0
@@ -357,24 +377,29 @@ let decodeOne (words: uint32 []) (i: int) : Instr * int =
         | 0x0D -> Instr.VMaxI32(vdst, src0, vsrc1), consumed
         | 0x12 -> Instr.VLshlRevB32(vdst, src0, vsrc1), consumed
         | 0x19 -> Instr.VAddU32(vdst, src0, vsrc1), consumed
+        | 0x34 when target = Target.Gcn5 -> Instr.VAddNoCarryU32(vdst, src0, vsrc1), consumed
         | 0x1A -> Instr.VSubU32(vdst, src0, vsrc1), consumed
         | 0x1C -> Instr.VAddcU32(vdst, src0, vsrc1), consumed
         | _    -> failwithf "VOP2 op 0x%x at +0x%x not implemented" op (i*4)
     else
         failwithf "unrecognised encoding at +0x%x: w0=0x%08x" (i*4) w0
 
+let decodeOne words i = decodeOneFor Target.Gcn3 words i
+
 /// Decode a whole program.
-let decode (words: uint32 []) : Program =
+let decodeFor target (words: uint32 []) : Program =
     let instrs  = System.Collections.Generic.List<Instr>()
     let offsets = System.Collections.Generic.List<int>()
     let mutable i = 0
     while i < words.Length do
         let off = i * 4
-        let (instr, used) = decodeOne words i
+        let (instr, used) = decodeOneFor target words i
         instrs.Add(instr)
         offsets.Add(off)
         i <- i + used
     { Instrs = instrs.ToArray(); Offsets = offsets.ToArray(); Words = words }
+
+let decode words = decodeFor Target.Gcn3 words
 
 // --- pretty-print -----------------------------------------------------------
 
@@ -422,13 +447,13 @@ let private sgpr32Str (f: int) : string =
     | 127 -> "exec_hi"
     | n   -> sprintf "s%d" n
 
-let printInstr (i: Instr) : string =
+let printInstrFor target (i: Instr) : string =
     match i with
     | Instr.SEndpgm ->
         "s_endpgm"
     | Instr.SWaitcnt(vm, ex, lg) ->
         let parts = [
-            if vm <> 0xF then yield sprintf "vmcnt(%d)" vm
+            if vm <> maxVmcnt target then yield sprintf "vmcnt(%d)" vm
             if ex <> 0x7 then yield sprintf "expcnt(%d)" ex
             if lg <> 0xF then yield sprintf "lgkmcnt(%d)" lg
         ]
@@ -451,6 +476,10 @@ let printInstr (i: Instr) : string =
             off
             (if glc then " glc" else "")
     | Instr.VMovB32(d, s) -> sprintf "v_mov_b32_e32 v%d, %s" d (opStr s)
+    | Instr.SLshlB32(d, s0, s1) -> sprintf "s_lshl_b32 s%d, %s, %s" d (opStr s0) (opStr s1)
+    | Instr.GlobalLoadDword(d, v, s) -> sprintf "global_load_dword v%d, v%d, %s" d v (srange s 2)
+    | Instr.GlobalStoreDword(v, d, s) -> sprintf "global_store_dword v%d, v%d, %s" v d (srange s 2)
+    | Instr.VAddNoCarryU32(d, s0, v1) -> sprintf "v_add_u32_e32 v%d, %s, v%d" d (opStr s0) v1
     | Instr.VAddU32(d, s0, v1) -> sprintf "v_add_u32_e32 v%d, vcc, %s, v%d" d (opStr s0) v1
     | Instr.VAddcU32(d, s0, v1) -> sprintf "v_addc_u32_e32 v%d, vcc, %s, v%d, vcc" d (opStr s0) v1
     | Instr.VLshlRevB32(d, s0, v1) -> sprintf "v_lshlrev_b32_e32 v%d, %s, v%d" d (opStr s0) v1
@@ -490,6 +519,8 @@ let printInstr (i: Instr) : string =
     | Instr.SCBranchScc0 s        -> sprintf "s_cbranch_scc0 %d" (int (uint16 s))
     | Instr.SCBranchScc1 s        -> sprintf "s_cbranch_scc1 %d" (int (uint16 s))
 
+let printInstr i = printInstrFor Target.Gcn3 i
+
 let disassemble (p: Program) : string =
     let sb = System.Text.StringBuilder()
     for k in 0 .. p.Instrs.Length - 1 do
@@ -523,7 +554,7 @@ let private encodeOperand (o: Operand) : int * uint32 option =
     | _ -> failwithf "encodeOperand: cannot encode %A" o
 
 /// Encode one decoded instruction back to its 1- or 2-word native form.
-let encodeInstr (instr: Instr) : uint32 list =
+let private encodeInstrFor target (instr: Instr) : uint32 list =
     let mkVop2 (op: uint32) (vdst: int) (vsrc1: int) (s0: Operand) =
         let sf, lit = encodeOperand s0
         let w = (op <<< 25)
@@ -549,9 +580,16 @@ let encodeInstr (instr: Instr) : uint32 list =
                  ||| uint32 (sbase &&& 0x3F)
         let w1 = uint32 (off &&& 0xFFFFF)
         [w0; w1]
-    let mkFlat (op: uint32) (vdst: int) (addr: int) (data: int) =
-        let w0 = (0x37u <<< 26) ||| (op <<< 18)
+    let mkFlat (op: uint32) (vdst: int) (addr: int) (data: int) baseS =
+        let segment, saddr =
+            match baseS with
+            | None -> 0u, 0u
+            | Some s when target = Target.Gcn5 && s >= 0 && s <= 100 && s % 2 = 0 ->
+                0x8000u, uint32 s
+            | _ -> invalidArg "instr" "GLOBAL requires GCN5 and an aligned SGPR pair"
+        let w0 = (0x37u <<< 26) ||| (op <<< 18) ||| segment
         let w1 = (uint32 (vdst &&& 0xFF) <<< 24)
+                 ||| (saddr <<< 16)
                  ||| (uint32 (data &&& 0xFF) <<< 8)
                  ||| uint32 (addr &&& 0xFF)
         [w0; w1]
@@ -591,7 +629,9 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.SEndpgm ->
         mkSopp 0x01u 0u
     | Instr.SWaitcnt(vm, ex, lg) ->
-        let simm = uint32 ((vm &&& 0xF) ||| ((ex &&& 0x7) <<< 4) ||| ((lg &&& 0xF) <<< 8))
+        if vm < 0 || vm > maxVmcnt target || ex < 0 || ex > 7 || lg < 0 || lg > 15 then
+            invalidArg "instr" "Wait counter out of range"
+        let simm = uint32 ((vm &&& 15) ||| ((vm &&& 0x30) <<< 10) ||| (ex <<< 4) ||| (lg <<< 8))
         mkSopp 0x0Cu simm
     | Instr.SLoadDword(n, sdst, sbase, off, glc) ->
         let op =
@@ -603,8 +643,13 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.VAddU32(d, s0, v1)           -> mkVop2 0x19u d v1 s0
     | Instr.VAddcU32(d, s0, v1)          -> mkVop2 0x1Cu d v1 s0
     | Instr.VLshlRevB32(d, s0, v1)       -> mkVop2 0x12u d v1 s0
-    | Instr.FlatLoadDword(d, a)          -> mkFlat 0x14u d a 0
-    | Instr.FlatStoreDword(a, data)      -> mkFlat 0x1Cu 0 a data
+    | Instr.VAddNoCarryU32(d, s0, v1) ->
+        if target <> Target.Gcn5 then invalidArg "instr" "Carry-free add requires GCN5"
+        mkVop2 0x34u d v1 s0
+    | Instr.FlatLoadDword(d, a)          -> mkFlat 0x14u d a 0 None
+    | Instr.FlatStoreDword(a, data)      -> mkFlat 0x1Cu 0 a data None
+    | Instr.GlobalLoadDword(d, a, s)     -> mkFlat 0x14u d a 0 (Some s)
+    | Instr.GlobalStoreDword(a, data, s) -> mkFlat 0x1Cu 0 a data (Some s)
     | Instr.VMulLoU32(d, s0, s1)         -> mkVop3_2src 0x285u d s0 s1
     | Instr.VAddF32(d, s0, v1)           -> mkVop2 0x01u d v1 s0
     | Instr.VMulF32(d, s0, v1)           -> mkVop2 0x05u d v1 s0
@@ -652,13 +697,15 @@ let encodeInstr (instr: Instr) : uint32 list =
         let w1 = (uint32 (vdst &&& 0xFF) <<< 24) ||| uint32 (addr &&& 0xFF)
         [w0; w1]
     | Instr.VCmpEqU32(s0, v1)            -> mkVopc 0xCAu s0 v1
+    | Instr.SLshlB32(d, s0, s1)
     | Instr.SAddI32(d, s0, s1) ->
+        let op = match instr with Instr.SLshlB32 _ -> 0x1Cu | _ -> 0x02u
         let sf0, lit0 = encodeOperand s0
         let sf1, lit1 = encodeOperand s1
         if sf0 > 255 || sf1 > 255 then failwith "SOP2 src out of range"
         // SOP2: bits[31:30]=10, op[29:23], sdst[22:16], ssrc1[15:8], ssrc0[7:0]
         let w = (0x2u <<< 30)
-                ||| (0x02u <<< 23)
+                ||| (op <<< 23)
                 ||| (uint32 (d &&& 0x7F) <<< 16)
                 ||| (uint32 (sf1 &&& 0xFF) <<< 8)
                 ||| uint32 (sf0 &&& 0xFF)
@@ -683,8 +730,10 @@ let encodeInstr (instr: Instr) : uint32 list =
     | Instr.SCBranchScc0 s               -> mkSopp 0x04u (uint32 (uint16 s))
     | Instr.SCBranchScc1 s               -> mkSopp 0x05u (uint32 (uint16 s))
 
+let encodeInstr instr = encodeInstrFor Target.Gcn3 instr
+
 /// Encode a whole sequence of instructions into a contiguous word array.
-let encode (instrs: Instr seq) : uint32 [] =
-    instrs
-    |> Seq.collect encodeInstr
-    |> Array.ofSeq
+let encodeFor target (instrs: Instr seq) : uint32 [] =
+    instrs |> Seq.collect (encodeInstrFor target) |> Array.ofSeq
+
+let encode instrs = encodeFor Target.Gcn3 instrs

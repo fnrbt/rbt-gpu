@@ -575,6 +575,12 @@ let private sampleCases () : (Case * string) list =
            (fun d -> [ (1, i32s (Array.init total (fun i -> 5 * BitConverter.ToInt32(d.[0], 4 * i) + BitConverter.ToInt32(d.[1], 4 * i)))) ]),
       "b1[i] = 5*b0[i] + b1[i] for i in 0..255 (4 groups of 64); b0 read, b1 read+written; 256 x i32 each" ]
 
+let gen9SamplePackages () =
+    [ for c, _ in sampleCases () ->
+        match IntelBackend.compileGen9Kernel c.Kernel with
+        | Ok g -> c.Name, Gen12Package.write (IntelBackend.toPackage c.Kernel g)
+        | Error e -> failwithf "%s: %s" c.Name e ]
+
 /// Sample packages for `Gpu pack`: (name, package bytes, groups, reference).
 let samplePackages () : (string * byte[] * int * string) list =
     [ for (c, desc) in sampleCases () ->

@@ -1,6 +1,6 @@
 module Gpu.IntelBackend
 
-// IR -> Intel Gen12 (Xe-LP, 8086:4680) compute kernels.
+// IR -> Intel Gen9 (SKL/KBL) and Gen12 (Xe-LP) compute kernels.
 //
 // The output uses the same thread ABI as Mesa's brw compiler on Gfx12.0, so
 // the same walker/CURBE setup runs both:
@@ -22,7 +22,8 @@ module Gpu.IntelBackend
 //     whole loops for values that cross a loop boundary), spilling the
 //     interval that ends last; spilled values are filled before / stored
 //     after every instruction that touches them, NoMask.
-//  3. Gen12Swsb.schedule: RegDist/SBID dependencies (Mesa's model), checked
+//  3. Gen9: hardware scoreboard, legacy branch fixups and EU encoding.
+//     Gen12Swsb.schedule: RegDist/SBID dependencies (Mesa's model), checked
 //     hazard-free by the emulator's strict SWSB mode.
 //  4. Gen12Encode.fillJumps + encodeProgram (uncompacted).
 //
@@ -37,6 +38,8 @@ open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
 
 type Gen12Kernel = {
+    /// Graphics IP version x100, as stored in GKP. Gen9.5 uses the Gen9 ISA.
+    GfxVersion: int
     /// Kernel ISA (uncompacted, 16 bytes per instruction).
     Code: byte[]
     Simd: int
@@ -134,13 +137,14 @@ let private noSwsb : Swsb = { RegDist = 0; Pipe = Pipe.None; Sbid = 0; Mode = 0 
 /// A lowered IR value: one virtual register per component.
 type private Val = { Comps: int[]; Sty: ScalarTy }
 
-type private Lowering(simd: int) =
+type private Lowering(simd: int, gfx: int) =
     let code = List<Inst>()
     let vsize = List<int>()
     /// SIMD16 halves per instruction
     let g = min simd 16
     let nh = simd / g
     member _.Code = code
+    member _.CanSpill = gfx = 1200
     member _.VSize = vsize
     member _.G = g
     member _.H = nh
@@ -167,14 +171,35 @@ type private Lowering(simd: int) =
 
     member l.Math (func: int) (dst: int -> Operand) (a: int -> Operand) (b: int -> Operand) =
         for h in 0 .. nh - 1 do
+            // HPG unary MATH instructions reserve the second source fields.
+            let src1 = if gfx = 1255 && func < 8 then Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UB, Width = 1) else b h
             let i = Inst(Op = Ops.MATH, ExecSize = g, ChanOffset = 16 * h, MathFunc = func, Swsb = noSwsb,
-                         Dst = dst h, Src0 = a h, Src1 = b h)
+                         Dst = dst h, Src0 = a h, Src1 = src1)
             l.Add i |> ignore
 
     member l.Send (sfid: int) (es: int) (chanOff: int) (dst: Operand option) (src0: Operand) (src1: Operand option)
                   (desc: uint32) (exDesc: uint32) (eot: bool) (noMask: bool) =
         let d = match dst with Some o -> o | None -> Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)
         let s1 = match src1 with Some o -> o | None -> Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)
+        // SENDS payloads must not overlap. RA keeps distinct live intervals
+        // apart, but a store/atomic may use the same SSA value for both.
+        let src0, s1, desc, exDesc =
+            if gfx = 800 && s1.File = File.Grf then
+                // BDW has SEND, not SENDS. Allocate one contiguous block
+                // before RA; the first component holds per-lane offsets.
+                let regs = es / 8
+                let dataRegs = int (exDesc >>> 6)
+                let p = l.NewV (regs + dataRegs)
+                l.Inst Ops.MOV es chanOff (vdst p 0 Ty.UD) [src0] |> ignore
+                for off in 0 .. regs .. dataRegs - 1 do
+                    let data = phys (s1.Nr + off) Ty.UD
+                    l.Inst Ops.MOV es chanOff (vdst p (regs + off) Ty.UD) [data] |> ignore
+                vsrc p 0 Ty.UD, Operand(File = File.Arf, Nr = Arf.Null), desc + (uint32 dataRegs <<< 25), 0u
+            elif gfx < 1200 && s1.File = File.Grf && src0.Nr = s1.Nr then
+                let tmp = l.NewV (es / 8)
+                l.Inst Ops.MOV es chanOff (vdst tmp 0 Ty.UD) [ s1 ] |> ignore
+                src0, vsrc tmp 0 Ty.UD, desc, exDesc
+            else src0, s1, desc, exDesc
         let i = Inst(Op = Ops.SEND, ExecSize = es, ChanOffset = chanOff, SendSfid = sfid, NoMask = noMask, Eot = eot,
                      DescImm = desc, ExDescImm = exDesc, Swsb = noSwsb, Dst = d, Src0 = src0, Src1 = s1)
         l.Add i |> ignore
@@ -186,8 +211,9 @@ type private Lowering(simd: int) =
         i.Src1 <- Operand(File = File.Bad)
         l.Add i
 
-/// Lower an IR kernel to Gen12 instructions over virtual registers.
-let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
+/// Lower an IR kernel to semantic EU instructions over virtual registers.
+let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> * bool =
+    let legacy = gfx < 1200
     let (lx, ly, lz) =
         match k.Stage with
         | Compute s -> s
@@ -195,11 +221,25 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
     let pow2 v = v > 0 && (v &&& (v - 1)) = 0
     if not (pow2 lx && pow2 ly && pow2 lz) then fail "local size must be powers of two"
     let log2 (v: int) = Numerics.BitOperations.Log2(uint32 v)
-    let l = Lowering(simd)
+    if gfx <> 1200 then
+        if lx > 1024 || ly > 1024 || lz > 1024 || lx * ly * lz > 1024 then
+            fail "at most 1024 work-items per group"
+        if k.SharedBytes <> 0 then fail "shared memory is not supported on this target"
+        if not k.Textures.IsEmpty then fail "images are not supported on this target"
+        let seen = HashSet<int>()
+        for b in k.Buffers do
+            if b.Binding < 0 || b.Binding >= 253 || not (seen.Add b.Binding) then
+                fail "expected distinct buffer bindings in 0..252"
+            match b.ElementTy with
+            | Scalar _ | Vec (_, (2 | 3 | 4)) -> ()
+            | _ -> fail "invalid buffer element type"
+    let l = Lowering(simd, gfx)
     let G, H, R = l.G, l.H, l.R
     let vals = Dictionary<ValueId, Val>()
     let valOf (v: ValueId) = match vals.TryGetValue v with | true, x -> x | _ -> fail ("undefined value %" + string v)
-    let newVal (sty: ScalarTy) (n: int) = { Comps = Array.init n (fun _ -> l.NewV R); Sty = sty }
+    let newVal (sty: ScalarTy) (n: int) =
+        if n < 1 || n > 4 then fail "expected one to four components"
+        { Comps = Array.init n (fun _ -> l.NewV R); Sty = sty }
     let define (v: ValueId) (sty: ScalarTy) (n: int) = let x = newVal sty n in vals.[v] <- x; x
     // half h of component c (dword region of G lanes)
     let cs (x: Val) (c: int) (ty: int) = fun h -> vsrc x.Comps.[c] (2 * h) ty
@@ -219,7 +259,14 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             | _ -> [])
     let builtinVals = Dictionary<Builtin, Val>()
     let localIndex =
-        lazy (
+        if gfx = 1255 then
+            // COMPUTE_WALKER generates the flattened local X index in
+            // r1 as SIMD16 UW. Unflatten Y/Z below, just as for CURBE.
+            lazy (
+                let li = newVal U32 1
+                l.Alu Ops.MOV (cd li 0 Ty.UD) [ k' (phys 1 Ty.UW) ] |> ignore
+                li)
+        else lazy (
             // lanes 0..simd-1 as uw (like brw), then + subgroup * simd
             let lanes = l.NewV (max 1 (simd / 16))
             let i0 = l.Inst Ops.MOV 8 0 (vdst lanes 0 Ty.UW) [ imm Ty.V 0x76543210UL ]
@@ -267,6 +314,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                 let lv = builtin li
                 l.Alu OP_SHL d [ cs w 0 Ty.D; k' (immUD (uint32 (log2 sz))) ] |> ignore
                 l.Alu OP_ADD d [ cs r 0 Ty.D; cs lv 0 Ty.D ] |> ignore
+            | _ -> fail (sprintf "unsupported compute builtin: %A" b)
             builtinVals.[b] <- r
             r
     for b in usedBuiltins k.Body |> List.distinct do builtin b |> ignore
@@ -283,7 +331,11 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             for c in 0 .. x.Comps.Length - 1 do
                 l.Inst Ops.MOV G (16 * h) (vdst p (c * (G / 8)) Ty.UD) [ vsrc x.Comps.[c] (2 * h) Ty.UD ] |> ignore
             vsrc p 0 Ty.UD
+    let checkOffset (off: Val) =
+        if off.Comps.Length <> 1 || (off.Sty <> I32 && off.Sty <> U32) then
+            fail "buffer offset must be a 32-bit integer scalar"
     let untypedRead (dstV: Val) (bti: int) (off: Val) =
+        checkOffset off
         let n = dstV.Comps.Length
         let mc = (simdMode <<< 4) ||| cmaskOf n
         let regs = G / 8
@@ -297,6 +349,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                 for c in 0 .. n - 1 do
                     l.Inst Ops.MOV G (16 * h) (vdst dstV.Comps.[c] (2 * h) Ty.UD) [ vsrc resp (c * regs) Ty.UD ] |> ignore
     let untypedWrite (bti: int) (off: Val) (value: Val) =
+        checkOffset off
         let n = value.Comps.Length
         let mc = (simdMode <<< 4) ||| cmaskOf n
         let regs = G / 8
@@ -307,6 +360,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             l.Send Sfid.Hdc1 G (16 * h) None (vsrc off.Comps.[0] (2 * h) Ty.UD) (Some data) desc exDesc false false
     let aopOf (op: AtomicOp) (sty: ScalarTy) =
         match op, sty with
+        | _, (F32 | Bool) -> fail "atomics require a 32-bit integer"
         | AAdd, _ -> 7
         | AAnd, _ -> 1
         | AOr, _ -> 2
@@ -316,8 +370,10 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
         | AMax, I32 -> 10
         | AMin, U32 -> 13
         | AMax, U32 -> 12
-        | _ -> fail (sprintf "atomic %A on %A is not supported" op sty)
     let untypedAtomic (dstV: Val) (bti: int) (aop: int) (off: Val) (x: Val) =
+        checkOffset off
+        if x.Comps.Length <> 1 || (x.Sty <> I32 && x.Sty <> U32) then
+            fail "atomic operand must be a 32-bit integer scalar"
         let regs = G / 8
         let mc = (if G = 8 then 1 <<< 4 else 0) ||| (1 <<< 5) ||| aop
         let desc = (uint32 regs <<< 25) ||| (uint32 regs <<< 20) ||| (0x02u <<< 14) ||| (uint32 mc <<< 8) ||| uint32 bti
@@ -377,28 +433,98 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
         s.Src1 <- Operand(File = File.Bad)
         l.Add s |> ignore
 
+    // Mutable slots retain one virtual register per component. Masked stores
+    // preserve other lanes; loads snapshot the value before subsequent stores.
+    let copyLocal (dst: Val) (src: Val) =
+        if dst.Comps.Length <> src.Comps.Length || dst.Sty <> src.Sty then
+            fail "local slot type mismatch"
+        for c = 0 to dst.Comps.Length - 1 do
+            l.Alu Ops.MOV (cd dst c Ty.UD) [ cs src c Ty.UD ] |> ignore
+
+    // Xe-HPG removed integer MATH division. Shift the numerator through
+    // the remainder, consuming exactly one bit per iteration. This avoids
+    // losing low bits to float conversion for magnitudes above 2^24.
+    let hpgDivide signed remainder dst (a: Operand) (b: Operand) =
+        let temp () = l.NewV R
+        let src v = vsrc v 0 Ty.UD
+        let emit op v args = l.Inst op G 0 (vdst v 0 Ty.UD) args
+        let mov v x = emit Ops.MOV v [x] |> ignore
+        let binary op v x y = emit op v [x;y] |> ignore
+        let neg (x: Operand) = x.Negate <- true; x
+        let num, den, rem, q, bit, mask, count = temp(),temp(),temp(),temp(),temp(),temp(),temp()
+        let sign = if signed then temp() else -1
+        if signed then
+            if remainder then mov sign a else binary OP_XOR sign a b
+            binary OP_ASR sign (vsrc sign 0 Ty.D) (immUD 31u)
+            let magnitude v (s: Operand) =
+                let x = s.Clone()
+                x.Abs <- true
+                l.Inst Ops.MOV G 0 (vdst v 0 Ty.D) [x] |> ignore
+            magnitude num a
+            magnitude den b
+        else
+            mov num a
+            mov den b
+        mov rem (immUD 0u)
+        if not remainder then mov q (immUD 0u)
+        mov count (immUD 32u)
+        let start = l.Code.Count
+        binary OP_SHR bit (src num) (immUD 31u)
+        binary OP_SHL num (src num) (immUD 1u)
+        binary OP_SHL rem (src rem) (immUD 1u)
+        binary OP_OR rem (src rem) (src bit)
+        let cmp = emit OP_CMP mask [src rem;src den]
+        cmp.Cmod <- Cond.GE
+        binary OP_AND bit (src mask) (src den)
+        binary OP_ADD rem (src rem) (neg (src bit))
+        if not remainder then
+            binary OP_SHL q (src q) (immUD 1u)
+            binary OP_ADD q (src q) (neg (src mask))
+        let step = emit OP_ADD count [src count;immUD 0xffffffffu]
+        step.Cmod <- Cond.NZ
+        let at = l.Branch Ops.WHILE true
+        l.Code.[at].Src0 <- immD (16 * (start - at))
+        let result = if remainder then rem else q
+        if signed then
+            binary OP_XOR result (src result) (src sign)
+            binary OP_ADD result (src result) (neg (src sign))
+        l.Inst Ops.MOV G 0 dst [vsrc result 0 dst.Type] |> ignore
+
     let mutable loopDepth = 0
     let rec block (b: Block) =
         for ins in b.Instrs do instr ins
     and instr (ins: Instr) =
         match ins with
+        | Instr.AllocLocal (v, t) ->
+            let slot = define v (scalarOf t) (widthOf t)
+            for c = 0 to slot.Comps.Length - 1 do
+                l.Alu Ops.MOV (cd slot c Ty.UD) [ k' (immUD 0u) ] |> ignore
+        | Instr.LoadLocal (v, t, slot) ->
+            copyLocal (define v (scalarOf t) (widthOf t)) (valOf slot)
+        | Instr.StoreLocal (slot, value) ->
+            copyLocal (valOf slot) (valOf value)
         | Instr.Const (v, t, c) ->
             let sty = scalarOf t
             let x = define v sty (widthOf t)
-            let rec put (cc: Const) (comp: int) =
+            let put (comp: int) (cc: Const) =
                 let d = cd x comp (hwTy sty)
                 match cc with
                 | CF32 f -> l.Alu Ops.MOV d [ k' (imm Ty.F (uint64 (uint32 (BitConverter.SingleToInt32Bits f)))) ] |> ignore
                 | CI32 i -> l.Alu Ops.MOV d [ k' (immD i) ] |> ignore
                 | CU32 u -> l.Alu Ops.MOV d [ k' (immUD u) ] |> ignore
                 | CBool bv -> l.Alu Ops.MOV d [ k' (immD (if bv then -1 else 0)) ] |> ignore
-                | CVec cs' -> cs' |> List.iteri (fun j c' -> put c' j)
-            put c 0
+                | CVec _ -> fail "nested vector constant"
+            match c with
+            | CVec parts when parts.Length = x.Comps.Length -> List.iteri put parts
+            | _ when x.Comps.Length = 1 -> put 0 c
+            | _ -> fail "constant width mismatch"
         | Instr.Bin (v, t, op, a, b) ->
             let isCmp = (match op with BinOp.Eq | BinOp.Ne | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge -> true | _ -> false)
             let xa = valOf a
             let xb = valOf b
             let n = xa.Comps.Length
+            if xb.Comps.Length <> n || widthOf t <> (if op = BinOp.Dot then 1 else n) then
+                fail "binary operand width mismatch"
             // comparison results are bools (0 / ~0 dwords) whatever type the
             // frontend declared for them
             let resSty = if isCmp then Bool else scalarOf t
@@ -429,7 +555,14 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                     let hiSrc h = Operand(File = File.Grf, Nr = VBase + r.Comps.[c] * 256 + 2 * h, SubNr = 2, Type = Ty.UW, VStride = 16, Width = 8, HStride = 2)
                     let tSrc h = Operand(File = File.Grf, Nr = VBase + tmp * 256 + 2 * h, Type = Ty.UW, VStride = 16, Width = 8, HStride = 2)
                     l.Alu OP_ADD hiDst [ hiSrc; tSrc ] |> ignore
+                | BinOp.Div when isF && gfx = 1255 ->
+                    let reciprocal = l.NewV R
+                    l.Math 1 (fun _ -> vdst reciprocal 0 Ty.F) sb (k' (nullVec8 Ty.F))
+                    l.Alu OP_MUL d [ sa; k' (vsrc reciprocal 0 Ty.F) ] |> ignore
                 | BinOp.Div when isF -> l.Math 9 d sa sb
+                | BinOp.Rem when isF -> fail "floating-point remainder is not supported"
+                | BinOp.Div | BinOp.Rem when gfx = 1255 ->
+                    hpgDivide (xa.Sty = I32) (op = BinOp.Rem) (d 0) (sa 0) (sb 0)
                 | BinOp.Div | BinOp.Rem ->
                     // math INT DIV quotient (0xC) / remainder (0xD): SIMD8
                     // only on Gfx12.0 (PRM "math" restrictions; brw does the same)
@@ -458,8 +591,10 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                     l.Alu OP_MUL (cd r 0 Ty.F) [ cs xa 0 Ty.F; cs xb 0 Ty.F ] |> ignore
                     for cc in 1 .. n - 1 do
                         l.Alu OP_MAD (cd r 0 Ty.F) [ cs r 0 Ty.F; cs xa cc Ty.F; cs xb cc Ty.F ] |> ignore
+                | _ -> fail (sprintf "unsupported binary operation: %A" op)
         | Instr.Un (v, t, op, a) ->
             let xa = valOf a
+            if xa.Comps.Length <> widthOf t then fail "unary operand width mismatch"
             let sty = scalarOf t
             let r = define v sty (widthOf t)
             let ht = hwTy sty
@@ -494,23 +629,30 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
                 | UnOp.Cos -> l.Math 7 d sa none
                 | UnOp.Exp2 -> l.Math 3 d sa none
                 | UnOp.Log2 -> l.Math 2 d sa none
+                | _ -> fail (sprintf "unsupported unary operation: %A" op)
         | Instr.Extract (v, t, a, idx) ->
             let xa = valOf a
+            if idx < 0 || idx >= xa.Comps.Length || widthOf t <> 1 then fail "invalid extract"
             let r = define v (scalarOf t) 1
             l.Alu Ops.MOV (cd r 0 (hw r)) [ cs xa idx (hw r) ] |> ignore
         | Instr.Insert (v, t, a, idx, x) ->
             let xa = valOf a
             let xx = valOf x
+            if idx < 0 || idx >= xa.Comps.Length || widthOf t <> xa.Comps.Length || xx.Comps.Length <> 1 then
+                fail "invalid insert"
             let r = define v (scalarOf t) (widthOf t)
             for c in 0 .. widthOf t - 1 do
                 l.Alu Ops.MOV (cd r c (hw r)) [ (if c = idx then cs xx 0 (hw r) else cs xa c (hw r)) ] |> ignore
         | Instr.Compose (v, t, parts) ->
+            if parts.Length <> widthOf t then fail "compose width mismatch"
             let r = define v (scalarOf t) (widthOf t)
             parts |> List.iteri (fun c p -> l.Alu Ops.MOV (cd r c (hw r)) [ cs (valOf p) 0 (hw r) ] |> ignore)
         | Instr.Select (v, t, cnd, a, b) ->
             let xc = valOf cnd
             let xa = valOf a
             let xb = valOf b
+            if xc.Comps.Length <> 1 || xa.Comps.Length <> widthOf t || xb.Comps.Length <> widthOf t then
+                fail "select operand width mismatch"
             let r = define v (scalarOf t) (widthOf t)
             for i in l.Alu OP_CMP (k' (nullDst Ty.D)) [ cs xc 0 Ty.D; k' (immD 0) ] do i.Cmod <- Cond.NZ
             for c in 0 .. widthOf t - 1 do
@@ -531,6 +673,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             if k.SharedBytes <= 0 then fail "shared memory access in a kernel with SharedBytes = 0"
             untypedWrite 254 (valOf off) (valOf value)
         | Instr.AtomicBuffer (v, t, op, binding, off, x) ->
+            if widthOf t <> 1 then fail "atomic result must be scalar"
             bindings.Add binding |> ignore
             let sty = scalarOf t
             untypedAtomic (define v sty 1) binding (aopOf op sty) (valOf off) (valOf x)
@@ -539,6 +682,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             let sty = scalarOf t
             untypedAtomic (define v sty 1) 254 (aopOf op sty) (valOf off) (valOf x)
         | Instr.Barrier ->
+            if gfx <> 1200 then fail "barriers are not supported on this target"
             if loopDepth > 0 then () // allowed; uniform control flow is the program's responsibility
             barrier ()
         | Instr.LoadImage (v, t, binding, coord) ->
@@ -554,6 +698,8 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             if not elseB.Instrs.IsEmpty then
                 l.Branch Ops.ELSE false |> ignore
                 block elseB
+                // Wa_220160235: provide an explicit join target for ELSE.
+                if legacy then l.Add (Inst(Op = Ops.NOP, ExecSize = 1)) |> ignore
             l.Branch Ops.ENDIF false |> ignore
         | Instr.Loop body ->
             let start = l.Code.Count
@@ -570,7 +716,7 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
             if loopDepth = 0 then fail "continue outside a loop"
             l.Branch Ops.CONT false |> ignore
         | Instr.Return -> ()
-        | Instr.LoadInput _ | Instr.StoreOutput _ | Instr.LoadUniform _ | Instr.SampleTexture _ ->
+        | _ ->
             fail ("unsupported instruction for compute: " + sprintf "%A" ins)
 
     // Return is only allowed as the final top-level instruction.
@@ -586,7 +732,8 @@ let private lower (k: Kernel) (simd: int) : Lowering * HashSet<int> * bool =
     // EOT: (W) mov (8) r127 r0; (W) send.ts null r127 {EOT}
     let m = l.Inst Ops.MOV 8 0 (physDst 127 Ty.UD) [ phys 0 Ty.UD ]
     m.NoMask <- true
-    l.Send Sfid.ThreadSpawner G 0 None (phys 127 Ty.UD) None 0x02000000u 0u true true
+    let eot = if gfx = 1255 then Sfid.Gateway else Sfid.ThreadSpawner
+    l.Send eot G 0 None (phys 127 Ty.UD) None 0x02000000u 0u true true
     (l, bindings, usesBarrier)
 
 // --- register allocation -------------------------------------------------------
@@ -718,6 +865,7 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
         for i in insts do rewrite assign (Dictionary()) i
         { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0 }
     | None ->
+        if not l.CanSpill then fail "register pressure requires unsupported scratch spills"
         // spilling: header in rHdr, temporaries below it
         let rHdr = top
         let tBase = top - tempCount
@@ -793,19 +941,25 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
 
 // --- driver --------------------------------------------------------------------
 
-let private compileAt (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
-    let (l, bindings, usesBarrier) = lower k simd
+let private compileFor gfx (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
+    let (l, bindings, usesBarrier) = lower k simd gfx
     let ra = allocate l maxGrf
-    // pad so instruction prefetch past EOT reads defined code
-    let padded = Array.append ra.Code (Array.init 4 (fun _ -> Inst(Op = Ops.NOP, ExecSize = 1)))
-    let insts = Gen12Swsb.schedule padded
-    Gen12Encode.fillJumps insts
+    let code =
+        if gfx = 1100 then Gen9Encode.encodeIcl ra.Code
+        elif gfx < 1200 then Gen9Encode.encodeProgram ra.Code
+        else
+            // pad so instruction prefetch past EOT reads defined code
+            let padded = Array.append ra.Code (Array.init 4 (fun _ -> Inst(Op = Ops.NOP, ExecSize = 1)))
+            let insts = if gfx = 1255 then Gen12Swsb.scheduleHpg padded else Gen12Swsb.schedule padded
+            Gen12Encode.fillJumps insts
+            Gen12Encode.encodeProgram insts
     let (lx, ly, lz) = match k.Stage with Compute s -> s | _ -> (1, 1, 1)
-    { Code = Gen12Encode.encodeProgram insts
+    { GfxVersion = gfx
+      Code = code
       Simd = simd
       LocalSize = (lx, ly, lz)
       CrossThreadRegs = 0
-      PerThreadRegs = 1
+      PerThreadRegs = if gfx = 1255 then 0 else 1
       Bindings = bindings |> Seq.sort |> List.ofSeq
       SharedBytes = k.SharedBytes
       ScratchBytes = ra.ScratchBytes
@@ -813,8 +967,23 @@ let private compileAt (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
       Spills = ra.Spills
       Fills = ra.Fills }
 
+/// Buffer-only targets with a fixed SIMD16 ABI.
+let private compileSimd16 gfx (k: Kernel) : Result<Gen12Kernel, string> =
+    try
+        match Validate.kernel k with
+        | Error e -> Error ("ir validation: " + e)
+        | Ok () -> Ok (compileFor gfx k 16 0)
+    with
+    | BackendError m | Gen9Encode.EncodingError m -> Error m
+
+let compileGen8Kernel k = compileSimd16 800 k
+let compileGen9Kernel k = compileSimd16 900 k
+let compileGen11Kernel k = compileSimd16 1100 k
+let compileXeHpgKernel k = compileSimd16 1255 k
+
 /// Compile an IR compute kernel to Gen12 with options.
 let compileKernelWith (opts: Options) (k: Kernel) : Result<Gen12Kernel, string> =
+    let compileAt = compileFor 1200
     try
         match Validate.kernel k with
         | Error e -> fail ("ir validation: " + e)
@@ -888,6 +1057,7 @@ let toPackage (k: Kernel) (g: Gen12Kernel) : Gen12Package.Package =
             match i with
             | Instr.Const (v, t, _) | Instr.Bin (v, t, _, _, _) | Instr.Un (v, t, _, _) | Instr.Extract (v, t, _, _)
             | Instr.Insert (v, t, _, _, _) | Instr.Compose (v, t, _) | Instr.Select (v, t, _, _, _)
+            | Instr.LoadLocal (v, t, _)
             | Instr.LoadBuiltin (v, t, _) | Instr.LoadBuffer (v, t, _, _) | Instr.LoadShared (v, t, _)
             | Instr.AtomicBuffer (v, t, _, _, _, _) | Instr.AtomicShared (v, t, _, _, _) | Instr.LoadImage (v, t, _, _) ->
                 types.[v] <- t
@@ -917,8 +1087,15 @@ let toPackage (k: Kernel) (g: Gen12Kernel) : Gen12Package.Package =
           if g.ScratchBytes > 0 then
               yield Gen12Package.mkBinding 253 Gen12Package.BindingKind.Scratch -1 Gen12Package.ElemType.None 0 0 3 ]
     { Gen12Package.Package.Name = k.Name
-      DeviceId = 0x4680
-      GfxVersion = 1200
+      DeviceId =
+          match g.GfxVersion with
+          | 800 -> 0x1616
+          | 900 -> 0x5917
+          | 1100 -> 0x8a52
+          | 1200 -> 0x4680
+          | 1255 -> invalidArg "g" "Xe-HPG needs COMPUTE_WALKER, not the GKP v1 media descriptor"
+          | _ -> invalidArg "g" "unknown Intel graphics IP"
+      GfxVersion = g.GfxVersion
       Simd = g.Simd
       GrfCount = 128
       LocalSize = g.LocalSize

@@ -786,6 +786,9 @@ extern int vkEnumeratePhysicalDevices(nativeint instance, uint32& pPhysicalDevic
 extern void vkGetPhysicalDeviceProperties(nativeint physicalDevice, nativeint pProperties)
 
 [<DllImport(LibVulkan)>]
+extern void vkGetPhysicalDeviceProperties2(nativeint physicalDevice, nativeint pProperties)
+
+[<DllImport(LibVulkan)>]
 extern void vkGetPhysicalDeviceMemoryProperties(nativeint physicalDevice, nativeint pMemoryProperties)
 
 [<DllImport(LibVulkan)>]

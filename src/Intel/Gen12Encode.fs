@@ -32,7 +32,8 @@ let private encodeTypeShort (t: int) : uint64 =
 
 /// gen_swsb_encode (Gfx12.0)
 let encodeSwsb (s: Swsb) : int =
-    if s.Mode = 0 then s.RegDist
+    if s.Mode = 0 && s.Pipe = Pipe.All then 8 ||| s.RegDist
+    elif s.Mode = 0 then s.RegDist
     elif s.RegDist <> 0 then 0x80 ||| (s.RegDist <<< 4) ||| s.Sbid
     else s.Sbid ||| (if s.Mode &&& SbidMode.Set <> 0 then 0x40 elif s.Mode &&& SbidMode.Dst <> 0 then 0x20 else 0x30)
 
@@ -76,7 +77,7 @@ let encodeInst (i: Inst) : uint64 * uint64 =
             if i.Dst.Indirect then indirect 50 i.Dst else direct 50 i.Dst false
         set 49 48 (uint64 (encodeHStride i.Dst.HStride))
         setb 33 i.AccWrControl
-        set 43 40 (encodeType i.Src0.Type)
+        if op <> Ops.SYNC then set 43 40 (encodeType i.Src0.Type)
         let mutable immSrc = -1
         if i.Src0.File = File.Imm then
             immSrc <- 0

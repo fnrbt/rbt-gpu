@@ -1,0 +1,511 @@
+module Gpu.Rdna
+
+open System
+open System.Collections.Generic
+open System.Runtime.InteropServices
+open System.Text
+open Gpu.Ir
+
+/// LLVM processors, not PCI IDs. Select the actual processor reported by the driver.
+type Processor =
+    | Gfx1010 | Gfx1011 | Gfx1012 | Gfx1013
+    | Gfx1030 | Gfx1031 | Gfx1032 | Gfx1033 | Gfx1034 | Gfx1035 | Gfx1036
+    | Gfx1100 | Gfx1101 | Gfx1102 | Gfx1103
+
+let targetName (processor: Processor) = processor.ToString().ToLowerInvariant()
+
+type Argument = Storage of binding:int | Uniform of set:int * binding:int
+
+/// Standalone .text, entry at byte zero (256-byte GPU alignment). Resource words
+/// and properties are from the AMDHSA kernel descriptor, not a GCN register ABI.
+/// Supply group counts after the pointer arguments; launch complete workgroups.
+type Program = {
+    Target: Processor
+    Code: byte[]
+    LocalSize: int * int * int
+    Arguments: Argument[]
+    KernargSize: int
+    GroupSegmentBytes: int
+    ComputePgmRsrc1: uint32
+    ComputePgmRsrc2: uint32
+    ComputePgmRsrc3: uint32
+    KernelCodeProperties: uint16
+} with
+    /// Index in COMPUTE_USER_DATA, not the total number of user SGPRs in RSRC2.
+    member p.KernargSgpr = if p.KernelCodeProperties &&& 1us <> 0us then 4 else 0
+
+let packKernargs (program: Program) (gx, gy, gz) (gpuVa: Argument -> uint64) =
+    if min gx (min gy gz) <= 0 then invalidArg "groups" "expected positive workgroup counts"
+    let data = Array.zeroCreate<byte> program.KernargSize
+    let put (offset: int) value = System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(offset), value)
+    program.Arguments |> Array.iteri (fun i argument ->
+        let address = gpuVa argument
+        put (i*8) (uint32 address)
+        put (i*8+4) (uint32 (address >>> 32)))
+    let offset = program.Arguments.Length * 8
+    put offset (uint32 gx)
+    put (offset+4) (uint32 gy)
+    put (offset+8) (uint32 gz)
+    data
+
+exception private CompilerError of string
+let private reject message = raise (CompilerError message)
+
+// Use the C ABI, with a fresh context and target machine per compilation.
+module private LLVM =
+    [<Literal>]
+    let Lib = "libLLVM.so.21.1"
+    [<DllImport(Lib)>] extern void LLVMInitializeAMDGPUTargetInfo()
+    [<DllImport(Lib)>] extern void LLVMInitializeAMDGPUTarget()
+    [<DllImport(Lib)>] extern void LLVMInitializeAMDGPUTargetMC()
+    [<DllImport(Lib)>] extern void LLVMInitializeAMDGPUAsmPrinter()
+    [<DllImport(Lib)>] extern nativeint LLVMContextCreate()
+    [<DllImport(Lib)>] extern void LLVMContextDispose(nativeint context)
+    [<DllImport(Lib)>] extern nativeint LLVMCreateMemoryBufferWithMemoryRangeCopy(string data, unativeint size, string name)
+    [<DllImport(Lib)>] extern int LLVMParseIRInContext(nativeint context, nativeint buffer, nativeint& program, nativeint& msg)
+    [<DllImport(Lib)>] extern int LLVMVerifyModule(nativeint program, int action, nativeint& msg)
+    [<DllImport(Lib)>] extern void LLVMDisposeModule(nativeint program)
+    [<DllImport(Lib)>] extern void LLVMDisposeMessage(nativeint msg)
+    [<DllImport(Lib)>] extern int LLVMGetTargetFromTriple(string triple, nativeint& target, nativeint& msg)
+    [<DllImport(Lib)>] extern nativeint LLVMCreateTargetMachine(nativeint target, string triple, string cpu, string features, int opt, int reloc, int model)
+    [<DllImport(Lib)>] extern void LLVMDisposeTargetMachine(nativeint machine)
+    [<DllImport(Lib)>] extern nativeint LLVMCreateTargetDataLayout(nativeint machine)
+    [<DllImport(Lib)>] extern void LLVMSetModuleDataLayout(nativeint program, nativeint layout)
+    [<DllImport(Lib)>] extern void LLVMDisposeTargetData(nativeint layout)
+    [<DllImport(Lib)>] extern nativeint LLVMCreatePassBuilderOptions()
+    [<DllImport(Lib)>] extern void LLVMDisposePassBuilderOptions(nativeint options)
+    [<DllImport(Lib)>] extern nativeint LLVMRunPasses(nativeint program, string passes, nativeint machine, nativeint options)
+    [<DllImport(Lib)>] extern nativeint LLVMGetErrorMessage(nativeint error)
+    [<DllImport(Lib)>] extern void LLVMDisposeErrorMessage(nativeint msg)
+    [<DllImport(Lib)>] extern int LLVMTargetMachineEmitToMemoryBuffer(nativeint machine, nativeint program, int fileType, nativeint& msg, nativeint& output)
+    [<DllImport(Lib)>] extern nativeint LLVMGetBufferStart(nativeint buffer)
+    [<DllImport(Lib)>] extern void LLVMDisposeMemoryBuffer(nativeint buffer)
+
+    let triple = "amdgcn-amd-amdhsa"
+    let init = lazy (
+        LLVMInitializeAMDGPUTargetInfo()
+        LLVMInitializeAMDGPUTarget()
+        LLVMInitializeAMDGPUTargetMC()
+        LLVMInitializeAMDGPUAsmPrinter())
+
+    let emit cpu unpack (source: string) =
+        init.Force()
+        let mutable msg = 0n
+        let check status =
+            if status <> 0 then
+                let text = Marshal.PtrToStringUTF8 msg
+                LLVMDisposeMessage msg
+                reject text
+            if msg <> 0n then LLVMDisposeMessage msg; msg <- 0n
+        let mutable target = 0n
+        LLVMGetTargetFromTriple(triple, &target, &msg) |> check
+        let machine = LLVMCreateTargetMachine(target, triple, cpu, "+wavefrontsize32,-wavefrontsize64", 2, 0, 0)
+        if machine = 0n then reject "cannot create AMDGPU target machine"
+        let context = LLVMContextCreate()
+        let mutable program = 0n
+        let mutable output = 0n
+        let options = LLVMCreatePassBuilderOptions()
+        try
+            // All generated IR is ASCII; the parser consumes the input buffer.
+            let input = LLVMCreateMemoryBufferWithMemoryRangeCopy(source, unativeint source.Length, "rdna")
+            LLVMParseIRInContext(context, input, &program, &msg) |> check
+            let layout = LLVMCreateTargetDataLayout machine
+            LLVMSetModuleDataLayout(program, layout)
+            LLVMDisposeTargetData layout
+            LLVMVerifyModule(program, 2, &msg) |> check
+            let error = LLVMRunPasses(program, "function(mem2reg,instcombine,simplifycfg)", machine, options)
+            if error <> 0n then
+                let ptr = LLVMGetErrorMessage error
+                let text = Marshal.PtrToStringUTF8 ptr
+                LLVMDisposeErrorMessage ptr
+                reject text
+            LLVMTargetMachineEmitToMemoryBuffer(machine, program, 1, &msg, &output) |> check
+            unpack (LLVMGetBufferStart output)
+        finally
+            if output <> 0n then LLVMDisposeMemoryBuffer output
+            if program <> 0n then LLVMDisposeModule program
+            LLVMDisposePassBuilderOptions options
+            LLVMContextDispose context
+            LLVMDisposeTargetMachine machine
+
+// Only consume our single-kernel LLVM ELF64 object. The .rodata -> .text
+// entry relocation is replaced by the explicit entry-at-zero contract above.
+let private unpack target size (args: Argument[]) (elf: nativeint) =
+    let u16 offset = uint16 (Marshal.ReadInt16(elf, offset))
+    let u32 offset = uint32 (Marshal.ReadInt32(elf, offset))
+    let index offset = int (Marshal.ReadInt64(elf, offset))
+    let section i = index 40 + i * int (u16 58)
+    let names = index (section (int (u16 62)) + 24)
+    let mutable code = Array.empty
+    let mutable kd = 0
+    for i in 1 .. int (u16 60) - 1 do
+        let header = section i
+        let start = names + int (u32 header)
+        let name = Marshal.PtrToStringUTF8(elf + nativeint start)
+        let offset, length = index (header+24), index (header+32)
+        match name with
+        | ".text" ->
+            code <- Array.zeroCreate<byte> length
+            Marshal.Copy(elf + nativeint offset, code, 0, length)
+        | ".rodata" when length = 64 -> kd <- offset
+        | ".rela.text" | ".rel.text" when length <> 0 -> reject "kernel requires linking (code relocations)"
+        | _ -> ()
+    if kd = 0 || code.Length = 0 then reject "missing AMDHSA code or kernel descriptor"
+    if u32 (kd+4) <> 0u then reject "kernel requires private scratch memory"
+    let props = u16 (kd+56)
+    // Wave32 + kernarg pointer, optionally preceded by the four reserved
+    // private-segment SGPRs. No scratch allocation or other AQL state.
+    if (props <> 0x408us && props <> 0x409us) || u16 (kd+58) <> 0us then
+        reject "unsupported AMDHSA user register layout"
+    let kernargSize = int (u32 (kd+8))
+    if kernargSize < args.Length * 8 + 12 then reject "invalid AMDHSA kernarg size"
+    { Target = target; Code = code; LocalSize = size; Arguments = args
+      KernargSize = kernargSize; GroupSegmentBytes = int (u32 kd)
+      ComputePgmRsrc1 = u32 (kd+48); ComputePgmRsrc2 = u32 (kd+52)
+      ComputePgmRsrc3 = u32 (kd+44); KernelCodeProperties = props }
+
+let private shape = function
+    | Scalar s -> s, 1
+    | Vec(s, n) when n >= 2 && n <= 4 -> s, n
+    | other -> reject $"unsupported type {other}"
+
+let private scalar = function F32 -> "float" | Bool -> "i1" | I32 | U32 -> "i32"
+
+let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
+    let declarations = HashSet<string>()
+    let locals = StringBuilder()
+    let body = StringBuilder()
+    let line (text: string) = body.AppendLine(text) |> ignore
+    let mutable next = 0
+    let fresh () =
+        next <- next + 1
+        $"t{next}"
+    let emit instruction =
+        let name = "%" + fresh()
+        line $"{name} = {instruction}"
+        name
+    let intrinsic name ty parameters operands =
+        declarations.Add($"declare {ty} @llvm.{name}({parameters})") |> ignore
+        emit $"call {ty} @llvm.{name}({operands})"
+    let math name x = intrinsic (name + ".f32") "float" "float" $"float {x}"
+    let barrier () =
+        declarations.Add("declare void @llvm.amdgcn.s.barrier()") |> ignore
+        line "fence syncscope(\"workgroup\") release"
+        line "call void @llvm.amdgcn.s.barrier()"
+        line "fence syncscope(\"workgroup\") acquire"
+    let values = Dictionary<ValueId, ScalarTy * string[]>()
+    let slots = Dictionary<ValueId, ScalarTy * string[]>()
+    let require ok = if not ok then reject "incompatible RDNA operand types or vector widths"
+    let get id =
+        match values.TryGetValue id with
+        | true, v -> v
+        | _ -> reject $"expected SSA value {id}"
+    let local id =
+        match slots.TryGetValue id with
+        | true, slot -> slot
+        | _ -> reject $"unreachable local declaration {id}"
+    let one id =
+        let t, xs = get id
+        require (xs.Length = 1)
+        t, xs[0]
+    let condition id =
+        let t, x = one id
+        require (t = Bool)
+        x
+    let offset id =
+        let t, x = one id
+        require (t = I32 || t = U32)
+        x
+    let define id ty (xs: string[]) =
+        let t, n = shape ty
+        require (n = xs.Length)
+        values.Add(id, (t, xs))
+    let constant t = function
+        | CF32 x when t = F32 -> $"bitcast (i32 {BitConverter.SingleToInt32Bits x} to float)"
+        | CI32 x when t = I32 -> string x
+        | CU32 x when t = U32 -> string x
+        | CBool x when t = Bool -> if x then "true" else "false"
+        | _ -> reject "constant type mismatch"
+    let binary t op a b =
+        let ty = scalar t
+        let fp = t = F32
+        let signed = if t = I32 then "s" else "u"
+        let bin name = emit $"{name} {ty} {a}, {b}"
+        let numeric i f =
+            require (t <> Bool)
+            bin (if fp then f else i)
+        let compare predicate =
+            if fp then
+                let p = if predicate = "ne" then "une" else "o" + predicate
+                bin ("fcmp " + p)
+            elif predicate = "eq" || predicate = "ne" then bin ("icmp " + predicate)
+            else bin ("icmp " + signed + predicate)
+        match op with
+        | BinOp.Eq -> compare "eq" | BinOp.Ne -> compare "ne"
+        | BinOp.Lt -> compare "lt" | BinOp.Le -> compare "le"
+        | BinOp.Gt -> compare "gt" | BinOp.Ge -> compare "ge"
+        | BinOp.Add -> numeric "add" "fadd"
+        | BinOp.Sub -> numeric "sub" "fsub"
+        | BinOp.Mul -> numeric "mul" "fmul"
+        | BinOp.Div when fp -> bin "fdiv"
+        | BinOp.Div | BinOp.Rem when t = I32 || t = U32 ->
+            let name = signed + (if op = BinOp.Div then "div" else "rem")
+            let result = bin name
+            if t = I32 then
+                // LLVM poisons INT_MIN / -1, while Gpu.Ir wraps.
+                let minusOne = emit $"icmp eq i32 {b}, -1"
+                let wrapped = if op = BinOp.Div then emit $"sub i32 0, {a}" else "0"
+                emit $"select i1 {minusOne}, i32 {wrapped}, i32 {result}"
+            else result
+        | BinOp.Min | BinOp.Max when t <> Bool ->
+            let pred = compare (if op = BinOp.Min then "lt" else "gt")
+            emit $"select i1 {pred}, {ty} {a}, {ty} {b}"
+        | BinOp.And when not fp -> bin "and"
+        | BinOp.Or when not fp -> bin "or"
+        | BinOp.Xor when not fp -> bin "xor"
+        | BinOp.Shl | BinOp.AShr | BinOp.LShr when t = I32 || t = U32 ->
+            let shift = emit $"and i32 {b}, 31"
+            emit $"{Print.binOp op} i32 {a}, {shift}"
+        | _ -> reject $"unsupported RDNA binary operation {op} on {t}"
+    let unary src dst op x =
+        let cast fromTy toTy name =
+            require (src = fromTy && dst = toTy)
+            emit $"{name} {scalar src} {x} to {scalar dst}"
+        match op with
+        | UnOp.FToI -> cast F32 I32 "fptosi"
+        | UnOp.FToU -> cast F32 U32 "fptoui"
+        | UnOp.IToF -> cast I32 F32 "sitofp"
+        | UnOp.UToF -> cast U32 F32 "uitofp"
+        | UnOp.BitcastFToI -> cast F32 I32 "bitcast"
+        | UnOp.BitcastFToU -> cast F32 U32 "bitcast"
+        | UnOp.BitcastIToF -> cast I32 F32 "bitcast"
+        | UnOp.BitcastUToF -> cast U32 F32 "bitcast"
+        | _ ->
+            require (src = dst)
+            match op, src with
+            | UnOp.Neg, F32 -> emit $"fneg float {x}"
+            | UnOp.Neg, (I32 | U32) -> emit $"sub i32 0, {x}"
+            | UnOp.Not, Bool -> emit $"xor i1 {x}, true"
+            | UnOp.BitNot, (I32 | U32) -> emit $"xor i32 {x}, -1"
+            | UnOp.Abs, I32 -> intrinsic "abs.i32" "i32" "i32, i1" $"i32 {x}, i1 false"
+            | UnOp.Abs, U32 -> x
+            | UnOp.Abs, F32 -> math "fabs" x
+            | (UnOp.Sqrt | UnOp.Floor | UnOp.Ceil | UnOp.Trunc), F32 -> math (Print.unOp op) x
+            | UnOp.Rcp, F32 -> emit $"fdiv float 1.0, {x}"
+            | UnOp.Rsqrt, F32 ->
+                let root = math "sqrt" x
+                emit $"fdiv float 1.0, {root}"
+            | UnOp.Fract, F32 ->
+                let floor = math "floor" x
+                emit $"fsub float {x}, {floor}"
+            | _ -> reject $"unsupported RDNA unary operation {op} on {src}"
+    let builtin b =
+        let item axis = intrinsic ("amdgcn.workitem.id." + axis) "i32" "" ""
+        let group axis = intrinsic ("amdgcn.workgroup.id." + axis) "i32" "" ""
+        let globalId axis size =
+            let baseId = emit $"mul i32 {group axis}, {size}"
+            emit $"add i32 {baseId}, {item axis}"
+        match b with
+        | Builtin.WorkitemIdX -> item "x" | Builtin.WorkitemIdY -> item "y" | Builtin.WorkitemIdZ -> item "z"
+        | Builtin.WorkgroupIdX -> group "x" | Builtin.WorkgroupIdY -> group "y" | Builtin.WorkgroupIdZ -> group "z"
+        | Builtin.GlobalInvocationIdX -> globalId "x" sx
+        | Builtin.GlobalInvocationIdY -> globalId "y" sy
+        | Builtin.GlobalInvocationIdZ -> globalId "z" sz
+        | Builtin.NumWorkgroupsX -> "%nx" | Builtin.NumWorkgroupsY -> "%ny" | Builtin.NumWorkgroupsZ -> "%nz"
+        | _ -> reject $"unsupported compute builtin {b}"
+    let addresses = args |> Array.mapi (fun i arg -> arg, "%arg" + string i) |> dict
+    let pointer arg off lane =
+        let index = if lane = 0 then off else emit $"add i32 {off}, {4*lane}"
+        match arg with
+        | Some binding ->
+            let wide = emit $"zext i32 {index} to i64"
+            let p = emit $"getelementptr i8, ptr addrspace(1) {addresses[binding]}, i64 {wide}"
+            $"ptr addrspace(1) {p}"
+        | None ->
+            if k.SharedBytes = 0 then reject "shared memory instruction without shared storage"
+            let p = emit $"getelementptr i8, ptr addrspace(3) @lds, i32 {index}"
+            $"ptr addrspace(3) {p}"
+    let load id ty arg off =
+        let t, n = shape ty
+        require (t <> Bool)
+        define id ty (Array.init n (fun lane -> emit $"load {scalar t}, {pointer arg off lane}, align 1"))
+    let store arg off id =
+        let t, xs = get id
+        require (t <> Bool)
+        xs |> Array.iteri (fun lane x -> line $"store {scalar t} {x}, {pointer arg off lane}, align 1")
+    let atomic id ty op arg off src =
+        let t, x = one src
+        require (ty = Scalar t && (t = I32 || t = U32))
+        let name =
+            match op with
+            | AAdd -> "add" | AXchg -> "xchg" | AOr -> "or" | AAnd -> "and" | AXor -> "xor"
+            | AMin -> if t = I32 then "min" else "umin"
+            | AMax -> if t = I32 then "max" else "umax"
+        let scope = if Option.isSome arg then "agent" else "workgroup"
+        define id ty [|emit $"atomicrmw {name} {pointer arg (offset off) 0}, i32 {x} syncscope(\"{scope}\") monotonic, align 4"|]
+    let rec block loop (instructions: Block) =
+        let mutable ended = false
+        for ins in instructions.Instrs do
+            if not ended then
+                match ins with
+                | Instr.Const(v, ty, c) ->
+                    let t, _ = shape ty
+                    let xs = match c with CVec cs -> List.toArray cs | _ -> [|c|]
+                    define v ty (Array.map (constant t) xs)
+                | Instr.LoadBuiltin(v, ty, b) ->
+                    require (ty = Scalar I32 || ty = Scalar U32)
+                    define v ty [|builtin b|]
+                | Instr.Bin(v, ty, op, a, b) ->
+                    let t, xs = get a
+                    let u, ys = get b
+                    let dst, n = shape ty
+                    require (scalar t = scalar u && xs.Length = ys.Length)
+                    match op with
+                    | BinOp.Dot when t = F32 && dst = F32 && n = 1 ->
+                        let products = Array.map2 (binary t BinOp.Mul) xs ys
+                        define v ty [|Array.reduce (binary t BinOp.Add) products|]
+                    | _ ->
+                        // Some producers annotate comparisons with their operand type.
+                        let comparison =
+                            match op with
+                            | BinOp.Eq | BinOp.Ne | BinOp.Gt | BinOp.Ge | BinOp.Lt | BinOp.Le -> true
+                            | _ -> false
+                        require (n = xs.Length && (scalar dst = scalar t || (comparison && dst = Bool)))
+                        let result, operand = if comparison then Bool, t else dst, dst
+                        values.Add(v, (result, Array.map2 (binary operand op) xs ys))
+                | Instr.Un(v, ty, op, a) ->
+                    let t, xs = get a
+                    define v ty (Array.map (unary t (fst (shape ty)) op) xs)
+                | Instr.Compose(v, ty, ids) ->
+                    let t, _ = shape ty
+                    define v ty (ids |> List.toArray |> Array.collect (fun id ->
+                        let s, xs = get id
+                        require (scalar s = scalar t)
+                        xs))
+                | Instr.Extract(v, ty, a, lane) ->
+                    let t, xs = get a
+                    require (ty = Scalar t && lane >= 0 && lane < xs.Length)
+                    define v ty [|xs[lane]|]
+                | Instr.Insert(v, ty, a, lane, x) ->
+                    let t, xs = get a
+                    let s, y = one x
+                    require (s = t && fst (shape ty) = t && lane >= 0 && lane < xs.Length)
+                    define v ty (Array.updateAt lane y xs)
+                | Instr.Select(v, ty, c, a, b) ->
+                    let t, xs = get a
+                    let u, ys = get b
+                    let pred = condition c
+                    require (t = u && t = fst (shape ty) && xs.Length = ys.Length)
+                    define v ty (Array.map2 (fun x y -> emit $"select i1 {pred}, {scalar t} {x}, {scalar t} {y}") xs ys)
+                | Instr.AllocLocal(v, ty) ->
+                    let t, n = shape ty
+                    let pointers = Array.init n (fun _ ->
+                        let ptr = "%" + fresh()
+                        locals.AppendLine($"{ptr} = alloca {scalar t}, addrspace(5)") |> ignore
+                        ptr)
+                    slots.Add(v, (t, pointers))
+                | Instr.LoadLocal(v, ty, slot) ->
+                    let t, pointers = local slot
+                    require (fst (shape ty) = t)
+                    define v ty (Array.map (fun ptr -> emit $"load {scalar t}, ptr addrspace(5) {ptr}") pointers)
+                | Instr.StoreLocal(slot, x) ->
+                    let t, pointers = local slot
+                    let u, xs = get x
+                    require (t = u && pointers.Length = xs.Length)
+                    Array.iter2 (fun ptr y -> line $"store {scalar t} {y}, ptr addrspace(5) {ptr}") pointers xs
+                | Instr.LoadBuffer(v, ty, b, off) -> load v ty (Some(Storage b)) (offset off)
+                | Instr.StoreBuffer(b, off, x) -> store (Some(Storage b)) (offset off) x
+                | Instr.LoadUniform(v, ty, set, b) -> load v ty (Some(Uniform(set,b))) "0"
+                | Instr.LoadUniformOffset(v, ty, set, b, off) -> load v ty (Some(Uniform(set,b))) (offset off)
+                | Instr.LoadShared(v, ty, off) -> load v ty None (offset off)
+                | Instr.StoreShared(off, x) -> store None (offset off) x
+                | Instr.AtomicBuffer(v, ty, op, b, off, x) -> atomic v ty op (Some(Storage b)) off x
+                | Instr.AtomicShared(v, ty, op, off, x) -> atomic v ty op None off x
+                | Instr.Barrier -> barrier()
+                | Instr.If(c, yes, no) ->
+                    let left, right, merge = fresh(), fresh(), fresh()
+                    line $"br i1 {condition c}, label %%{left}, label %%{right}"
+                    line $"{left}:"
+                    let l = block loop yes
+                    if not l then line $"br label %%{merge}"
+                    line $"{right}:"
+                    let r = block loop no
+                    if not r then line $"br label %%{merge}"
+                    ended <- l && r
+                    if not ended then line $"{merge}:"
+                | Instr.Loop body ->
+                    let start, finish = fresh(), fresh()
+                    line $"br label %%{start}"
+                    line $"{start}:"
+                    if not (block (Some(start, finish)) body) then line $"br label %%{start}"
+                    line $"{finish}:"
+                | Instr.Break | Instr.Continue ->
+                    let start, finish = Option.get loop
+                    let target = if ins = Instr.Break then finish else start
+                    line $"br label %%{target}"
+                    ended <- true
+                | Instr.Return -> line "ret void"; ended <- true
+                | _ -> reject $"unsupported RDNA instruction {ins}"
+        ended
+    let threads = sx * sy * sz
+    if k.SharedBytes > 0 then
+        // Match the interpreter's zero-initialized shared allocation, including partial words.
+        let yz = emit $"mul i32 {builtin Builtin.WorkitemIdZ}, {sy}"
+        let row = emit $"add i32 {yz}, {builtin Builtin.WorkitemIdY}"
+        let start = emit $"mul i32 {row}, {sx}"
+        let lane = emit $"add i32 {start}, {builtin Builtin.WorkitemIdX}"
+        line "br label %clear"
+        line "clear:"
+        line $"%%word = phi i32 [{lane}, %%entry], [%%next, %%write]"
+        line $"%%more = icmp ult i32 %%word, {(k.SharedBytes+3)/4}"
+        line "br i1 %more, label %write, label %ready"
+        line "write:"
+        line "%dst = getelementptr i32, ptr addrspace(3) @lds, i32 %word"
+        line "store i32 0, ptr addrspace(3) %dst, align 4"
+        line $"%%next = add i32 %%word, {threads}"
+        line "br label %clear"
+        line "ready:"
+        barrier()
+    if not (block None k.Body) then line "ret void"
+    let source = StringBuilder()
+    let append (text: string) = source.AppendLine(text) |> ignore
+    append $"target triple = \"{LLVM.triple}\""
+    if k.SharedBytes > 0 then
+        append $"@lds = internal addrspace(3) global [{(k.SharedBytes+3)/4} x i32] undef, align 4"
+    for decl in declarations do append decl
+    let parameters = args |> Array.mapi (fun i _ -> $"ptr addrspace(1) %%arg{i}, ") |> String.concat ""
+    append $"define amdgpu_kernel void @main({parameters}i32 %%nx, i32 %%ny, i32 %%nz) #0 !reqd_work_group_size !0 {{"
+    append "entry:"
+    source.Append(locals).Append(body) |> ignore
+    append "}"
+    // The raw dispatch has neither an AQL packet nor a runtime queue.
+    append $"attributes #0 = {{ \"amdgpu-flat-work-group-size\"=\"{threads},{threads}\" \"amdgpu-implicitarg-num-bytes\"=\"0\""
+    append "  \"amdgpu-no-dispatch-ptr\" \"amdgpu-no-queue-ptr\" \"amdgpu-no-dispatch-id\" \"amdgpu-no-implicitarg-ptr\""
+    append "  \"amdgpu-no-flat-scratch-init\" \"amdgpu-no-hostcall-ptr\" \"amdgpu-no-heap-ptr\" \"amdgpu-no-default-queue\""
+    append "  \"amdgpu-no-multigrid-sync-arg\" \"amdgpu-no-completion-action\" }"
+    append $"!0 = !{{i32 {sx}, i32 {sy}, i32 {sz}}}"
+    source.ToString()
+
+let compile (processor: Processor) (k: Kernel) : Result<Program, string> =
+    match Validate.kernel k, k.Stage with
+    | Error e, _ -> Error ("IR validation: " + e)
+    | _, Compute ((x,y,z) as size) ->
+        if max x (max y z) > 1024 || x*y*z > 1024 then Error "workgroup exceeds 1024 threads"
+        elif k.SharedBytes < 0 || k.SharedBytes > 65536 then Error "invalid LDS size"
+        else
+            let args =
+                [| for b in k.Buffers -> Storage b.Binding
+                   for u in k.Uniforms -> Uniform(u.Set, u.Binding) |]
+            Array.sortInPlace args
+            let mutable duplicate = false
+            for i in 1 .. args.Length - 1 do
+                if args[i-1] = args[i] then duplicate <- true
+            if duplicate then Error "duplicate kernarg binding"
+            else
+                try
+                    lower k size args |> LLVM.emit (targetName processor) (unpack processor size args) |> Ok
+                with
+                | CompilerError e -> Error e
+                | :? DllNotFoundException as e -> Error e.Message
+                | :? EntryPointNotFoundException as e -> Error e.Message
+    | _ -> Error "RDNA requires a compute kernel"

@@ -391,7 +391,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
         finally
             freePin hAtts; freePin hCRefs; freePin hDRef
 
-    static member Create() : Result<VulkanDevice, string> =
+    static member Create(?venusOnly: bool) : Result<VulkanDevice, string> =
         try
             let appName = Marshal.StringToHGlobalAnsi("rbt-gpu")
             let engName = Marshal.StringToHGlobalAnsi("rbt-gpu-vulkan")
@@ -454,11 +454,28 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                         | _ -> 10
                 pd, score, name
 
-            let chosenPd, _, chosenName =
-                devs
-                |> Array.map scoreDev
-                |> Array.sortByDescending (fun (_, s, _) -> s)
-                |> Array.head
+            let candidates =
+                if not (defaultArg venusOnly false) then devs
+                else
+                    // VkPhysicalDeviceProperties2 -> VkPhysicalDeviceDriverProperties.
+                    // Venus reports the renderer's vendor/device, not VirtIO PCI IDs.
+                    let bytes = Array.zeroCreate<byte> 1600
+                    let handle, props = pinArray bytes
+                    try
+                        let driver = props + 1024n
+                        Marshal.WriteInt32(props, 1000059001)
+                        Marshal.WriteIntPtr(props, 8, driver)
+                        Marshal.WriteInt32(driver, 1000196000)
+                        devs |> Array.filter (fun pd ->
+                            Marshal.WriteInt32(driver, 16, 0)
+                            vkGetPhysicalDeviceProperties2(pd, props)
+                            Marshal.ReadInt32(driver, 16) = 22) // VK_DRIVER_ID_MESA_VENUS
+                    finally freePin handle
+            if candidates.Length = 0 then
+                vkDestroyInstance(instance, 0n)
+                Error "Vulkan: no VirtIO Venus driver found"
+            else
+            let chosenPd, _, chosenName = candidates |> Array.map scoreDev |> Array.maxBy (fun (_, s, _) -> s)
 
             // Select queue family with GRAPHICS | COMPUTE | TRANSFER
             let mutable qfCount = 0u
@@ -1373,3 +1390,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
 let create () : Result<IGpuDevice, string> =
     VulkanDevice.Create() |> Result.map (fun d -> d :> IGpuDevice)
+
+/// Never substitute a native or CPU ICD for a missing Venus transport.
+let createVenus () : Result<IGpuDevice, string> =
+    VulkanDevice.Create(venusOnly = true) |> Result.map (fun d -> d :> IGpuDevice)

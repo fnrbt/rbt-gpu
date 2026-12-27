@@ -476,6 +476,68 @@ void main() {
         if transport.DestroyedObjects.Count = 0 then Error "expected DESTROY_OBJECT commands after DeleteProgram + WaitIdle"
         else Ok ()
 
+let private testTextureSubresources () =
+    let transport = RecordedVirglTransport()
+    use dev = new VirglDevice(transport) :> IGpuDevice
+    let tex = dev.CreateTexture {
+        Width = 16u; Height = 8u; DepthOrArrayLayers = 3u; MipLevelCount = 3u
+        Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm
+        Usage = TextureUsage.RenderAttachment; Label = "array" }
+    let desc, _ = transport.Resources.Values |> Seq.exactlyOne
+    let enc = dev.CreateCommandEncoder()
+    let clear level layer =
+        let view = dev.CreateTextureView(tex, {
+            Format = Option.None; BaseMipLevel = level; MipLevelCount = 1u
+            BaseArrayLayer = layer; ArrayLayerCount = 1u })
+        let pass = enc.BeginRenderPass {
+            Label = "layer"; DepthStencilAttachment = Option.None
+            ColorAttachments = [| { View = view; LoadOp = LoadOp.Clear; StoreOp = StoreOp.Store
+                                    ClearValue = { R = 0.5f; G = 0.0f; B = 0.0f; A = 1.0f } } |] }
+        pass.End()
+    clear 0u 1u
+    clear 2u 2u
+    dev.Submit [| enc.Finish() |] |> ignore
+    let words = transport.Streams |> Seq.exactlyOne
+    let surfaces =
+        [ for c in transport.Decoded do
+              if c.Cmd = ContextCmd.CreateObject && c.ObjType = ObjectType.Surface then
+                  yield words.[c.Offset + 1], words.[c.Offset + 4], words.[c.Offset + 5] ]
+    let scissors =
+        [ for c in transport.Decoded do
+              if c.Cmd = ContextCmd.SetScissorState then yield words.[c.Offset + 3] ]
+    dev.DestroyTexture tex
+    if desc.Target <> Pipe.Texture2DArray || desc.ArraySize <> 3u || desc.Depth <> 1u then
+        Error "wrong Gallium target for 2D array"
+    elif scissors <> [0x00080010u; 0x00020004u] then Error "render extent did not follow mip"
+    else
+        match surfaces with
+        | [(a, 0u, 0x00010001u); (b, 2u, 0x00020002u)] when a <> b ->
+            if transport.DestroyedObjects.Contains((ObjectType.Surface, a)) &&
+               transport.DestroyedObjects.Contains((ObjectType.Surface, b)) && transport.Resources.Count = 0 then Ok ()
+            else Error "texture release did not retire both views"
+        | _ -> Error (sprintf "aliased texture surfaces: %A" surfaces)
+
+let private testPaddedTextureCopies () =
+    let transport = RecordedVirglTransport()
+    use dev = new VirglDevice(transport) :> IGpuDevice
+    let tex = dev.CreateTexture {
+        Width = 4u; Height = 2u; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+        Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm
+        Usage = TextureUsage.CopySrc ||| TextureUsage.CopyDst; Label = "texture" }
+    let src = dev.CreateBuffer { Size = 24UL; Usage = BufferUsage.CopySrc; Label = "src" }
+    let dst = dev.CreateBuffer { Size = 24UL; Usage = BufferUsage.CopyDst; Label = "dst" }
+    let data = Array.init 24 byte
+    dev.WriteBuffer(src, 0UL, data)
+    dev.WriteBuffer(dst, 0UL, Array.create 24 0xffuy)
+    let enc = dev.CreateCommandEncoder()
+    enc.CopyBufferToTexture(src, 4UL, 12u, tex, 1u, 0u, 2u, 2u)
+    enc.CopyTextureToBuffer(tex, 1u, 0u, 2u, 2u, dst, 4UL, 12u)
+    dev.Submit [|enc.Finish()|] |> ignore
+    let actual = Array.zeroCreate<byte> 24
+    dev.ReadBuffer(dst, 0UL, actual)
+    let expected = Array.init 24 (fun i -> if i % 12 < 4 then 0xffuy else data.[i])
+    if actual = expected then Ok () else Error (sprintf "padded texture copy: %A" actual)
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "virgl_tgsi_quotation_compute", testTgsiQuotationCompute
     "virgl_tgsi_quotation_control_flow", testTgsiQuotationControlFlow
@@ -485,4 +547,6 @@ let tests : (string * (unit -> Result<unit, string>)) list = [
     "virgl_sample_scene_words_valid", testVirglSampleSceneWords
     "virgl_all_opcodes_validate", testVirglAllOpcodesValidate
     "virgl_gles3_end_to_end", testGles3OnVirglDevice
+    "virgl_texture_subresources", testTextureSubresources
+    "virgl_padded_texture_copies", testPaddedTextureCopies
 ]

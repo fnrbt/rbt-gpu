@@ -135,6 +135,7 @@ type EuState() =
     /// Mesa's (brw_lower_scoreboard.cpp), evaluated on the executed path; see
     /// Group.SwsbCheck.
     member val StrictSwsb = false with get, set
+    member val GatewayEot = false with get, set
     /// Correctly rounded extended math instead of the hardware's documented
     /// precision (see Gen12Math). Debugging only: kernels must be correct
     /// under the default (approximate) model to be correct on silicon.
@@ -358,7 +359,8 @@ type private Thread(index: int, init: EuThreadInit, startIp: uint64) =
         BitConverter.TryWriteBytes(Span<byte>(t.Arf, 7 * 128 + 8, 4), pixelMask) |> ignore
         BitConverter.TryWriteBytes(Span<byte>(t.Arf, 7 * 128 + 12, 4), init.ChannelMask) |> ignore
 
-type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
+type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictionary<uint64, CachedInst>,
+                   decodeLegacy: Func<uint64, uint64, Inst>) =
     let slm : byte[] = Array.zeroCreate (max 0 st.SharedLocalMemorySize)
     let mutable barrierArrived = 0
     let mutable barrierGen = 0
@@ -387,7 +389,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
     // --- instruction fetch -------------------------------------------------
 
     member g.Fetch (ip: uint64) : CachedInst =
-        match icache.TryGetValue ip with
+        match cache.TryGetValue ip with
         | true, c -> c
         | _ ->
             let b = Array.zeroCreate 16
@@ -395,16 +397,23 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
             let w0 = BitConverter.ToUInt64(b, 0)
             let (a, c, size) =
                 if isCompact w0 then
+                    if not (isNull decodeLegacy) then unsupported "Gen9 EU: compacted instruction"
                     let (a, c) = uncompactInst gfx12 w0
                     (a, c, 8)
                 else
                     if not (mem.Read(ip + 8UL, b, 8, 8)) then g.Fault (ip + 8UL) false 8 "instruction fetch fault"
                     (w0, BitConverter.ToUInt64(b, 8), 16)
-            let errs = List<string>()
-            let inst = decodeInst gfx12 a c errs
-            if errs.Count > 0 then unsupported ("undecodable instruction: " + errs.[0])
+            let inst =
+                if isNull decodeLegacy then
+                    let errs = List<string>()
+                    let i = decodeInst gfx12 a c errs
+                    if errs.Count > 0 then unsupported ("undecodable instruction: " + errs.[0])
+                    i
+                else
+                    try decodeLegacy.Invoke(a, c)
+                    with :? NotSupportedException as e -> unsupported e.Message
             let ci = { Inst = inst; Size = size }
-            icache.[ip] <- ci
+            cache.[ip] <- ci
             ci
 
     // --- register file access ----------------------------------------------
@@ -1199,7 +1208,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
                 Array.blit resp 0 cur.Grf (inst.Dst.Nr * 32) (min resp.Length (rlen * 32))
             inst.Eot
         elif inst.Eot then
-            if sfid <> Sfid.ThreadSpawner then unsupported "EOT on a non-thread-spawner message"
+            if st.GatewayEot then
+                if sfid <> Sfid.Gateway || desc <> 0x02000000u || exDesc <> 0u then unsupported "invalid gateway EOT"
+            elif sfid <> Sfid.ThreadSpawner then unsupported "EOT on a non-thread-spawner message"
             true
         else
             let p = g.Payload inst mlen exMlen
@@ -1697,7 +1708,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
         if op = Ops.SYNC && inst.SyncFunc = 0xe && t.BarrierGen >= barrierGen then
             false // sync.bar: wait for the barrier to complete
         else
-            if st.StrictSwsb then g.SwsbCheck t inst
+            if st.StrictSwsb && isNull decodeLegacy then g.SwsbCheck t inst
             t.Instrs <- t.Instrs + 1L
             let fmt = Ops.format op
             match fmt with
@@ -1748,13 +1759,20 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[]) =
         | FaultExn f -> Fault f
         | UnsupportedExn m -> Unsupported (curIp, m)
 
+let private runGroup cache decodeLegacy mem (st: EuState) (threads: EuThreadInit[]) maxSteps =
+    let start = st.InstructionBase + st.KernelStartOffset
+    let ts = threads |> Array.mapi (fun i ti -> let t = Thread(i, ti, start) in t.InitArf (if isNull st.PixelMasks then ti.ChannelMask else st.PixelMasks.[i]); t)
+    let g = Group(mem, st, ts, cache, decodeLegacy)
+    g.Run maxSteps
+
+/// Share the execution engine, never the Xe instruction cache or decoder.
+let internal runLegacyGroup decodeLegacy mem st threads maxSteps =
+    runGroup (Dictionary()) decodeLegacy mem st threads maxSteps
+
 /// Run one thread group to completion (or fault / step limit). Threads run
 /// in order, interleaved at bursts and barriers; SLM is fresh per call.
 let runThreadGroup (mem: IEuMemory) (st: EuState) (threads: EuThreadInit[]) (maxSteps: int64) : EuResult =
     if st.InstructionBase <> icacheBase then
         icache.Clear()
         icacheBase <- st.InstructionBase
-    let start = st.InstructionBase + st.KernelStartOffset
-    let ts = threads |> Array.mapi (fun i ti -> let t = Thread(i, ti, start) in t.InitArf (if isNull st.PixelMasks then ti.ChannelMask else st.PixelMasks.[i]); t)
-    let g = Group(mem, st, ts)
-    g.Run maxSteps
+    runGroup icache null mem st threads maxSteps
