@@ -16,8 +16,9 @@ D24S8 renderbuffer, then fills through it, so its image must equal triangle.json
 eight.json and mixed.json add up 1x1 textures from 8 fragment, or 8 fragment and 8 vertex,
 samplers into a color renderbuffer. uniform-high.json is uniform.json's scene colored by
 element 255 of a 256-vec4 uniform array in each stage, multiplied through a varying.
+combined.json is mixed.json with each stage's texture sum scaled by its own element 255.
 
-Regenerate all nine files from the repository root with:
+Regenerate all ten files from the repository root with:
     python3 -I -B tests/virgl-input/capture.py
 Needs Python 3 on little-endian Linux, Mesa EGL/GLES2 with virpipe and llvmpipe, and
 libvirglrenderer. Observed working with Mesa 25.2.8 and libvirglrenderer 1.0.0.
@@ -97,9 +98,10 @@ def composite(background, window):
 
 # Workloads beyond the plain triangle and window: (vertex bytes, texture count).
 WORKLOADS = {"uniform": (192, 0), "stencil": (96, 0), "eight": (96, 8), "mixed": (96, 16),
-             "uniform-high": (192, 0)}
+             "uniform-high": (192, 0), "combined": (96, 16)}
 HALVES = ("uniform", "uniform-high")  # These draw a red left half, then a green right half.
-SUMS = ("eight", "mixed")  # These add up 1x1 textures and draw to a renderbuffer.
+SUMS = ("eight", "mixed", "combined")  # These add up 1x1 textures and draw to a renderbuffer.
+HIGH = ("uniform-high", "combined")  # These read element 255 of a uniform array in each stage.
 SAMPLERS = [f"{stage}{i}" for stage in ("fs", "vs") for i in range(8)]  # By texture unit.
 RED, GREEN = b"\xff\0\0\xff", b"\0\xff\0\xff"
 OVERSIZED = (-1, -1), (3, -1), (-1, 3)  # One triangle covering the whole target.
@@ -136,6 +138,9 @@ HIGH_FRAGMENT_SHADER = (b"precision highp float; uniform highp vec4 fragmentPara
 # Per draw: first vertex, then element 255 of vertexParams and of fragmentParams. Their
 # products are red and green; the second draw is blue or yellow if either update is lost.
 HIGH_DRAWS = (0, (1, 0, 1, 1), (1, 1, 0, 1)), (6, (1, 1, 0, 1), (0, 1, 1, 1))
+# The same elements for combined.json's only draw: no green from the vertex textures, no red
+# from the fragment ones.
+COMBINED_PARAMS = (1, 0, 1, 1), (0, 1, 1, 1)
 
 
 def uniform_high_case():
@@ -144,7 +149,7 @@ def uniform_high_case():
 
 
 def check_uniform_high(events):
-    """Require Mesa's own shaders to read element 255 in both stages and interpolate v."""
+    """Require Mesa's own shaders to read element 255 in both stages and interpolate a varying."""
     commands = b"".join(bytes.fromhex(event["data"]) for event in events if event["op"] == "submit")
     reads = commands.count(b"CONST[255]")
     require(reads >= 2, f"native shaders read CONST[255] {reads} times, expected at least 2")
@@ -157,21 +162,30 @@ def stencil_case():
     return vertices + positions(*OVERSIZED), fragment_shader, color, (), "stencil"
 
 
-def sum_shaders(mixed):
+def sum_shaders(workload):
     """Return (vertex shader, fragment shader)."""
-    def declare(names):
-        return "".join(f"uniform highp sampler2D {name}; " for name in names)
+    mixed, high = workload != "eight", workload in HIGH
 
-    def add(names, coordinates):
-        return "+".join(f"texture2D({name},{coordinates})" for name in names)
+    def declare(names, params):
+        return ("".join(f"uniform highp sampler2D {name}; " for name in names)
+                + (f"uniform highp vec4 {params}[256]; " if high else ""))
 
-    fragment, vertex = SAMPLERS[:8], SAMPLERS[8:] if mixed else []
+    def add(names, coordinates, params):
+        total = "+".join(f"texture2D({name},{coordinates})" for name in names)
+        return f"({total})*{params}[255]" if high else total
+
+    fragment = SAMPLERS[:8], "tc.xy", "fragmentParams"
+    vertex = SAMPLERS[8:] if mixed else [], "uv.xy", "vertexParams"
     varyings = "varying highp vec4 tc; " + ("varying highp vec4 accum; " if mixed else "")
-    accumulate = f"accum={add(vertex, 'uv.xy')}; " if mixed else ""
+    accumulate = f"accum={add(*vertex)}; " if mixed else ""
+    position = "p+vertexParams[0]" if high else "p"
+    color = (f"fragmentParams[0]+accum+{add(*fragment)}" if high
+             else add(*fragment) + ("+accum" if mixed else ""))
     return (("precision highp float; attribute highp vec4 p; attribute highp vec4 uv; "
-             f"{varyings}{declare(vertex)}void main(){{tc=uv; {accumulate}gl_Position=p;}}").encode(),
-            (f"precision highp float; {varyings}{declare(fragment)}void main(){{gl_FragColor="
-             f"{add(fragment, 'tc.xy')}{'+accum' if mixed else ''};}}").encode())
+             f"{varyings}{declare(vertex[0], vertex[2])}"
+             f"void main(){{tc=uv; {accumulate}gl_Position={position};}}").encode(),
+            (f"precision highp float; {varyings}{declare(fragment[0], fragment[2])}"
+             f"void main(){{gl_FragColor={color};}}").encode())
 
 
 def sum_case(workload, color):
@@ -180,8 +194,7 @@ def sum_case(workload, color):
                         for x, y in OVERSIZED)
     textures = tuple(bytes((i + 1, 16 - i, 1, 0 if i else 255))
                      for i in range(WORKLOADS[workload][1]))
-    return (vertices, sum_shaders(workload == "mixed")[1], bytes.fromhex(color), textures,
-            workload)
+    return vertices, sum_shaders(workload)[1], bytes.fromhex(color), textures, workload
 
 
 # Arguments of capture().
@@ -189,7 +202,7 @@ CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1),
          "window.json": window_case(False), "window-alt.json": window_case(True),
          "uniform.json": uniform_case(), "stencil.json": stencil_case(),
          "eight.json": sum_case("eight", "246408ff"), "mixed.json": sum_case("mixed", "888810ff"),
-         "uniform-high.json": uniform_high_case()}
+         "uniform-high.json": uniform_high_case(), "combined.json": sum_case("combined", "646410ff")}
 
 TIMEOUT = 60
 MAX_PAYLOAD = 64 << 10
@@ -514,7 +527,7 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
 
     status = integer()
     program = gl.glCreateProgram()
-    vertex_shader = (sum_shaders(workload == "mixed")[0] if sums
+    vertex_shader = (sum_shaders(workload)[0] if sums
                      else HIGH_VERTEX_SHADER if workload == "uniform-high"
                      else SAMPLED_VERTEX_SHADER if textures else VERTEX_SHADER)
     for kind, source in ((0x8B31, vertex_shader), (0x8B30, fragment_shader)):
@@ -536,6 +549,12 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
         location = gl.glGetUniformLocation(program, name.encode())
         require(location >= 0, f"no active uniform {name}")
         return location
+
+    def upload_high(*values):
+        """Upload both whole arrays, zero except element 255; [0] and [255] must be active."""
+        for name, value in zip(("vertexParams", "fragmentParams"), values):
+            uniform(f"{name}[255]")
+            gl.glUniform4fv(uniform(f"{name}[0]"), 256, (C.c_float * 1024)(*[0] * 1020, *value))
 
     texture_2d, framebuffer, array_buffer = 0x0DE1, 0x8D40, 0x8892
     renderbuffer, color_attachment = 0x8D41, 0x8CE0
@@ -591,6 +610,8 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
             gl.glUniform1i(uniform(SAMPLERS[unit]), unit)
             gl.glActiveTexture(0x84C0 + unit)  # TEXTURE0 + unit
             gl.glBindTexture(texture_2d, texture)
+        if workload in HIGH:
+            upload_high(*COMBINED_PARAMS)
         gl.glDrawArrays(4, 0, 3)  # TRIANGLES
     elif workload == "uniform":
         tint = uniform("tint")
@@ -598,13 +619,8 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
             gl.glUniform4f(tint, *(C.c_float(channel / 255) for channel in color))
             gl.glDrawArrays(4, first, 6)  # TRIANGLES
     elif workload == "uniform-high":
-        names = "vertexParams", "fragmentParams"
-        locations = [uniform(f"{name}[0]") for name in names]
-        for name in names:
-            uniform(f"{name}[255]")  # Must be active too.
         for first, *values in HIGH_DRAWS:
-            for location, value in zip(locations, values):
-                gl.glUniform4fv(location, 256, (C.c_float * 1024)(*[0] * 1020, *value))
+            upload_high(*values)
             gl.glDrawArrays(4, first, 6)  # TRIANGLES
     elif stencil:
         never, equal, keep, replace = 0x0200, 0x0202, 0x1E00, 0x1E01
@@ -716,7 +732,7 @@ def capture(vertices, fragment_shader, color, textures=(), workload=None):
             f"Mesa versions missing or different: {version} / {baseline_version}")
     require(rgba == host_rgba, "glReadPixels differs from the host target")
     require(rgba == baseline, "virgl differs from llvmpipe")
-    if workload == "uniform-high":
+    if workload in HIGH:
         check_uniform_high(events)
     pixels = [rgba[i:i + 4] for i in range(0, len(rgba), 4)]
     if textures or workload in HALVES:
