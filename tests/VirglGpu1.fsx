@@ -20,6 +20,8 @@ let same label expected actual =
 let rejects label action =
     let rejected = try action (); false with TestFailed _ -> reraise () | _ -> true
     check (label + " was accepted") rejected
+/// Runs something the contract allows the transport to reject.
+let attempt action = try action () with TestFailed _ -> reraise () | _ -> ()
 
 let rgba, bgra = Pipe.FmtR8G8B8A8Unorm, Pipe.FmtB8G8R8A8Unorm
 let target, sampled = Pipe.BindRenderTarget, Pipe.BindSamplerView
@@ -42,6 +44,14 @@ let blitWords mask filter (dst, dstFormat, dw, dh) (src, srcFormat, sw, sh) =
     stream (fun cb ->
         cb.Blit(mask, filter, false, 0u, 0u, dw, dh, dst, 0u, dstFormat, 0u, 0u, 0u, dw, dh, 1u,
                 src, 0u, srcFormat, 0u, 0u, 0u, sw, sh, 1u))
+/// Draws to attachment 1. Describes vertex buffers, uniform and index buffer in that order; 0 is none.
+let bufferWords vertices uniform index =
+    stream (fun cb ->
+        cb.SetFramebufferState(0u, [| surface 1u |])
+        cb.SetVertexBuffers [| for id in vertices -> (16u, 0u, id) |]
+        if uniform <> 0u then cb.SetUniformBuffer(Pipe.ShaderVertex, 1u, 0u, 16u, uniform)
+        if index <> 0u then cb.SetIndexBuffer(Some(index, 2u, 0u))
+        cb.DrawVbo(0u, 3u, Pipe.PrimTriangles, (index <> 0u), 1u, 0, 0u, 0u, 2u))
 
 type Call = { Descriptors: uint32[][]; Commands: uint32[]; Uploads: byte[][]; Index: int }
 
@@ -63,6 +73,10 @@ let checkNative (call: Call) =
         let at i = call.Commands.[p.Offset + i]
         if p.Cmd = ContextCmd.CreateObject && (p.ObjType = ObjectType.Surface || p.ObjType = ObjectType.SamplerView) then
             used.Add(at 2) |> ignore
+        elif p.Cmd = ContextCmd.SetVertexBuffers then
+            for i in 3 .. 3 .. p.PayloadLen do used.Add(at i) |> ignore
+        elif p.Cmd = ContextCmd.SetIndexBuffer then used.Add(at 1) |> ignore
+        elif p.Cmd = ContextCmd.SetUniformBuffer then used.Add(at 5) |> ignore
         elif p.Cmd = ContextCmd.ResourceCopyRegion then
             let side id x y =
                 used.Add id |> ignore
@@ -87,7 +101,9 @@ let checkNative (call: Call) =
 let allKeys = HashSet<uint32>()
 
 /// Records one transport's submissions and checks the native key contract on each.
-type Host() =
+type Host(geometryLeases: bool) =
+    let buffers = HashSet<uint32>()
+    let filledLeases = HashSet<uint32>()
     let calls = List<Call>()
     let released = List<uint32>()
     let owned = Dictionary<uint32, uint32[]>()
@@ -104,8 +120,15 @@ type Host() =
             same "descriptor upload size" (int d.[8]) size
             if int d.[7] < 0 then
                 let key = uint32 (-(int d.[7]))
-                same "persistent upload size" 0 size
+                let isLease = d.[1] = Pipe.Buffer
+                if isLease then
+                    // All of it until a submission succeeds, then nothing.
+                    same "lease descriptor" [| 3u; Pipe.BindVertexBuffer; d.[6]; 1u |] d.[2..5]
+                    same "lease upload size" (if filledLeases.Contains key then 0 else int d.[6]) size
+                    offset <- offset + size
+                else same "persistent upload size" 0 size
                 match owned.TryGetValue key with
+                | true, first when isLease -> same "descriptor of a live lease" first.[..7] d.[..7]
                 | true, first -> same "descriptor of a live key" first d
                 | _ ->
                     check "key was released or belongs to another transport" (allKeys.Add key)
@@ -119,7 +142,11 @@ type Host() =
         if duringSubmit.Count > 0 then
             let action = duringSubmit.Dequeue()
             action ()
-        if submitFailures.Count > 0 then submitFailures.Dequeue() elif index >= 0 then 1 else 0)
+        let status = if submitFailures.Count > 0 then submitFailures.Dequeue() elif index >= 0 then 1 else 0
+        if status >= 0 then
+            for d in descriptors do
+                if d.[1] = Pipe.Buffer && int d.[7] < 0 then filledLeases.Add(uint32 (-(int d.[7]))) |> ignore
+        status)
     let release = Gpu1ReleaseTexture(fun key ->
         check "released a key this transport does not hold" (owned.ContainsKey key)
         let status = if releaseFailures.Count > 0 then releaseFailures.Dequeue() else 0
@@ -127,9 +154,14 @@ type Host() =
             owned.Remove key |> ignore
             released.Add key
         status)
-    let gpu = Gpu1Transport(submit, release)
+    let gpu =
+        if geometryLeases then
+            let read = Gpu1Submit(fun _ _ _ _ _ -> raise (TestFailed "unexpected readback"))
+            Gpu1Transport(submit, read, release, true)
+        else Gpu1Transport(submit, release)
     let transport = gpu :> IVirglTransport
 
+    new() = Host(false)
     member _.Released = released.ToArray()
     member _.FailSubmit status = submitFailures.Enqueue status
     member _.FailRelease status = releaseFailures.Enqueue status
@@ -151,12 +183,30 @@ type Host() =
         h.Submit(stream (fun cb ->
             cb.CreateSurface(surface id, id, format, 0u, 0u, 0u)
             cb.CreateSamplerView(view id, id, format, Pipe.Texture2D, 0u, 0u, 0u, 0u, Pipe.SwizzleIdentityRgba)))
+    member _.CreateBuffer(id, size, bind) =
+        transport.CreateResource(id, { Target = Pipe.Buffer; Format = Pipe.FmtR8Unorm; Bind = bind; Width = size; Height = 1u
+                                       Depth = 1u; ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u })
+        live.Add id |> ignore
+        buffers.Add id |> ignore
+    member _.Mark id = (transport :?> IVirglGeometryTransport).MarkGeometry id
+    member h.UploadBuffer(id, offset, data: byte[]) =
+        let size = uint32 data.Length
+        h.Upload(id, offset, 0u, size, 1u, size, data)
+    /// Creates, marks and fills a geometry buffer, as VirglDevice does.
+    member h.Geometry(id, data: byte[]) =
+        h.CreateBuffer(id, uint32 data.Length, Pipe.BindVertexBuffer)
+        h.Mark id
+        h.UploadBuffer(id, 0u, data)
+    member h.DrawBuffers(vertices, uniform, index) =
+        h.Submit(bufferWords vertices uniform index)
+        h.Take()
     member h.Destroy id =
         transport.DestroyResource id
         live.Remove id |> ignore
-        h.Submit(stream (fun cb ->
-            cb.DestroyObject(ObjectType.Surface, surface id)
-            cb.DestroyObject(ObjectType.SamplerView, view id)))
+        if not (buffers.Remove id) then
+            h.Submit(stream (fun cb ->
+                cb.DestroyObject(ObjectType.Surface, surface id)
+                cb.DestroyObject(ObjectType.SamplerView, view id)))
     member _.Upload(id, x, y, w, h, stride, data) = transport.UploadResource(id, 0u, x, y, 0u, w, h, 1u, stride, data)
     member _.Download(id, w: uint32, h: uint32) =
         let data = Array.zeroCreate<byte> (int (4u * w * h))
@@ -237,11 +287,17 @@ let transient label id (pixels: byte[]) (calls: Call[]) =
     check (label + " has no key") (int d.[7] >= 0)
     same (label + " pixels") pixels upload
 
-let test name body =
-    let host = Host()
+/// One draw that binds `id` by lease and sends exactly `upload` for it. Returns the key.
+let leased label id (upload: byte[]) (calls: Call[]) =
+    same (label + " submissions") 1 calls.Length
+    same (label + " bytes") upload (snd (find id calls.[0]))
+    keyOf id calls.[0]
+
+let testOn (host: Host) name body =
     body host
     host.Close()
     printfn "PASS %s" name
+let test name body = testOn (Host()) name body
 
 for name, format, code in [ "RGBA8", rgba, 2u; "BGRA8", bgra, 1u ] do
     test (name + " texture stays resident and CPU readable") (fun h ->
@@ -602,3 +658,192 @@ test "Exact color copies stay on the GPU and only publish the destination" (fun 
         "sampler-only destination", nearest (5u, rgba, 4u, 4u) source ] do
         h.RejectsEarly(label, words)
     for id in [ 1u; 6u ] do h.Export id |> ignore)
+
+// --- Geometry leases. Host checks descriptors, packing, key reuse and that all are released. ---
+
+let geometry name body =
+    testOn (Host(true)) name (fun h ->
+        h.Create(1u, 2u, 2u, rgba, target)
+        body h)
+let wasReleased (h: Host) key = Array.contains (uint32 key) h.Released
+
+geometry "Geometry is uploaded once, among packed ordinary buffers" (fun h ->
+    let a, b, vertices, uniform = bytes 4 4 10, bytes 4 3 20, bytes 4 4 30, bytes 4 3 40
+    h.Geometry(2u, a)
+    h.Geometry(3u, b)
+    for id, bind, data in [ 4u, Pipe.BindConstantBuffer, uniform; 5u, Pipe.BindVertexBuffer, vertices ] do
+        h.CreateBuffer(id, uint32 data.Length, bind) // Not marked.
+        h.UploadBuffer(id, 0u, data)
+    h.Quiet "upload"
+    let draw label uploadA uploadB uniformOffset =
+        let calls = h.DrawBuffers([ 2u; 5u ], 4u, 3u)
+        transient (label + " unmarked vertices") 5u vertices calls
+        transient (label + " uniform") 4u uniform calls
+        same (label + " uniform offset") uniformOffset (fst (find 4u calls.[0])).[7]
+        leased label 2u uploadA calls, leased label 3u uploadB calls
+    let keys = draw "cold" a b 128u
+    check "distinct keys" (fst keys <> snd keys)
+    same "warm keys" keys (draw "warm" Array.empty Array.empty 64u)
+    same "vertex and index key" (fst keys) (leased "vertex and index" 2u Array.empty (h.DrawBuffers([ 2u ], 0u, 2u))))
+
+test "Geometry is not leased without opting in" (fun h ->
+    h.Create(1u, 2u, 2u, rgba, target)
+    let data = bytes 4 4 1
+    h.Geometry(2u, data)
+    for _ in 1 .. 2 do transient "default" 2u data (h.DrawBuffers([ 2u ], 0u, 2u)))
+
+geometry "Uniforms are never leased" (fun h ->
+    let data = bytes 4 4 1
+    for id, bind in [ 2u, Pipe.BindVertexBuffer; 3u, Pipe.BindConstantBuffer ] do
+        h.CreateBuffer(id, 64u, bind)
+        attempt (fun () -> h.Mark id)
+        h.UploadBuffer(id, 0u, data)
+        for _ in 1 .. 2 do attempt (fun () -> h.Submit(bufferWords [] id 0u))
+        for call in h.Take() do transient "uniform" id data [| call |])
+
+geometry "Every write or recreation replaces the lease, rejected and empty ones do not" (fun h ->
+    let data = bytes 4 4 0
+    h.Geometry(2u, data)
+    let draw () = h.DrawBuffers([ 2u ], 0u, 0u)
+    let first = leased "first" 2u data (draw ())
+    rejects "write out of bounds" (fun () -> h.UploadBuffer(2u, 60u, bytes 2 1 0))
+    h.UploadBuffer(2u, 4u, Array.empty)
+    let words = bufferWords [ 2u ] 0u 0u
+    h.RejectsEarly("truncated stream", Array.truncate (words.Length - 1) words)
+    same "untouched key" first (leased "untouched" 2u Array.empty (draw ()))
+    let replaced label old upload =
+        let key = leased label 2u upload (draw ())
+        check (label + " key is newer") (key > old)
+        same (label + " release") (uint32 old) (Array.last h.Released)
+        same (label + " warm key") key (leased (label + " warm") 2u Array.empty (draw ()))
+        key
+    let patch = bytes 2 1 200
+    h.UploadBuffer(2u, 16u, patch)
+    let latest = Array.concat [ data.[..15]; patch; data.[24..] ]
+    let second = replaced "partial write" first latest
+    h.UploadBuffer(2u, 0u, data)
+    let third = replaced "full write" second data
+    h.Destroy 2u
+    h.Geometry(2u, data)
+    replaced "recreation" third data |> ignore
+    same "releases" 3 h.Released.Length)
+
+geometry "Failed draws, misses and releases recover without replay or leaks" (fun h ->
+    let a, b = bytes 4 4 10, bytes 4 3 20
+    h.Geometry(2u, a)
+    h.Geometry(3u, b)
+    let fails label status =
+        h.FailSubmit status
+        rejects label (fun () -> h.Submit(bufferWords [ 2u; 3u ] 0u 0u))
+        same (label + " submissions") 1 (h.Take().Length)
+    let draw label uploadA uploadB =
+        let calls = h.DrawBuffers([ 2u; 3u ], 0u, 0u)
+        [ leased label 2u uploadA calls; leased label 3u uploadB calls ]
+    fails "failed first use" -5
+    let missed = draw "retry" a b
+    h.FailRelease -3 // The driver no longer has one of them.
+    fails "miss" -17
+    let keys = draw "after a miss" a b
+    check "keys are newer after a miss" (List.min keys > List.max missed)
+    check "missed keys were released" (List.forall (wasReleased h) missed)
+    same "warm keys" keys (draw "warm" Array.empty Array.empty)
+
+    // If releasing a missed key fails, the next draw may do without a lease, but not without the contents.
+    h.FailRelease -7
+    fails "miss with a failed release" -17
+    same "contents after a failed release" a (snd (find 2u (h.DrawBuffers([ 2u ], 0u, 0u)).[0]))
+    let recovered = keyOf 2u (h.DrawBuffers([ 2u ], 0u, 0u)).[0]
+    check "recovered key is newer" (recovered > List.max keys && wasReleased h keys.Head)
+    let survivor = keyOf 3u (h.DrawBuffers([ 3u ], 0u, 0u)).[0]
+    check "other missed key was replaced" (survivor > List.max keys && wasReleased h keys.[1])
+
+    // The failed release may surface in the write or in the next draw.
+    let patch = bytes 1 1 200
+    let write () = h.UploadBuffer(2u, 4u, patch)
+    h.FailRelease -7
+    attempt write
+    attempt (fun () -> h.Submit(bufferWords [ 2u ] 0u 0u))
+    h.Take() |> ignore
+    write ()
+    let latest = Array.concat [ a.[..3]; patch; a.[8..] ]
+    let key = leased "after a failed release" 2u latest (h.DrawBuffers([ 2u ], 0u, 0u))
+    check "key is newer after a failed release" (key > recovered && wasReleased h recovered)
+    h.FailRelease -7
+    rejects "failed destroy" (fun () -> h.Destroy 2u)
+    h.Destroy 2u
+    same "retried destroy" (uint32 key) (Array.last h.Released)
+
+    // This lane's other seven slots are all free again.
+    let releases = h.Released.Length
+    let ids = [ 10u .. 16u ]
+    for id in ids do h.Geometry(id, a)
+    let calls = h.DrawBuffers(3u :: ids, 0u, 0u)
+    same "surviving key" survivor (leased "survivor" 3u Array.empty calls)
+    for id in ids do leased "free slot" id a calls |> ignore
+    same "releases with 8 leases" releases h.Released.Length)
+
+geometry "Leases are isolated between lanes" (fun a ->
+    geometry "Leases are isolated between lanes (lane B)" (fun b ->
+        let dataA, dataB = bytes 4 4 1, bytes 4 3 90
+        a.Geometry(2u, dataA)
+        b.Geometry(2u, dataB)
+        let draw (h: Host) = h.DrawBuffers([ 2u ], 0u, 0u)
+        let keyA, keyB = leased "A" 2u dataA (draw a), leased "B" 2u dataB (draw b)
+        check "keys differ" (keyA <> keyB)
+        let unaffected label = same (label + ": B's key") keyB (leased label 2u Array.empty (draw b))
+        a.FailSubmit -17
+        rejects "A's miss" (fun () -> draw a |> ignore)
+        a.Take() |> ignore
+        unaffected "A's miss"
+        leased "A again" 2u dataA (draw a) |> ignore
+        a.UploadBuffer(2u, 0u, dataA)
+        unaffected "A's write"
+        a.Destroy 2u
+        unaffected "A's destroy"
+        same "B's releases" 0 b.Released.Length))
+
+geometry "The ninth lease evicts the least recently used that the draw does not need" (fun h ->
+    let data id = bytes 4 4 (int id)
+    let draw ids = h.DrawBuffers(ids, 0u, 0u)
+    for id in 2u .. 10u do h.Geometry(id, data id)
+    let cold id = leased "cold" id (data id) (draw [ id ])
+    let keys = dict [ for id in 2u .. 9u -> id, cold id ]
+    same "touched key" keys.[2u] (leased "touch" 2u Array.empty (draw [ 2u ]))
+    same "releases with 8 leases" 0 h.Released.Length
+    cold 10u |> ignore
+    same "first eviction" [| uint32 keys.[3u] |] h.Released
+    check "rebound key is newer" (cold 3u > keys.[3u])
+    // Buffer 5 is now the oldest, but this draw needs it.
+    let calls = draw [ 5u; 4u ]
+    same "needed key" keys.[5u] (leased "needed" 5u Array.empty calls)
+    leased "rebound" 4u (data 4u) calls |> ignore
+    let evicted = [| for id in [ 3u; 4u; 6u ] -> uint32 keys.[id] |]
+    same "evictions" evicted h.Released
+    for _ in 1 .. 2 do
+        let calls = draw [ 2u .. 10u ]
+        transient "ninth in one draw" 6u (data 6u) calls
+        for id in 2u .. 10u do
+            if id <> 6u then leased "other eight" id Array.empty calls |> ignore
+    same "evictions with all needed" evicted h.Released)
+
+// Needs all 64 slots, so this also fails if any test above leaked one.
+geometry "Lanes share 64 leases, apart from textures, and never evict each other's" (fun last ->
+    let data = bytes 4 3 7
+    let ids = [ 2u .. 9u ]
+    let lanes = [ for _ in 1 .. 8 -> Host(true) ]
+    let draw upload (lane: Host) =
+        let calls = lane.DrawBuffers(ids, 0u, 0u)
+        [ for id in ids -> leased "full lane" id upload calls ]
+    let keys = [
+        for lane in lanes do
+            lane.Create(1u, 2u, 2u, rgba, target)
+            for id in ids do lane.Geometry(id, data)
+            draw data lane ]
+    last.Geometry(2u, data)
+    for _ in 1 .. 2 do transient "65th lease" 2u data (last.DrawBuffers([ 2u ], 0u, 0u))
+    sampler last 3u (bytes 2 2 50) |> ignore // Textures still have room.
+    same "warm keys" keys (lanes |> List.map (draw Array.empty))
+    same "releases" 0 (lanes |> List.sumBy (fun lane -> lane.Released.Length))
+    lanes.Head.Destroy 2u
+    leased "freed slot" 2u data (last.DrawBuffers([ 2u ], 0u, 0u)) |> ignore
+    for lane in lanes do lane.Close())

@@ -16,6 +16,15 @@ open Rbt.Gpu.Virgl
 // the worker process, naming a 2D texture with attachment usage. The first call
 // to use a key creates zeroed storage. Later calls with the same key and an
 // otherwise identical descriptor bind the same storage, until the key is released.
+//
+// A geometry lease is a persistent vertex buffer, whose UploadOffset is likewise a
+// negative key. Its first use must upload the whole buffer, so UploadBytes = ByteSize,
+// and later uses upload nothing. The contents never change under one key, and a
+// submission's new keys ascend in descriptor order. Status -17 means that the driver
+// lacks a lease that was bound without its contents.
+//
+// Uploads are packed in descriptor order. A lease has no UploadOffset to say where its
+// bytes are, so they follow those of all earlier descriptors.
 
 /// Fills a nonempty `readback` with the pixels of resource `readbackIndex`, which
 /// must not be persistent, though the same call can copy into it from one that is.
@@ -26,7 +35,7 @@ type Gpu1Submit = delegate of descriptors: uint32[] * commands: uint32[] * uploa
 /// uploaded nor persistent, and returns a positive ticket. Negative is failure.
 type Gpu1SubmitImage = delegate of descriptors: uint32[] * commands: uint32[] * uploads: byte[][] * imageIndex: int -> int
 
-/// Releases the persistent texture `key`. Returns 0, or a negative status.
+/// Releases the persistent texture or geometry lease `key`. Returns 0, or a negative status.
 type Gpu1ReleaseTexture = delegate of key: uint32 -> int
 
 module private Pal =
@@ -55,25 +64,29 @@ module private Pal =
             let uploadLength = uploads |> Array.sumBy (fun data -> data.Length)
             // The PAL stages all uploads before writing back, so the same pages
             // can carry both directions, even when preserving a loaded target.
-            // Gpu/1 requires a sidecar even when neither direction has bytes.
+            // Gpu/1 requires a sidecar even when neither direction has bytes, but
+            // then it is never mapped here, and `address` stays unused.
+            let mapped = uploadLength > 0 || readback.Length > 0
             let pages = unativeint ((max 1 (max uploadLength readback.Length) + 4095) / 4096)
             let handle = rbt_pal_shm_create(pages, 3u)
             if handle <= 0L then invalidOp "Gpu/1 shared memory allocation failed"
             try
                 let mutable address = 0n
-                if rbt_pal_shm_map(handle, 0UL, 0un, pages, 2u, &address) <> 0 then
+                if mapped && rbt_pal_shm_map(handle, 0UL, 0un, pages, 2u, &address) <> 0 then
                     invalidOp "Gpu/1 shared memory mapping failed"
                 try
-                    for i = 0 to uploads.Length - 1 do
-                        let data = uploads.[i]
+                    // Not the descriptors' offsets, which are keys for geometry leases.
+                    let mutable offset = 0
+                    for data in uploads do
                         if data.Length > 0 then
-                            Marshal.Copy(data, 0, address + nativeint descriptors.[9*i + 7], data.Length)
+                            Marshal.Copy(data, 0, address + nativeint offset, data.Length)
+                            offset <- offset + data.Length
                     let status =
                         rbt_pal_gpu_submit3d(cap, descriptors, unativeint uploads.Length, commands, unativeint commands.Length,
                                              handle, 0UL, uint32 uploadLength, index, 0UL, uint32 readback.Length)
                     if status = 0 && readback.Length > 0 then Marshal.Copy(address, readback, 0, readback.Length)
                     status
-                finally rbt_pal_shm_unmap(address) |> ignore
+                finally if mapped then rbt_pal_shm_unmap(address) |> ignore
             finally rbt_pal_shm_close(handle) |> ignore
 
 // Native limits. The driver backs each uploaded or downloaded resource with
@@ -185,6 +198,35 @@ module private Persistent =
                 Array.iter free sizes
                 reraise ()
 
+/// Budget for geometry leases, separate from that for textures. Every lease counts
+/// until its release succeeds. Only the keys are shared with `Persistent`.
+module private LeaseBudget =
+    let maxOwnSlots = 8
+    let maxOwnBytes = 12L * 1024L * 1024L
+    let private maxSlots = 64
+    let private maxBytes = 16L * 1024L * 1024L
+    // Process-wide totals. Like Persistent.gate, only ever held for bookkeeping.
+    let private gate = obj ()
+    let mutable private slots = 0
+    let mutable private bytes = 0L
+
+    /// Whether `size` would fit once the given slots and bytes were freed.
+    let fits size freedSlots freedBytes =
+        lock gate (fun () -> slots - freedSlots < maxSlots && bytes - freedBytes + size <= maxBytes)
+
+    let tryReserve size =
+        lock gate (fun () ->
+            let fits = slots < maxSlots && bytes + size <= maxBytes
+            if fits then
+                slots <- slots + 1
+                bytes <- bytes + size
+            fits)
+
+    let free size =
+        lock gate (fun () ->
+            slots <- slots - 1
+            bytes <- bytes - size)
+
 /// Whether the driver holds storage for a persistent key. A failed first use
 /// leaves that unknown.
 [<RequireQualifiedAccess>]
@@ -266,13 +308,22 @@ let private containsRegion (d: VirglResourceDesc) x y width height =
 /// ExportImage copies its color into a new image that later work cannot change.
 /// RGBA16Float textures require image mode and render target usage. They have no
 /// CPU transfers or export: draw them into an 8-bit target instead.
-type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int, release: uint32 -> int) =
+///
+/// With geometry leases, buffers marked as geometry keep their CPU contents and are also
+/// held on the GPU until the next write. If the budget runs out, this transport's least
+/// recently used leases are released, or else the buffer is uploaded for a single call.
+type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: bool, submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int, release: uint32 -> int) =
     let resources = Dictionary<uint32, Resource>()
     let objects = Dictionary<uint32, uint32[]>()
     let mutable fence = 0UL
     // Every texture with both a key and CPU contents, so never more than there are
     // slots. These can be evicted, by other transports only while they hold `ownerGate`.
     let cached = Dictionary<uint32, Resource>()
+    // Buffers that may be leased. Always empty without geometry leases.
+    let geometry = HashSet<uint32>()
+    // By buffer, its lease: a second Resource with the same descriptor, which has a key
+    // but no Data. The buffer's own Key stays zero, so texture code never sees a lease.
+    let leases = Dictionary<uint32, Resource>()
     // Held throughout every operation that depends on keys or cached textures.
     let ownerGate = obj ()
     // Counts image-mode submissions, including failed ones.
@@ -288,6 +339,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
     /// resource with `index` and `readback` is empty, otherwise zero.
     let send (bindings: Bound[]) (commands: uint32[]) (index: int) (readback: byte[]) =
         let descriptors = Array.zeroCreate<uint32> (9 * bindings.Length)
+        // Leases carry their contents only once, even if a stream is sent in pieces.
+        let uploads =
+            bindings |> Array.map (fun b ->
+                if b.Persistent && b.Resource.Storage = StorageState.Present then Array.empty else b.Upload)
         let mutable offset = 0u
         for i = 0 to bindings.Length - 1 do
             let b = bindings.[i]
@@ -298,16 +353,18 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
             descriptors.[pos+2] <- b.Resource.Format
             // The driver only creates, and zeroes, persistent color storage as a render
             // target. Whether a texture may be rendered to still depends on d.Bind.
-            descriptors.[pos+3] <- if b.Persistent && not (isDepth d.Format) then d.Bind ||| Pipe.BindRenderTarget else d.Bind
+            descriptors.[pos+3] <- if b.Persistent && d.Target <> Pipe.Buffer && not (isDepth d.Format) then d.Bind ||| Pipe.BindRenderTarget else d.Bind
             descriptors.[pos+4] <- d.Width
             descriptors.[pos+5] <- d.Height
             descriptors.[pos+6] <- uint32 b.Resource.Size
             descriptors.[pos+7] <- if b.Persistent then uint32 (-b.Resource.Key) else offset
-            descriptors.[pos+8] <- uint32 b.Upload.Length
-            offset <- offset + uint32 b.Upload.Length
-            if b.Persistent && b.Resource.Storage = StorageState.Absent then
+            descriptors.[pos+8] <- uint32 uploads.[i].Length
+            offset <- offset + uint32 uploads.[i].Length
+            // Any failure, even an exception, leaves every lease used here in doubt.
+            // It then has to be released, and is never bound again.
+            if b.Persistent && (d.Target = Pipe.Buffer || b.Resource.Storage = StorageState.Absent) then
                 b.Resource.Storage <- StorageState.Unknown
-        let status = submit descriptors commands (bindings |> Array.map (fun b -> b.Upload)) index readback
+        let status = submit descriptors commands uploads index readback
         if (if imageMode && index >= 0 && readback.Length = 0 then status <= 0 else status <> 0) then
             invalidOp ("Gpu/1 submit3d failed (" + string status + ")")
         for b in bindings do
@@ -443,6 +500,86 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 | Some keys -> assign id keys.[0]
                 | Option.None -> ()
 
+    /// Release a lease and its budget. Returns 0, or the driver's status on failure,
+    /// which leaves both in place for a retry but the lease unusable.
+    let tryReleaseLease id (lease: Resource) =
+        let storage = lease.Storage
+        if storage <> StorageState.Absent then lease.Storage <- StorageState.Unknown
+        let status = if storage = StorageState.Absent then 0 else release (uint32 lease.Key)
+        // As for textures, the driver may not have a lease that was in doubt.
+        if status = 0 || (storage = StorageState.Unknown && status = -3) then
+            leases.Remove id |> ignore
+            LeaseBudget.free (pageAlign lease.Size)
+            0
+        else status
+
+    /// Release the buffer's lease, if any, before its contents change or go away.
+    let dropLease id =
+        match leases.TryGetValue id with
+        | true, lease ->
+            let status = tryReleaseLease id lease
+            if status <> 0 then invalidOp ("Gpu/1 geometry lease release failed (" + string status + ")")
+        | _ -> ()
+
+    /// Reserve budget for a lease. If need be, first releases leases of this transport
+    /// that the current submission doesn't use, provided that can suffice.
+    let reserveLease size =
+        let bytes (entries: seq<KeyValuePair<uint32, Resource>>) = entries |> Seq.sumBy (fun e -> pageAlign e.Value.Size)
+        let fits (freed: KeyValuePair<uint32, Resource>[]) =
+            leases.Count - freed.Length < LeaseBudget.maxOwnSlots &&
+            bytes leases - bytes freed + size <= LeaseBudget.maxOwnBytes &&
+            LeaseBudget.fits size freed.Length (bytes freed)
+        let idle =
+            leases
+            |> Seq.filter (fun e -> e.Value.LastUse <> clock)
+            |> Seq.sortBy (fun e -> e.Value.LastUse)
+            |> Array.ofSeq
+        let mutable tried = 0
+        while not (fits Array.empty) && tried < idle.Length && fits idle.[tried ..] do
+            tryReleaseLease idle.[tried].Key idle.[tried].Value |> ignore
+            tried <- tried + 1
+        fits Array.empty && LeaseBudget.tryReserve size
+
+    /// The buffer's lease, new unless its contents are known to be on the GPU. None if
+    /// the budget doesn't allow one, or an earlier one in doubt cannot be released.
+    let tryLease id (r: Resource) =
+        match leases.TryGetValue id with
+        | true, lease when lease.Storage = StorageState.Present -> Some lease
+        | true, lease when tryReleaseLease id lease <> 0 -> Option.None
+        | _ ->
+            let size = pageAlign r.Size
+            if not (reserveLease size) then Option.None
+            else
+                let key =
+                    try Persistent.nextKey ()
+                    with _ ->
+                        LeaseBudget.free size
+                        reraise ()
+                let lease = { createResource r.Desc r.Format r.Size with Key = key; LastUse = clock }
+                leases.[id] <- lease
+                Some lease
+
+    /// Replace geometry with leases where possible. Call last before submitting, so that
+    /// new keys reach the driver in the order of allocation. `excluded` are buffers that
+    /// the stream also uses in other ways than as vertex or index buffers.
+    let leaseGeometry (excluded: HashSet<uint32>) (bindings: Bound[]) =
+        if geometry.Count = 0 then bindings
+        else
+            let eligible (b: Bound) =
+                geometry.Contains b.Id && not (excluded.Contains b.Id) && b.Resource.Data.Length > 0
+            // Before making room for any new lease, protect all that this needs.
+            for b in bindings do
+                if eligible b then
+                    match leases.TryGetValue b.Id with
+                    | true, lease -> lease.LastUse <- clock
+                    | _ -> ()
+            bindings |> Array.map (fun b ->
+                if not (eligible b) then b
+                else
+                    match tryLease b.Id b.Resource with
+                    | Some lease -> { b with Resource = lease; Persistent = true }
+                    | Option.None -> b)
+
     let transfer upload id level x y z width height depth stride (data: byte[]) =
         let r = resources.[id]
         let d = r.Desc
@@ -479,6 +616,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                     for i = 0 to int height - 1 do
                         Buffer.BlockCopy(pixels, i * row, data, i * int stride, row)
         else
+            // If this throws, the contents are unchanged and the write can be retried.
+            if upload && width > 0u && height > 0u then dropLease id
             let backing = storage r
             if upload && r.Key <> 0 && width > 0u && height > 0u then
                 let struct (left, top, right, bottom) = r.Dirty
@@ -511,6 +650,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
         // Report these violations after decoding the whole stream, so its
         // object creations and destructions still match the device's handles.
         let unsupported = List<string>()
+        // Resources used other than as vertex or index buffers, so far as that matters
+        // for geometry leases, and whether the stream allows any leases at all.
+        let otherUses = HashSet<uint32>()
+        let mutable leasable = true
         let resource id =
             if id <> 0u && not (ids.Contains id) then ids.Add id
         let bind handle =
@@ -519,6 +662,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 let kind = int (packet.[0] >>> 8) &&& 255
                 if kind = ObjectType.Surface || kind = ObjectType.SamplerView then
                     resource packet.[2]
+                    otherUses.Add packet.[2] |> ignore
                     // Sampler views keep their target in the format's high byte.
                     match resources.TryGetValue packet.[2] with
                     | true, r when isHalfFloat (packet.[3] &&& 0xFFFFFFu) <> isHalfFloat r.Desc.Format ->
@@ -628,7 +772,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 | c when c = ContextCmd.SetVertexBuffers ->
                     for i in 3 .. 3 .. p.PayloadLen do resource (at i)
                 | c when c = ContextCmd.SetIndexBuffer -> resource (at 1)
-                | c when c = ContextCmd.SetUniformBuffer -> resource (at 5)
+                | c when c = ContextCmd.SetUniformBuffer ->
+                    resource (at 5)
+                    otherUses.Add(at 5) |> ignore
                 | c when c = ContextCmd.SetSamplerViews || c = ContextCmd.BindSamplerStates ->
                     for i = 3 to p.PayloadLen do
                         bind (at i)
@@ -647,6 +793,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                                 unsupported.Add "Gpu/1 image mode cannot sample a texture that was never uploaded or rendered"
                 | c when c = ContextCmd.Blit || c = ContextCmd.ResourceCopyRegion || c = ContextCmd.ResourceInlineWrite ->
                     invalidOp "Gpu/1 does not preserve arbitrary resource writes across contexts"
+                // The rest of the commands up to here only set state. Later ones, such as
+                // SetShaderBuffers, might let the GPU write to a buffer.
+                | c when c > ContextCmd.BindSamplerStates -> leasable <- false
                 | _ -> ()
                 for i = 0 to p.PayloadLen do stream.Add(at i)
         // Even if nothing else is left to submit.
@@ -716,6 +865,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                             else
                                 copyInto b.Id r left top width height (dirtyPixels r)
                                 r.Dirty <- struct (0u, 0u, 0u, 0u)
+                // The limits above count leased contents even if they are on the GPU already.
+                let bindings = if leasable then leaseGeometry otherUses bindings else bindings
                 // If the submission fails, attachments that still have CPU contents
                 // revert to those. The contents of the others are undefined.
                 for id in attachments do
@@ -746,27 +897,31 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
         fence
 
     new(submit: Gpu1Submit) =
-        Gpu1Transport(false, false, (fun descriptors commands uploads index readback ->
+        Gpu1Transport(false, false, false, (fun descriptors commands uploads index readback ->
             submit.Invoke(descriptors, commands, uploads, index, readback)
             0), (fun _ -> 0))
 
     /// Image mode over an injected submission and release; see ExportImage.
     /// Rendered textures cannot be downloaded.
     new(submit: Gpu1SubmitImage, release: Gpu1ReleaseTexture) =
-        Gpu1Transport(true, false, (fun descriptors commands uploads index _ ->
+        Gpu1Transport(true, false, false, (fun descriptors commands uploads index _ ->
             submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key))
 
     /// As above, but downloads of rendered textures go through `read`.
     new(submit: Gpu1SubmitImage, read: Gpu1Submit, release: Gpu1ReleaseTexture) =
-        Gpu1Transport(true, true, (fun descriptors commands uploads index (readback: byte[]) ->
+        Gpu1Transport(submit, read, release, false)
+
+    /// As above. `geometryLeases = true` requires callbacks that implement those.
+    new(submit: Gpu1SubmitImage, read: Gpu1Submit, release: Gpu1ReleaseTexture, geometryLeases: bool) =
+        Gpu1Transport(true, true, geometryLeases, (fun descriptors commands uploads index (readback: byte[]) ->
             if readback.Length > 0 then
                 read.Invoke(descriptors, commands, uploads, index, readback)
                 0
             else submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key))
 
     /// `imageMode = true` reads rendered textures back only when they are
-    /// downloaded; see ExportImage.
-    new(cap: uint64, imageMode: bool) = Gpu1Transport(imageMode, imageMode, Pal.submit cap, Pal.release cap)
+    /// downloaded, and leases geometry; see ExportImage.
+    new(cap: uint64, imageMode: bool) = Gpu1Transport(imageMode, imageMode, imageMode, Pal.submit cap, Pal.release cap)
 
     new(cap: uint64) = Gpu1Transport(cap, false)
 
@@ -785,6 +940,16 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 let ticket = copyOut id r 0u 0u r.Desc.Width r.Desc.Height Array.empty
                 r.Image <- ImageState.Exported
                 ticket)
+
+    interface IVirglGeometryTransport with
+        /// Ignores anything but a buffer that the protocol can lease.
+        member _.MarkGeometry id =
+            if geometryLeases then
+                lock ownerGate (fun () ->
+                    match resources.TryGetValue id with
+                    | true, r when r.Desc.Target = Pipe.Buffer && r.Desc.Bind = Pipe.BindVertexBuffer && r.Size <= maxBufferBytes ->
+                        geometry.Add id |> ignore
+                    | _ -> ())
 
     interface IVirglTransport with
         member _.DeviceName = "RBT-OS Gpu/1"
@@ -827,6 +992,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                         withdrawIfEmpty ()
                         let status = tryRelease id r
                         if status <> 0 then invalidOp ("Gpu/1 texture release failed (" + string status + ")")
+                    dropLease id
+                    geometry.Remove id |> ignore
                     resources.Remove id |> ignore
                 | _ -> ())
         member _.UploadResource(id, level, x, y, z, w, h, d, stride, data) =

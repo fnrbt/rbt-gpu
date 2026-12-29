@@ -331,7 +331,8 @@ test "Unsupported streams are rejected" (fun () ->
         "compute", fun cb -> cb.LaunchGrid(1u, 1u, 1u, 1u, 1u, 1u) ]
     for label, extra in extras do rejects label budget (Array.append valid (stream [ extra ])))
 
-test "Gpu1Transport splits a small stream that cached shaders expand over the budget" (fun () ->
+/// With `leases`, the vertex buffer is marked as geometry.
+let testTransport name leases = test name (fun () ->
     let calls = List<uint32[] * uint32[]>()
     let keys = HashSet<int>()
     let submit = Gpu1SubmitImage(fun descriptors commands _ _ ->
@@ -340,7 +341,11 @@ test "Gpu1Transport splits a small stream that cached shaders expand over the bu
             if int d.[7] < 0 then keys.Add(-(int d.[7])) |> ignore
         0)
     let release = Gpu1ReleaseTexture(fun key -> if keys.Remove(int key) then 0 else -3)
-    let transport = Gpu1Transport(submit, release) :> IVirglTransport
+    let transport =
+        if leases then
+            let read = Gpu1Submit(fun _ _ _ _ _ -> raise (TestFailed "unexpected readback"))
+            Gpu1Transport(submit, read, release, true) :> IVirglTransport
+        else Gpu1Transport(submit, release) :> IVirglTransport
     let create id target format bind width height =
         let desc : VirglResourceDesc =
             { Target = target; Format = format; Bind = bind; Width = width; Height = height
@@ -367,6 +372,7 @@ test "Gpu1Transport splits a small stream that cached shaders expand over the bu
         upload 4u 4u 4u 16u
         for id, bind in [ 6u, Pipe.BindConstantBuffer; 7u, Pipe.BindVertexBuffer; 8u, Pipe.BindIndexBuffer ] do
             create id Pipe.Buffer Pipe.FmtR8Unorm bind 32768u 1u
+            if leases && id = 7u then (transport :?> IVirglGeometryTransport).MarkGeometry id
             upload id 32768u 1u 32768u
         transport.Submit3d creates |> ignore
         same "sends for object creation" 0 calls.Count
@@ -389,11 +395,26 @@ test "Gpu1Transport splits a small stream that cached shaders expand over the bu
         check "stream was split" (parts.Length > 1)
         for descriptors, commands in parts do
             check "every part draws" (not (packetsOf ContextCmd.DrawVbo commands).IsEmpty)
-            same "parts share resources" (fst parts.Head) descriptors
+            if not leases then same "parts share resources" (fst parts.Head) descriptors
+        if leases then
+            let described = parts |> List.map (fst >> Array.chunkBySize 9)
+            let lease = described |> List.map (Array.find (fun d -> d.[0] = 7u))
+            check "vertex buffer is leased" (int lease.Head.[7] < 0)
+            for d in lease do same "every part has the same lease" lease.Head.[..7] d.[..7]
+            same "lease uploads" (32768u :: List.replicate (parts.Length - 1) 0u) (lease |> List.map (fun d -> d.[8]))
+            for part in described do
+                same "parts share resources" (described.Head |> Array.map (Array.truncate 7)) (part |> Array.map (Array.truncate 7))
+                let mutable offset = 0u
+                for d in part do
+                    if int d.[7] >= 0 then same "packed upload offset" offset d.[7]
+                    offset <- offset + d.[8]
         same "clears" 1 (sent |> List.collect (packetsOf ContextCmd.Clear)).Length
         same "draw order" [ 0u .. 63u ] (sent |> List.collect (packetsOf ContextCmd.DrawVbo) |> List.map (fun d -> d.[6]))
         check "clears and draws see the original state" (List.collect simulate sent = simulate words)
-        same "persistent textures" 4 keys.Count
+        same "persistent textures and leases" (if leases then 5 else 4) keys.Count
     finally
         for id in [ 1u; 2u; 3u; 4u; 6u; 7u; 8u ] do transport.DestroyResource id
-    same "unreleased textures" 0 keys.Count)
+    same "unreleased textures and leases" 0 keys.Count)
+
+testTransport "Gpu1Transport splits a small stream that cached shaders expand over the budget" false
+testTransport "Parts of a split stream share a geometry lease that is uploaded once" true

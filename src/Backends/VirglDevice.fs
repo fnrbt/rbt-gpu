@@ -42,6 +42,12 @@ type IVirglTransport =
 type IVirglImageTransport =
     abstract ExportImage : resId: uint32 -> int
 
+/// Optional transport capability: keep packed vertex and index data on the GPU
+/// between submissions. Marking a buffer only permits that. Its CPU contents stay
+/// authoritative, and the transport may ignore the hint.
+type internal IVirglGeometryTransport =
+    abstract MarkGeometry : resId: uint32 -> unit
+
 // --- Internal handle records ------------------------------------------------
 
 type private VBuffer = {
@@ -735,6 +741,12 @@ type VirglDevice(transport: IVirglTransport) =
                 Width = uint32 size; Height = 1u; Depth = 1u
                 ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u
             })
+            // Exactly this usage means packed geometry. Any other bit, such as Uniform on
+            // transient buffers, means contents that change too often or are used otherwise.
+            if desc.Usage = (BufferUsage.Vertex ||| BufferUsage.Index ||| BufferUsage.CopyDst) then
+                match box transport with
+                | :? IVirglGeometryTransport as geometry -> geometry.MarkGeometry resId
+                | _ -> ()
             buffers.[id] <- { ResId = resId; Size = desc.Size; Usage = desc.Usage }
             { Id = id }
 
