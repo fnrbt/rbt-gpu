@@ -132,3 +132,6 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
     // The vertex subroutine writes TEXCOORD0. Where u <= 0.5, a conditional and a nested
     // call replace red by green.
     drawSplit "vs_3_0/ps_3_0 Wine call" "call, callnz and nested call" D3D9Fixtures.vsWineCall D3D9Fixtures.psWineCall
+    // One register carries TEXCOORD0.xy = (u, 1) and TEXCOORD1.zw = (1, 0), which the
+    // pixel shader declares in the opposite order. Every color channel comes from them.
+    drawSplit "vs_3_0/ps_3_0 Wine packed varyings" "two semantics per register" D3D9Fixtures.vsWinePacked D3D9Fixtures.psWinePacked

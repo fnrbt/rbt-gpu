@@ -576,6 +576,124 @@ let testVertexTexture () =
     equal "vertex texldl" (row 10) (sampled vertexKernel).Position
     equal "pixel texldl" (row 40) (sampled pixelKernel).Outputs[0]
 
+/// Several semantics in disjoint components of one vs_3_0 output or ps_3_0 input register.
+let testPacked () =
+    let tex index = 5u ||| (uint32 (index:int) <<< 16)
+    let col index = 10u ||| (uint32 (index:int) <<< 16)
+    let o (mask:string) = dst output 4 mask
+    let v (mask:string) = dst input 2 mask
+    /// Every permutation of a list, for the declaration order.
+    let rec orders = function
+        | [] -> [[]]
+        | items -> [for x in items do for rest in orders (List.except [x] items) -> x::rest]
+    let runWith bytes (inputs:(int*Vector4) list) =
+        let kernel = load bytes
+        let shader = Shader.compile kernel
+        let l = Lane shader
+        equal "input slots" (inputs |> List.map fst |> List.sort) (kernel.Inputs |> List.map (fun i -> i.Index) |> List.sort)
+        for d in kernel.Inputs do equal "input type" (Vec(F32,4)) d.Ty
+        for slot,value in inputs do l.Inputs[slot] <- value
+        run shader (Bindings()) Unchecked.defaultof<Slice> [|l|]
+        kernel,l
+    let rejectFor reason what bytes =
+        match (try decodeBytes bytes with e -> failwithf "%s escaped decodeBytes: %O" what e) with
+        | Error message when message.Contains(reason:string) -> ()
+        | Error message -> failwithf "%s: expected '%s'; got '%s'" what reason message
+        | Ok _ -> failwithf "%s: expected rejection" what
+
+    // --- vertex outputs; vs declares position v0 and o0 ---
+    let position = mov (full output 0) v0
+    let vsOut what (expected:(int*Vector4) list) body =
+        let kernel,l = runWith (vs (body @ [position])) [0,p]
+        equal (what + ": position") p l.Position
+        equal (what + ": slots") (expected |> List.map fst) (kernel.Outputs |> List.map (fun x -> x.Index))
+        for d in kernel.Outputs do equal (what + ": type") (Vec(F32,4)) d.Ty
+        for slot,value in expected do equal (sprintf "%s: slot %d" what slot) value l.Outputs[slot]
+    let halves = [0,Vector4(1f,-2f,0f,1f);1,Vector4(0f,0f,3f,0.5f)]
+    let xy,zw = dcl (tex 0) (o "xy"),dcl (tex 1) (o "zw")
+    let whole = mov (o "xyzw") v0
+    for declarations in orders [xy;zw] do
+        vsOut "one mov across two semantics" halves (declarations @ [whole])
+        vsOut "one mov per component" halves (declarations @ [for c in ["w";"y";"x";"z"] -> mov (o c) v0])
+        vsOut "mov straddling the masks" halves (declarations @ [mov (o "yz") v0;mov (o "xw") v0])
+    // Noncontiguous masks, each keeping its components in place.
+    for declarations in orders [dcl (tex 7) (o "xz");dcl (col 1) (o "y");dcl (tex 3) (o "w")] do
+        vsOut "noncontiguous outputs" [3,Vector4(0f,0f,0f,0.5f);7,Vector4(1f,0f,3f,1f);9,Vector4(0f,-2f,0f,1f)] (declarations @ [whole])
+    vsOut "four outputs" [0,Vector4(1f,0f,0f,1f);1,Vector4(0f,-2f,0f,1f);2,Vector4(0f,0f,3f,1f);8,Vector4(0f,0f,0f,0.5f)]
+        [dcl (col 0) (o "w");dcl (tex 2) (o "z");dcl (tex 1) (o "y");dcl (tex 0) (o "x");whole]
+    vsOut "partly declared register" [0,Vector4(1f,0f,0f,1f);1,Vector4(0f,0f,3f,1f)]
+        [dcl (tex 0) (o "x");dcl (tex 1) (o "z");mov (o "xz") v0]
+    vsOut "two packed registers" [0,Vector4(1f,-2f,0f,1f);1,Vector4(0f,0f,3f,0.5f);2,Vector4(0f,0f,3f,0.5f);3,Vector4(1f,-2f,0f,1f)]
+        [xy;dcl (tex 2) (dst output 5 "zw");zw;dcl (tex 3) (dst output 5 "xy");whole;mov (full output 5) v0]
+
+    let branch = ifc 1 (src input 0 "xxxx") (src input 0 "yyyy") // taken for p
+    let set = setp 1 p0 v0 (neg v0) // p > 0: (true,false,true,true)
+    let negative = neg v0
+    vsOut "outputs written by both branches" halves [xy;zw;branch;whole;elseOp;mov (o "xyzw") negative;endif]
+    vsOut "outputs written before a branch" [0,Vector4(1f,2f,0f,1f);1,Vector4(0f,0f,-3f,0.5f)]
+        [xy;zw;whole;branch;mov (o "yz") negative;endif]
+    vsOut "predicated write across semantics" [0,Vector4(-1f,-2f,0f,1f);1,Vector4(0f,0f,-3f,-0.5f)]
+        [xy;zw;set;whole;when' p0s (mov (o "xyzw") negative)]
+
+    let bad reason what body = rejectFor reason what (vs (body @ [position]))
+    let overlap,duplicate = "overlapping output declaration","duplicate output semantic"
+    bad overlap "output overlap" [xy;dcl (tex 1) (o "yz");whole]
+    bad overlap "same output mask" [xy;dcl (tex 1) (o "xy");mov (o "xy") v0]
+    bad overlap "output overlapping the second mask" [xy;dcl (tex 1) (o "z");dcl (tex 2) (o "zw");whole]
+    bad overlap "output packed with position" [dcl (tex 0) (dst output 0 "w")]
+    bad duplicate "output semantic twice in one register" [xy;dcl (tex 0) (o "zw");whole]
+    bad duplicate "output semantic in two registers" [xy;dcl (tex 0) (dst output 5 "zw");mov (o "xy") v0;mov (dst output 5 "zw") v0]
+    bad duplicate "second position" [dcl 0u (full output 4);whole]
+    bad "position output" "partial second position" [xy;dcl 0u (o "zw");whole]
+    let undeclared = "undeclared output component"
+    bad undeclared "undeclared output lane" [xy;dcl (tex 1) (o "z");whole]
+    bad undeclared "undeclared output register" [xy;zw;whole;mov (dst output 5 "x") v0]
+    bad "not readable" "read of an output" [xy;zw;whole;mov r0 (all output 4)]
+    for missing,rest in ["x","yzw";"y","xzw";"z","xyw";"w","xyz"] do
+        bad "unwritten" ("unwritten output lane " + missing) [xy;zw;mov (o rest) v0]
+    let paths = "not written on all paths"
+    bad paths "output lane written by one branch" [xy;zw;mov (o "xyz") v0;branch;mov (o "w") v0;endif]
+    bad paths "output lane never written before flow" [xy;zw;mov (o "xyz") v0;branch;endif]
+    bad paths "different semantics in each branch" [xy;zw;branch;mov (o "xy") v0;elseOp;mov (o "zw") v0;endif]
+    bad "unwritten" "output lane written under a predicate" [xy;zw;mov (o "xyz") v0;set;when' p0s (mov (o "w") v0)]
+    // Vertex inputs are not split.
+    let vertexInputs first second =
+        program vs30 [dcl 0u (full input 0);dcl 0u (full output 0);dcl (tex 0) (dst input 1 first);dcl (tex 1) (dst input second "zw");position]
+    load (vertexInputs "xy" 2) |> ignore
+    rejectFor "duplicate input register" "packed vertex input" (vertexInputs "xy" 1)
+
+    // --- pixel inputs ---
+    let a,b,c = Vector4(1f,2f,3f,4f),Vector4(5f,6f,7f,8f),Vector4(9f,10f,11f,12f)
+    let psIn what expected inputs body =
+        equal what expected (snd (runWith (program ps30 body) inputs)).Outputs[0]
+    let v2 = all input 2
+    let xy,zw = dcl (tex 0) (v "xy"),dcl (tex 1) (v "zw")
+    for declarations in orders [xy;zw] do
+        psIn "two inputs" (Vector4(1f,2f,7f,8f)) [0,a;1,b] (declarations @ [mov color v2])
+        psIn "swizzle across inputs" (Vector4(8f,7f,2f,1f)) [0,a;1,b] (declarations @ [mov color (src input 2 "wzyx")])
+    for declarations in orders [dcl (tex 7) (v "xz");dcl (col 1) (v "y");dcl (tex 3) (v "w")] do
+        psIn "noncontiguous inputs" (Vector4(1f,6f,3f,12f)) [7,a;9,b;3,c] (declarations @ [mov color v2])
+    psIn "input mask subset" (Vector4(8f,8f,1f,1f)) [0,a;1,b]
+        [dcl (tex 1) (v "w");dcl (tex 0) (v "x");mov color (src input 2 "wwxx")]
+    psIn "inputs read in a branch" (Vector4(1f,2f,7f,8f)) [0,a;1,b]
+        [zw;xy;ifc 4 (src input 2 "xxxx") (src input 2 "wwww");mov r0 v2;elseOp;mov r0 (neg v2);endif;finish]
+
+    let bad reason what body = rejectFor reason what (program ps30 body)
+    let overlap,duplicate = "overlapping input declaration","duplicate input semantic"
+    let use' = mov color (src input 2 "xxxx")
+    bad overlap "input overlap" [xy;dcl (tex 1) (v "yz");use']
+    bad overlap "same input mask" [xy;dcl (tex 1) (v "xy");use']
+    bad overlap "input overlapping the second mask" [xy;dcl (tex 1) (v "z");dcl (tex 2) (v "zw");use']
+    bad duplicate "input semantic twice in one register" [xy;dcl (tex 0) (v "zw");use']
+    bad duplicate "input semantic in two registers" [xy;dcl (tex 0) (dst input 3 "zw");use']
+    let undeclared = "undeclared or unwritten"
+    bad undeclared "undeclared input lane" [xy;dcl (tex 1) (v "w");mov color v2]
+    bad undeclared "undeclared input lane in a branch"
+        [xy;dcl (tex 1) (v "w");mov r0 (src input 2 "xyww");ifc 1 (src input 2 "xxxx") (src input 2 "yyyy");mov r0 v2;endif;finish]
+    // ps_2_0 has no semantics to pack.
+    rejectFor "duplicate input register" "ps_2_0 split input"
+        (program ps20 [dcl 0u (dst address 0 "xy");dcl 0u (dst address 0 "zw");mov color (all address 0)])
+
 let testMalformed () =
     let good = program ps30 [dclV0;def 0 [1f;2f;3f;4f];add r0 v0 c0;finish]
     equal "baseline" (p+Vector4(1f,2f,3f,4f)) (pixel good p)
@@ -657,9 +775,10 @@ testPredicate()
 testCalls()
 testRelative()
 testVertexTexture()
+testPacked()
 testMalformed()
 testDamage()
-printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants and malformed streams passed"
+printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants, packed varyings and malformed streams passed"
 let device = SoftwareDevice.create() |> ok
 try D3D9Draw.run Gpu.D3D9Reader.decodeBytes device
 finally device.Dispose()

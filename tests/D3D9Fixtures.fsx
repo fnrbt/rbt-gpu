@@ -139,3 +139,20 @@ let vsWineCall = Convert.FromBase64String "AAP+/x8AAAIAAACAAAAPkB8AAAIFAACAAQAPk
 /// mov r0, c2
 /// ret
 let psWineCall = Convert.FromBase64String "AAP//x8AAAIFAACAAAAPkFEAAAUAAA+gAAAAPwAAAAAAAAAAAAAAAFEAAAUBAA+gAACAPwAAAAAAAAAAAACAP1EAAAUCAA+gAAAAAAAAgD8AAAAAAACAPwEAAAIAAA+AAQDkoF4AAQMAEAGwAAAAkAAAAKAaAAACABDkoAAQAL0BAAACAAgPgAAA5IAcAAAAHgAAAQAQ5KAZAAABARDkoBwAAAAeAAABARDkoAEAAAIAAA+AAgDkoBwAAAD//wAA"
+
+/// vs_3_0
+/// dcl_position v0; dcl_texcoord0 v1; dcl_position o0; dcl_texcoord0 o4.xy; dcl_texcoord1 o4.zw
+/// def c0, 0, 1, 0.5, 0
+/// mov o0, v0
+/// mov o4.x, v1.x
+/// mov o4.yzw, c0.yyyx
+let vsWinePacked = Convert.FromBase64String "AAP+/x8AAAIAAACAAAAPkB8AAAIFAACAAQAPkB8AAAIAAACAAAAP4B8AAAIFAACABAAD4B8AAAIFAAGABAAM4FEAAAUAAA+gAAAAAAAAgD8AAAA/AAAAAAEAAAIAAA/gAADkkAEAAAIEAAHgAQAAkAEAAAIEAA7gAAAVoP//AAA="
+
+/// ps_3_0
+/// dcl_texcoord1 v2.zw; dcl_texcoord0 v2.xy
+/// def c0, 0.5, 0, 0, 0
+/// add r0.x, v2.x, -c0.x
+/// cmp r0.xy, r0.x, v2.zwzw, v2.wywy
+/// mov r0.zw, v2.wzwz
+/// mov oC0, r0
+let psWinePacked = Convert.FromBase64String "AAP//x8AAAIFAAGAAgAMkB8AAAIFAACAAgADkFEAAAUAAA+gAAAAPwAAAAAAAAAAAAAAAAIAAAMAAAGAAgAAkAAAAKFYAAAEAAADgAAAAIACAO6QAgB3kAEAAAIAAAyAAgC7kAEAAAIACA+AAADkgP//AAA="

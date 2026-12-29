@@ -60,10 +60,13 @@ let private lower (bytes:byte[]) : Kernel =
     let e = Emitter()
     let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
     let floats,ints,bools = Dictionary<int,float32[]>(),Dictionary<int,int[]>(),Dictionary<int,bool>()
-    let samplers,inputSlots,outputSlots = HashSet<int>(),HashSet<int>(),HashSet<int>()
+    let samplers,inputSlots = HashSet<int>(),HashSet<int>()
     let vertexSemantics,declared = HashSet<struct(int*int)>(),HashSet<struct(Reg*int)>()
-    /// Output register to its slot and the components which have to be written.
-    let outputs = Dictionary<struct(Reg*int),struct(int*int)>()
+    /// Output slot to its register and the components which have to be written.
+    /// In vs_3_0 several slots can share a register, with disjoint components.
+    let outputs = Dictionary<int,struct(Reg*int*int)>()
+    /// All declared components of each vs_3_0 output register.
+    let outputMasks = Array.zeroCreate<int> 12
     let written = HashSet<struct(Reg*int*int)>()
     let mutable usesConstants = false
     let mutable executing = false
@@ -187,18 +190,14 @@ let private lower (bytes:byte[]) : Kernel =
     // --- destinations ---
     let dest () : Dest =
         let d = cursor.Dest()
-        let key = struct(d.File,d.Index)
-        let implicit slot required = outputs.TryAdd(key,struct(slot,required)) |> ignore
+        let implicit slot required = outputs.TryAdd(slot,struct(d.File,d.Index,required)) |> ignore
         match d.File with
         | Reg.Temp | Reg.Address -> ()
         | Reg.RastOut when d.Index = 0 -> implicit positionSlot 15
         | Reg.RastOut -> reject "oFog and oPts are not supported"
         | Reg.AttrOut -> implicit (colorSlot d.Index) 0
         | Reg.TexOut when not sm3 -> implicit (texcoordSlot d.Index) 0
-        | Reg.TexOut ->
-            match outputs.TryGetValue key with
-            | true,struct(_,mask) when d.Mask &&& mask = d.Mask -> ()
-            | _ -> reject "undeclared output component"
+        | Reg.TexOut -> check (d.Mask &&& outputMasks[d.Index] = d.Mask) "undeclared output component"
         | Reg.ColorOut -> implicit d.Index 15
         | Reg.DepthOut -> implicit depthSlot 1
         | _ -> reject "register file is not writable" // includes p0: only setp writes it
@@ -211,8 +210,14 @@ let private lower (bytes:byte[]) : Kernel =
     let samplerOf index = if pixel then samplerBinding index else vertexSamplerBinding index
 
     // --- declarations ---
+    // Only ps_3_0 can split an input register between semantics. Each semantic
+    // stays in the components it was declared with.
     let declareInput (d:Dest) slot name =
-        check (declared.Add(struct(d.File,d.Index)) && inputSlots.Add slot) "duplicate or packed input declaration"
+        let first = declared.Add(struct(d.File,d.Index))
+        check (first || (pixel && sm3)) "duplicate input register declaration"
+        check (inputSlots.Add slot) "duplicate input semantic"
+        for i in lanes d.Mask do
+            check (not (registers.ContainsKey(struct(d.File,d.Index,i)))) "overlapping input declaration"
         inputs.Add { Index=slot; Ty=float4; Name=name }
         let v = e.Value(F32,fun v -> Instr.LoadInput(v,float4,slot))
         for i in lanes d.Mask do registers[struct(d.File,d.Index,i)] <- e.Extract(v.Id,i)
@@ -244,7 +249,9 @@ let private lower (bytes:byte[]) : Kernel =
             | Reg.TexOut when sm3 ->
                 let slot = if usage = 0 && index = 0 then positionSlot else varyingSlot usage index
                 check (slot <> positionSlot || d.Mask = 15) "position output requires four components"
-                check (outputSlots.Add slot && outputs.TryAdd(struct(d.File,d.Index),struct(slot,d.Mask))) "duplicate or packed output declaration"
+                check (outputs.TryAdd(slot,struct(d.File,d.Index,d.Mask))) "duplicate output semantic"
+                check (outputMasks[d.Index] &&& d.Mask = 0) "overlapping output declaration"
+                outputMasks[d.Index] <- outputMasks[d.Index] ||| d.Mask
             | Reg.Misc ->
                 plain()
                 check (declared.Add(struct(d.File,d.Index))) "duplicate declaration"
@@ -573,16 +580,17 @@ let private lower (bytes:byte[]) : Kernel =
         e.Add(Instr.If(dead.Id,{ Instrs=[Instr.Discard] },empty))
     | ValueNone -> ()
     if pixel then check (outputs.Count > 0) "pixel shader writes no output"
-    else check (outputs.Values |> Seq.exists (fun (struct(slot,_)) -> slot = positionSlot)) "missing vertex position"
+    else check (outputs.ContainsKey positionSlot) "missing vertex position"
     let ordered =
-        [for KeyValue(struct(file,index),struct(slot,required)) in outputs -> struct(slot,required,file,index)]
+        [for KeyValue(slot,struct(file,index,required)) in outputs -> struct(slot,required,file,index)]
         |> List.sortBy (fun (struct(slot,_,_,_)) -> slot)
     for struct(slot,required,file,index) in ordered do
         // Varyings are always float4. Components the shader never mentions
         // (oT0.xy, dcl_texcoord o1.xy) become (0,0,0,1); ones written on only
-        // some paths are rejected by get.
+        // some paths are rejected by get. Written components outside a declared
+        // mask belong to another semantic in the same register.
         let channel i =
-            if required &&& (1 <<< i) <> 0 || written.Contains(struct(file,index,i)) then
+            if required &&& (1 <<< i) <> 0 || (required = 0 && written.Contains(struct(file,index,i))) then
                 let x = get file index i
                 if file = Reg.AttrOut then e.Saturate x else x // vs_2_0 colors are clamped
             else e.Float(if i = 3 then 1f else 0f)
