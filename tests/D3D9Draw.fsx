@@ -12,8 +12,8 @@ let private constantBinding = 153u
 
 let private size = 16
 
-/// Draw a textured, tinted full-screen quad with each VS/PS pair and check every pixel.
-/// The caller owns dev.
+/// Draw a full-screen quad with each VS/PS pair and check every pixel: textured and
+/// tinted by the compiled pairs, banded by the predicated one. The caller owns dev.
 let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
     let texture format usage width height =
         let tex = dev.CreateTexture { Label="d3d9"; Width=width; Height=height; DepthOrArrayLayers=1u; MipLevelCount=1u
@@ -51,7 +51,7 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
                                                 { Binding=samplerBinding; Resource=SamplerBinding sampler }
                                                 { Binding=constantBinding; Resource=BufferBinding(constants,0UL,16UL) }|] }
 
-    let draw name vsBlob psBlob =
+    let render name vsBlob psBlob =
         let shader stage blob =
             let label = sprintf "%s %s" name stage
             let kernel = decode blob |> unwrap (label + " decode")
@@ -84,6 +84,10 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
         if not (dev.WaitFence(fence,1000000000UL)) then failwithf "%s: fence timeout" name
         let pixels = Array.zeroCreate<byte> (size*size*4)
         dev.ReadBuffer(readback,0UL,pixels)
+        pixels
+
+    let draw name vsBlob psBlob =
+        let pixels: byte[] = render name vsBlob psBlob
         for y = 0 to size-1 do
             for x = 0 to size-1 do
                 let want = expected.[if x < size/2 then 0 else 1]
@@ -95,3 +99,30 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
 
     draw "vs_2_0/ps_2_0" D3D9Fixtures.vs2 D3D9Fixtures.ps2
     draw "vs_3_0/ps_3_0" D3D9Fixtures.vs3 D3D9Fixtures.ps3
+
+    // Worked out by hand from the assembly. Every constant is a multiple of 1/255 and
+    // the bands change midway between pixel centers, so the match has to be exact.
+    let predicated = "vs_3_0/ps_3_0 predication"
+    let pixels: byte[] = render predicated D3D9Fixtures.vsPredicated D3D9Fixtures.psPredicated
+    for y = 0 to size-1 do
+        for x = 0 to size-1 do
+            let want =
+                if x < 4 then [|51uy;153uy;0uy;102uy|]      // !p0.x, p0.y: r0.yz swapped
+                elif x < 12 then [|255uy;0uy;153uy;102uy|]  // p0.x, p0.y
+                else [|255uy;102uy;153uy;255uy|]            // p0.x, !p0.y: r0.y and oC0.w kept
+            let off = (size*y+x)*4
+            if pixels.[off..off+3] <> want then
+                failwithf "%s at (%d,%d): expected %A, got %A" predicated x y want pixels.[off..off+3]
+    printfn "PASS: %s %s masked writes" dev.DeviceName predicated
+
+    // The vertex shader's if/else sets TEXCOORD0.z to 1 at the right corners and 0 at
+    // the left ones, so it interpolates to u and the pixel shader splits at x = 8.
+    let wine = "vs_3_0/ps_3_0 Wine predicate"
+    let pixels: byte[] = render wine D3D9Fixtures.vsWinePredicate D3D9Fixtures.psWinePredicate
+    for y = 0 to size-1 do
+        for x = 0 to size-1 do
+            let want = if x < size/2 then [|0uy;255uy;0uy;255uy|] else [|255uy;0uy;0uy;255uy|]
+            let off = (size*y+x)*4
+            if pixels.[off..off+3] <> want then
+                failwithf "%s at (%d,%d): expected %A, got %A" wine x y want pixels.[off..off+3]
+    printfn "PASS: %s %s if/else and predicated colors" dev.DeviceName wine

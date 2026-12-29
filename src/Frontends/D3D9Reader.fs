@@ -83,7 +83,7 @@ let private lower (bytes:byte[]) : Kernel =
             | _ ->
                 let id = e.Fresh()
                 locals.Add(key,id)
-                prologue.Add(Instr.AllocLocal(id,Scalar F32))
+                prologue.Add(Instr.AllocLocal(id,Scalar x.Kind))
                 id
         e.Add(Instr.StoreLocal(id,x.Id))
         defined <- defined |> Option.map (Set.add id)
@@ -93,20 +93,42 @@ let private lower (bytes:byte[]) : Kernel =
             for KeyValue(key,x) in registers do
                 let struct(file,_,_) = key
                 if not (readOnly file) then store key x
-    let write (d:Dest) lane (x:Value) =
-        let key = struct(d.File,d.Index,lane)
-        written.Add key |> ignore
-        if promoted then store key x else registers[key] <- x
+    // The predicate register holds Bool components, all others F32.
     let get file index lane : Value =
         let key = struct(file,index,lane)
         if promoted && not (readOnly file) then
             match locals.TryGetValue key with
-            | true,id when Set.contains id defined.Value -> e.Value(F32,fun v -> Instr.LoadLocal(v,Scalar F32,id))
+            | true,id when Set.contains id defined.Value ->
+                let kind = if file = Reg.Predicate then Bool else F32
+                e.Value(kind,fun v -> Instr.LoadLocal(v,Scalar kind,id))
             | _ -> reject "register component not written on all paths"
         else
             match registers.TryGetValue key with
             | true,x -> x
             | _ -> reject "undeclared or unwritten register component"
+
+    // --- predication ---
+    let mutable predicated = false
+    /// Predicate operand of the current instruction, set once dest has read it.
+    let mutable guard : Source voption = ValueNone
+    let condition (s:Source) lane =
+        let x = get Reg.Predicate 0 (s.Channel lane)
+        if s.Modifier = Modifier.Not then e.Un(UnOp.Not,x) else x
+    let predicate () =
+        let s : Source = cursor.Source()
+        check (s.File = Reg.Predicate && (s.Swizzle = 0xe4 || s.Replicate)) "expected p0 with an identity or replicate swizzle"
+        s
+    // A predicated write keeps the old component where its predicate is false, so
+    // that component must already be readable. Everything else is unconditional:
+    // derivatives and texture samples stay in uniform control flow.
+    let write (d:Dest) lane (x:Value) =
+        let key = struct(d.File,d.Index,lane)
+        let x =
+            match guard with
+            | ValueSome s -> e.Select(condition s lane,x,get d.File d.Index lane)
+            | ValueNone -> x
+        written.Add key |> ignore
+        if promoted then store key x else registers[key] <- x
 
     // --- constants ---
     let constantBinding = if pixel then pixelConstantBinding else vertexConstantBinding
@@ -179,7 +201,8 @@ let private lower (bytes:byte[]) : Kernel =
             | _ -> reject "undeclared output component"
         | Reg.ColorOut -> implicit d.Index 15
         | Reg.DepthOut -> implicit depthSlot 1
-        | _ -> reject "register file is not writable"
+        | _ -> reject "register file is not writable" // includes p0: only setp writes it
+        if predicated then guard <- ValueSome(predicate())
         d
     let source () : Source = cursor.Source()
     let alu = lowerAlu e pixel major source dest read write
@@ -300,9 +323,8 @@ let private lower (bytes:byte[]) : Kernel =
 
     // --- control flow ---
     let empty : Block = { Instrs=[] }
-    let compare control =
-        let a,b = source(),source()
-        let x,y = scalar read a,scalar read b
+    /// D3DSPC comparison, shared by if_comp, break_comp and setp_comp.
+    let test control (x:Value) (y:Value) =
         match control with
         | 1 -> e.Lt(y,x)
         | 2 -> e.Eq(x,y)
@@ -311,12 +333,36 @@ let private lower (bytes:byte[]) : Kernel =
         | 5 -> e.Bin(BinOp.Ne,x,y)
         | 6 -> e.Ge(y,x)
         | _ -> reject "invalid comparison"
+    let compare control =
+        let a,b = source(),source()
+        let x,y = scalar read a,scalar read b
+        test control x y
+    // setp_comp p0.mask, a, b: one comparison per written component
+    let setp control =
+        let d = cursor.Dest()
+        check (d.File = Reg.Predicate) "setp requires a predicate destination"
+        let a,b = source(),source()
+        assign e write d (fun i -> test control (read a i) (read b i))
+    /// [!]p0.c as the condition of if and breakp.
+    let flag (s:Source) =
+        check (s.File = Reg.Predicate && s.Replicate) "expected p0 with a replicate swizzle"
+        condition s 0
     let boolean () =
         let s = source()
-        check (s.File = Reg.ConstBool) "expected boolean constant"
+        if s.File = Reg.Predicate then flag s else
+        check (s.File = Reg.ConstBool) "expected boolean constant or predicate"
         match bools.TryGetValue s.Index with
         | true,value -> e.Bool(value <> (s.Modifier = Modifier.Not))
         | _ -> reject "boolean constant without DEFB"
+    /// Only instructions with an ordinary destination can be predicated.
+    let predicable opcode =
+        match opcode with
+        | 0                                                        // nop
+        | 25 | 26 | 27 | 28 | 29 | 30                              // call, callnz, loop, ret, endloop, label
+        | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 96               // rep, endrep, if, ifc, else, endif, break, breakc, breakp
+        | 31 | 47 | 48 | 81                                        // dcl, defb, defi, def
+        | 65 | 94 -> false                                         // texkill, setp
+        | _ -> true
     let mutable instructions = 0
     // Parse nested regions in one pass, returning the opcode which closed the
     // region. Each loop owns a join of its break edges.
@@ -330,7 +376,10 @@ let private lower (bytes:byte[]) : Kernel =
             addresses.Clear()
             let opcode,control = bits 0 0xffff token,bits 16 255 token
             if opcode = EndOpcode then stop <- EndOpcode else
-            check (control = 0 || opcode = 41 || opcode = 45 || opcode = 66) "unsupported instruction controls"
+            check (control = 0 || opcode = 41 || opcode = 45 || opcode = 66 || opcode = 94) "unsupported instruction controls"
+            predicated <- token &&& PredicatedFlag <> 0u
+            guard <- ValueNone
+            check (not predicated || predicable opcode) "instruction cannot be predicated"
             let declaration = (opcode = 31 || opcode = 47 || opcode = 48 || opcode = 81)
             check (not declaration || not executing) "declaration after executable instructions"
             if not declaration then executing <- true
@@ -340,16 +389,15 @@ let private lower (bytes:byte[]) : Kernel =
             | 0 -> ()
             | 31 -> declare()
             | 47 | 48 | 81 -> define opcode
-            | 40 when sm3 || not pixel -> conditional depth loops exits (boolean())
+            | 40 when sm3 || not pixel -> conditional depth loops exits (boolean()) // if [!]b# or if [!]p0.c
             | 41 when sm3 -> conditional depth loops exits (compare control)
             | 27 | 38 when sm3 || not pixel -> repeat depth loops opcode
             | 44 when sm3 ->
                 leave exits
                 defined <- None
-            | 45 when sm3 ->
-                let condition = compare control
-                let body,() = e.Capture(fun () -> leave exits)
-                e.Add(Instr.If(condition.Id,body,empty))
+            | 45 when sm3 -> leaveIf exits (compare control)
+            | 96 when sm3 -> leaveIf exits (flag (source())) // breakp [!]p0.c
+            | 94 when sm3 -> setp control
             | 65 when pixel -> texkill()
             | 66 when pixel -> sample opcode control
             | 95 when sm3 -> sample opcode control
@@ -362,6 +410,9 @@ let private lower (bytes:byte[]) : Kernel =
         | Some breaks ->
             breaks.Value <- join breaks.Value defined
             e.Add Instr.Break
+    and leaveIf exits (condition:Value) =
+        let body,() = e.Capture(fun () -> leave exits)
+        e.Add(Instr.If(condition.Id,body,empty))
     and conditional depth loops exits (condition:Value) =
         promote()
         let entry = defined

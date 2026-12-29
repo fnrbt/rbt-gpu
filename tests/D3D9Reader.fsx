@@ -45,7 +45,18 @@ let defi index (count:int) = op 48 [full constInt index;uint32 count;0u;0u;0u]
 let rep index = op 38 [all constInt index]
 let endrep,elseOp,endif,breakOp = op 39 [],op 42 [],op 43 [],op 44 []
 let ifc comparison a b = compare 41 comparison [a;b]
-let r0,r0s,v0,c0 = full temp 0,all temp 0,all input 0,all constant 0
+// Predication: flag the instruction and insert the predicate after its destination.
+let p0,p0s = full 19u 0,all 19u 0
+let p0at swizzle = src 19u 0 swizzle
+let no x = x ||| 0x0d000000u
+let setp comparison target a b = compare 94 comparison [target;a;b]
+let when' guard = function
+    | token::target::sources -> (token + 0x11000000u)::target::guard::sources
+    | words -> failwithf "not predicable: %A" words
+let ifp guard = op 40 [guard]
+let breakp guard = op 96 [guard]
+let comparisons : (int*(float32 -> float32 -> bool)) list = [1,(>);2,(=);3,(>=);4,(<);5,(<>);6,(<=)]
+let r0,r0s,v0,c0 =full temp 0,all temp 0,all input 0,all constant 0
 let color = full colorOut 0
 let dclV0 = dcl 5u (full input 0) // texcoord0
 let finish = mov color r0s
@@ -109,7 +120,6 @@ let testAlu () =
 let testFlow () =
     let x,half = src input 0 "xxxx",src constant 0 "xxxx"
     let defs = [def 0 [0.5f;0f;0f;0f];def 1 [1f;2f;3f;4f];def 2 [5f;6f;7f;8f]]
-    let comparisons : (int*(float32 -> float32 -> bool)) list = [1,(>);2,(=);3,(>=);4,(<);5,(<>);6,(<=)]
     for code,test in comparisons do
         let shader = ps (defs @ [ifc code x half;mov r0 (all constant 1);elseOp;mov r0 (all constant 2);endif;finish])
         for value in [0.25f;0.5f;0.75f] do
@@ -151,6 +161,178 @@ let testFlow () =
     pixel (ps (start @ [condition;one;elseOp;one;endif;useOne;finish])) p |> equal "initialized by both" p
     bad "initialized by then only" [condition;one;endif;useOne]
     bad "initialized by else only" [condition;elseOp;one;endif;useOne]
+
+let testPredicate () =
+    let c1,c2 = all constant 1,all constant 2
+    let on,off = Vector4(1f,2f,3f,4f),Vector4(5f,6f,7f,8f)
+    let defs limits = [def 0 limits;def 1 [1f;2f;3f;4f];def 2 [5f;6f;7f;8f]]
+    equal "setp token" [0x0301005eu;0xb00f1000u;0x90e40000u;0xa0e40000u] (setp 1 p0 v0 c0)
+    equal "predicated token" [0x13000001u;0x800f0000u;0xbde41000u;0xa0e40001u] (when' (no p0s) (mov r0 c1))
+
+    // Each component compares separately; p against these is >, =, <, =.
+    let limits = [0.5f;-2f;4f;0.5f]
+    for code,test in comparisons do
+        for inverted in [false;true] do
+            let guard = if inverted then no p0s else p0s
+            let shader = ps (defs limits @ [setp code p0 v0 c0;mov r0 c2;when' guard (mov r0 c1);finish])
+            for value in [p;Vector4(-1f,-3f,5f,0f);Vector4 nanf] do
+                let mutable expected = off
+                for i in 0..3 do
+                    if test (value[i]) (limits[i]) <> inverted then expected[i] <- on[i]
+                equal (sprintf "setp %d %A, inverted %b" code value inverted) expected (pixel shader value)
+
+    // r0 = c2 and p0 = (true,false,true,false).
+    let start = defs [0.5f;0.5f;0.5f;0.5f] @ [mov r0 c2;setp 1 p0 v0 c0]
+    let check what expected body = equal what expected (pixel (ps (start @ body @ [finish])) p)
+    let px,py = p0at "xxxx",p0at "yyyy"
+    check "replicated true" on [when' px (mov r0 c1)]
+    check "replicated false" off [when' py (mov r0 c1)]
+    check "replicated !true" off [when' (no px) (mov r0 c1)]
+    check "replicated !false" on [when' (no py) (mov r0 c1)]
+    check "predicate and write mask" (Vector4(5f,6f,3f,8f)) [when' p0s (mov (dst temp 0 "yz") c1)]
+    check "predicated swap" (Vector4(7f,6f,5f,8f)) [when' p0s (mov r0 (src temp 0 "zyxw"))]
+    // The kept components are not results, so they are not saturated.
+    check "predicated saturate" (Vector4(1f,6f,1f,8f)) [when' p0s (mov (saturate r0) c1)]
+    check "predicated dp3" (Vector4(14f,6f,14f,8f)) [when' p0s (op 8 [r0;c1;c1])]
+    check "masked setp" (Vector4(1f,2f,3f,8f)) [setp 4 (dst 19u 0 "yw") v0 c0;when' p0s (mov r0 c1)]
+    check "setp source modifier" (Vector4(5f,2f,7f,8f)) [setp 1 p0 (neg v0) c0;when' p0s (mov r0 c1)]
+    equal "predicated output" (Vector4(1f,6f,3f,8f)) (pixel (ps (start @ [mov color v0;when' (no p0s) (mov color c2)])) p)
+
+    check "if p0.x" on [ifp px;mov r0 c1;endif]
+    check "if !p0.y" on [ifp (no py);mov r0 c1;endif]
+    check "if p0.y else" on [ifp py;mov r0 c0;elseOp;mov r0 c1;endif]
+    check "p0 kept across a branch" (Vector4(1f,6f,3f,8f)) [ifp py;mov r0 c0;endif;when' p0s (mov r0 c1)]
+    for guard,expected in [px,on;py,off] do
+        check "p0 set by both branches" expected
+            [ifp guard;setp 1 p0 c1 c0;elseOp;setp 1 p0 c0 c1;endif;when' p0s (mov r0 c1)]
+
+    // Up to five iterations, each adding p. All of these stop adding once r0.x = 3.
+    let x,setX = src temp 0 "xxxx",dst 19u 0 "x"
+    let loop body = ps ([def 0 [0f;0f;0f;0f];def 1 [3f;3f;3f;3f];defi 0 5;mov r0 c0;rep 0] @ body @ [endrep;finish])
+    let accumulate = add r0 r0s v0
+    for what,body in
+        ["breakp",[accumulate;setp 3 setX x c1;breakp px]
+         "breakp negated",[accumulate;setp 4 setX x c1;breakp (no px)]
+         "breakp second component",[accumulate;setp 3 (dst 19u 0 "y") x c1;breakp py]
+         "break in if p0",[accumulate;setp 3 setX x c1;ifp px;breakOp;endif]
+         "predicated loop body",[setp 4 p0 x c1;when' p0s accumulate]] do
+        equal what (3f*p) (pixel (loop body) p)
+
+    // Vertex shaders, including a predicated write to a0.
+    let mova channel = op 46 [dst address 0 "x";src input 0 channel]
+    let choose =
+        vs [mova "xxxx";setp 1 setX (src input 0 "yyyy") (src constant 0 "xxxx");when' px (mova "zzzz")
+            op 1 [full output 0;relative c0;src address 0 "xxxx"]]
+    equal "predicated mova, true" (row 5) (vertex choose (Vector4(2f,1f,5f,0f)))
+    equal "predicated mova, false" (row 2) (vertex choose (Vector4(2f,-1f,5f,0f)))
+
+    // Pixels of a quad with different predicates still take derivatives together.
+    let derivative =
+        load (ps [def 0 [1f;1f;1f;1f];def 1 [-1f;-1f;-1f;-1f];setp 1 p0 v0 c0;mov r0 c1;when' px (op 91 [r0;v0]);finish])
+        |> Shader.compile
+    let quad =
+        [|for value in [0f;2f;10f;14f] do
+            let l = Lane derivative
+            l.Inputs[0] <- Vector4 value
+            yield l|]
+    run derivative (Bindings()) Unchecked.defaultof<Slice> quad
+    equal "predicated dsx" [|-1f;2f;4f;4f|] (quad |> Array.map (fun l -> l.Outputs[0].X))
+    load (ps (dcl 0x10000000u (full sampler 0)::start @ [when' p0s (op 66 [r0;v0;all sampler 0]);finish])) |> ignore
+
+    // --- rejections ---
+    let bad what body = reject what (ps (start @ body @ [finish]))
+    let set = mov r0 c1
+    for code in [0;7;8;9;0x21;0x81] do bad (sprintf "setp comparison %x" code) [setp code p0 v0 c0]
+    for modifier in [0x00100000u;0x00200000u;0x00400000u;0x01000000u;0x2000u] do
+        bad (sprintf "setp destination %08x" modifier) [setp 1 (p0 ||| modifier) v0 c0]
+    bad "setp empty mask" [setp 1 (register 19u 0) v0 c0]
+    bad "setp p1" [setp 1 (full 19u 1) v0 c0]
+    bad "setp to temp" [setp 1 r0 v0 c0]
+    bad "setp missing operand" [compare 94 1 [p0;v0]]
+    bad "setp extra operand" [compare 94 1 [p0;v0;c0;c0]]
+    bad "setp from p0" [setp 1 p0 p0s c0]
+    bad "mov to p0" [mov p0 v0]
+    bad "mov from p0" [mov r0 p0s]
+    bad "if_comp on p0" [ifc 1 px py;endif]
+    for what,guard in
+        ["swizzle yxzw",p0at "yxzw"
+         "swizzle xxyy",p0at "xxyy"
+         "negated",neg p0s
+         "absolute",absolute p0s
+         "negated absolute",p0s ||| 0x0c000000u
+         "relative",relative p0s
+         "temp",r0s
+         "boolean constant",all 14u 0
+         "p1",all 19u 1
+         "unmarked",p0s &&& 0x7fffffffu] do
+        bad ("predicate operand: " + what) [when' guard set]
+    bad "missing predicate" [[0x12000001u;r0;c1]]
+    bad "missing source after predicate" [[0x12000001u;r0;p0s]]
+    bad "predicate without its flag" [op 1 [r0;p0s;c1]]
+    let flag extra = function token::rest -> (token ||| extra)::rest | [] -> []
+    for extra in [0x20000000u;0x40000000u;0x80000000u] do
+        bad (sprintf "instruction flags %08x" extra) [flag extra (when' p0s set)]
+
+    // Each instruction is accepted as it is, but not predicated.
+    let a,b = src input 0 "xxxx",src input 0 "yyyy"
+    for what,before,instruction,after in
+        ["nop",[],op 0 [],[]
+         "texkill",[],op 65 [full input 0],[]
+         "if",[],ifp px,[endif]
+         "if_comp",[],ifc 1 a b,[endif]
+         "else",[ifp px],elseOp,[endif]
+         "endif",[ifp px],endif,[]
+         "rep",[],rep 0,[endrep]
+         "endrep",[rep 0],endrep,[]
+         "break",[rep 0;ifp px],breakOp,[endif;endrep]
+         "break_comp",[rep 0],compare 45 1 [a;b],[endrep]
+         "breakp",[rep 0],breakp px,[endrep]] do
+        let shader instruction = ps (defi 0 2::start @ before @ [instruction] @ after @ [finish])
+        load (shader instruction) |> ignore
+        reject ("predicated " + what) (shader (flag 0x10000000u instruction))
+    bad "predicated setp" [when' p0s (setp 1 p0 v0 c0)]
+    reject "predicated def" (ps [flag 0x10000000u (def 0 [1f;1f;1f;1f]);mov color v0])
+
+    let inLoop body = reject "breakp operand" (ps (defi 0 2::start @ [rep 0] @ body @ [endrep;finish]))
+    bad "breakp outside a loop" [breakp px]
+    inLoop [breakp p0s]
+    inLoop [breakp (neg px)]
+    inLoop [breakp (all 14u 0)]
+    inLoop [breakp (src temp 0 "xxxx")]
+    inLoop [op 96 []]
+    inLoop [compare 96 1 [px]]
+    bad "if p0 without a component" [ifp p0s;endif]
+
+    // Unwritten predicate components, and old values that do not exist.
+    let fresh body = ps (defi 0 0::defs [0.5f;0.5f;0.5f;0.5f] @ body)
+    let setX = setp 1 setX v0 c0
+    equal "only the written lanes are read" (Vector4(5f,-2f,3f,0.5f))
+        (pixel (fresh [mov r0 v0;setX;when' p0s (mov (dst temp 0 "x") c2);finish]) p)
+    let unwritten what body = reject ("unwritten: " + what) (fresh (mov r0 v0::body @ [finish]))
+    unwritten "p0" [when' p0s set]
+    unwritten "p0.y" [setX;when' p0s (mov (dst temp 0 "xy") c1)]
+    unwritten "if p0.y" [setX;ifp py;endif]
+    unwritten "p0 after one branch" [ifc 1 a b;setp 1 p0 v0 c0;endif;when' p0s set]
+    unwritten "p0 after an empty loop" [rep 0;setp 1 p0 v0 c0;endrep;when' p0s set]
+    let all1 = all temp 1
+    unwritten "temp" [setp 1 p0 v0 c0;when' p0s (mov (full temp 1) c1);mov r0 all1]
+    unwritten "temp component" [setp 1 p0 v0 c0;mov (dst temp 1 "x") v0;when' p0s (mov (dst temp 1 "xy") c1)]
+    unwritten "temp written under p0 and !p0" [setX;when' px (mov (full temp 1) c1);when' (no px) (mov (full temp 1) c2);mov r0 all1]
+    reject "unwritten: color" (fresh [setp 1 p0 v0 c0;when' p0s (mov color c1)])
+    reject "unwritten: position" (vs [setp 1 p0 v0 c0;when' p0s (mov (full output 0) v0)])
+
+    // Shader model 2.
+    let t0 = all address 0
+    let sm2 body = program ps20 (dcl 0u (full address 0)::mov r0 t0::body @ [finish])
+    load (sm2 []) |> ignore
+    reject "ps_2_0 setp" (sm2 [setp 1 p0 t0 t0])
+    reject "ps_2_0 predication" (sm2 [when' p0s (mov r0 t0)])
+    reject "vs_2_0 setp" (program vs20 [dcl 0u (full input 0);setp 1 p0 v0 v0;mov (full rastOut 0) v0])
+    reject "vs_2_0 if p0" (program vs20 [dcl 0u (full input 0);ifp px;endif;mov (full rastOut 0) v0])
+
+    let good = ps (start @ [when' p0s set;ifp px;endif;finish])
+    pixel good p |> equal "truncation baseline" (Vector4(1f,6f,3f,8f))
+    for n in 0..good.Length-1 do reject (sprintf "predicated, truncated to %d" n) (Array.take n good)
 
 let testRelative () =
     let mova mask = op 46 [dst address 0 mask;v0]
@@ -285,11 +467,12 @@ let testDamage () =
 
 testAlu()
 testFlow()
+testPredicate()
 testRelative()
 testVertexTexture()
 testMalformed()
 testDamage()
-printfn "D3D9 reader: ALU, control flow, relative constants and malformed streams passed"
+printfn "D3D9 reader: ALU, control flow, predication, relative constants and malformed streams passed"
 let device = SoftwareDevice.create() |> ok
 try D3D9Draw.run Gpu.D3D9Reader.decodeBytes device
 finally device.Dispose()

@@ -7,7 +7,7 @@ open Gpu.DxbcFormat
 [<RequireQualifiedAccess>]
 type Reg =
     | Temp | Input | Const | Address | Texture | RastOut | AttrOut | TexOut
-    | ConstInt | ConstBool | ColorOut | DepthOut | Sampler | Loop | Misc
+    | ConstInt | ConstBool | ColorOut | DepthOut | Sampler | Loop | Misc | Predicate
 
 [<Struct>]
 type Dest = { File:Reg; Index:int; Mask:int; Saturate:bool }
@@ -30,6 +30,8 @@ module Modifier =
     let [<Literal>] Not = 13
 
 let [<Literal>] EndOpcode = 0xffff
+/// Instruction token flag: a predicate source follows the destination.
+let [<Literal>] PredicatedFlag = 0x10000000u
 
 let constantCount pixel major = if not pixel then 256 elif major = 3 then 224 else 32
 
@@ -58,6 +60,7 @@ let private register pixel major token =
         | 14 when flow -> Reg.ConstBool,16
         | 15 when flow -> Reg.Loop,1
         | 17 when pixel && sm3 -> Reg.Misc,2
+        | 19 when sm3 -> Reg.Predicate,1
         | _ -> reject "unsupported register type for this profile"
     check (index < count) "register index out of range"
     struct(file,index)
@@ -86,7 +89,8 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
             check (token = 0xffffu && pos = bytes.Length) "invalid end token or trailing data"
             limit <- pos
         else
-            check (token &&& 0xf0000000u = 0u) "unsupported predication, co-issue or reserved instruction flags"
+            let flags = token &&& 0xf0000000u
+            check (flags = 0u || (major = 3 && flags = PredicatedFlag)) "unsupported predication, co-issue or reserved instruction flags"
             let size = 4*bits 24 15 token
             check (size <= bytes.Length-pos) "invalid instruction extent"
             limit <- pos+size
@@ -104,6 +108,7 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
         // 1 = saturate, 2 = partial precision (only a hint), 4 = centroid.
         let modifier,mask = bits 20 15 token,bits 16 15 token
         check (modifier <= 3) "unsupported centroid or destination modifier"
+        check (modifier = 0 || file <> Reg.Predicate) "predicate destination cannot have a modifier"
         let saturate = modifier &&& 1 <> 0
         check (not saturate || pixel || major = 3) "saturate is not available in vs_2_0"
         check (mask <> 0) "empty write mask"
@@ -112,12 +117,13 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
         let token = this.Read()
         let struct(file,index) = register pixel major token
         let modifier = bits 24 15 token
+        let boolean = (file = Reg.ConstBool || file = Reg.Predicate)
         let valid =
             match modifier with
             | Modifier.Plain -> true
-            | Modifier.Neg -> file <> Reg.ConstBool
-            | Modifier.Abs | Modifier.AbsNeg -> major = 3 && file <> Reg.ConstBool
-            | Modifier.Not -> file = Reg.ConstBool
+            | Modifier.Neg -> not boolean
+            | Modifier.Abs | Modifier.AbsNeg -> major = 3 && not boolean
+            | Modifier.Not -> boolean
             | _ -> false
         check valid "unsupported source modifier"
         let relative =
