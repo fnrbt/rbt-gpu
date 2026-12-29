@@ -46,12 +46,13 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
         |> buffer BufferUsage.Vertex
     let layout = dev.CreateBindGroupLayout { Label="d3d9"; Entries=[| for binding,ty in [textureBinding,SampledTexture; samplerBinding,Sampler; constantBinding,UniformBuffer] ->
                                                                           { Binding=binding; Type=ty; Visibility=ShaderStage.Fragment } |] }
-    let group = dev.CreateBindGroup { Label="d3d9"; Layout=layout
-                                      Entries=[|{ Binding=textureBinding; Resource=TextureViewBinding sourceView }
-                                                { Binding=samplerBinding; Resource=SamplerBinding sampler }
-                                                { Binding=constantBinding; Resource=BufferBinding(constants,0UL,16UL) }|] }
+    let bindGroup view state =
+        dev.CreateBindGroup { Label="d3d9"; Layout=layout
+                              Entries=[|{ Binding=textureBinding; Resource=TextureViewBinding view }
+                                        { Binding=samplerBinding; Resource=SamplerBinding state }
+                                        { Binding=constantBinding; Resource=BufferBinding(constants,0UL,16UL) }|] }
 
-    let render name vsBlob psBlob =
+    let renderWith group name vsBlob psBlob =
         let shader stage blob =
             let label = sprintf "%s %s" name stage
             let kernel = decode blob |> unwrap (label + " decode")
@@ -85,6 +86,7 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
         let pixels = Array.zeroCreate<byte> (size*size*4)
         dev.ReadBuffer(readback,0UL,pixels)
         pixels
+    let render = renderWith (bindGroup sourceView sampler)
 
     let draw name vsBlob psBlob =
         let pixels: byte[] = render name vsBlob psBlob
@@ -135,3 +137,27 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
     // One register carries TEXCOORD0.xy = (u, 1) and TEXCOORD1.zw = (1, 0), which the
     // pixel shader declares in the opposite order. Every color channel comes from them.
     drawSplit "vs_3_0/ps_3_0 Wine packed varyings" "two semantics per register" D3D9Fixtures.vsWinePacked D3D9Fixtures.psWinePacked
+
+    // Opaque black and white texels at u = 0.375: point minification gives black, and
+    // linear magnification a quarter of white. Each channel shows the filter of one LOD.
+    let edge, edgeView = texture RGBA8Unorm (TextureUsage.TextureBinding ||| TextureUsage.CopyDst) 2u 1u
+    dev.WriteTexture(edge,[|0uy;0uy;0uy;255uy; 255uy;255uy;255uy;255uy|],8u,2u,1u)
+    let minMag = dev.CreateSampler { AddressModeU=AddressMode.ClampToEdge; AddressModeV=AddressMode.ClampToEdge; AddressModeW=AddressMode.ClampToEdge
+                                     MinFilter=FilterMode.Nearest; MagFilter=FilterMode.Linear; MipmapFilter=FilterMode.Nearest; MaxAnisotropy=1.f; Compare=Option.None }
+    let filtered = renderWith (bindGroup edgeView minMag)
+    let minified, magnified = 0uy, 64uy
+    let drawFiltered name left right psBlob =
+        let pixels: byte[] = filtered name D3D9Fixtures.vs3 psBlob
+        for y = 0 to size-1 do
+            for x = 0 to size-1 do
+                let want: byte[] = if x < size/2 then left else right
+                let off = (size*y+x)*4
+                if pixels.[off..off+3] <> want then
+                    failwithf "%s at (%d,%d): expected %A, got %A" name x y want pixels.[off..off+3]
+        printfn "PASS: %s %s filter selection" dev.DeviceName name
+
+    let alternating = [|magnified; minified; magnified; minified|]
+    drawFiltered "ps_3_0 texldd" alternating alternating D3D9Fixtures.psTexldd
+    drawFiltered "ps_3_0 texldd in branches" [|minified; magnified; magnified; minified|] [|magnified; minified; minified; magnified|] D3D9Fixtures.psTexlddFlow
+    drawFiltered "ps_3_0 texldb" alternating alternating D3D9Fixtures.psTexldb
+    drawFiltered "ps_3_0 predicated texldb" alternating [|magnified; minified; magnified; 255uy|] D3D9Fixtures.psTexldbPredicated

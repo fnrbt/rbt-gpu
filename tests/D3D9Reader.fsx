@@ -576,6 +576,180 @@ let testVertexTexture () =
     equal "vertex texldl" (row 10) (sampled vertexKernel).Position
     equal "pixel texldl" (row 40) (sampled pixelKernel).Outputs[0]
 
+/// texldd and texldb, observed through point minification and linear magnification.
+let testLod () =
+    let dclS = dcl 0x10000000u (full sampler 0)
+    let s0 = all sampler 0
+    let texldd target uv dx dy = op 93 [target;uv;s0;dx;dy]
+    let texldb target uv = compare 66 2 [target;uv;s0]
+    let mag,min' = Vector4(0.25f,0.25f,0.25f,1f),Vector4(0f,0f,0f,1f)
+    /// Run one lane, or a quad. The first column of the texture is black, the others white.
+    let sampled width height bytes (inputs:Vector4 list) =
+        let data =
+            [|for _ in 1..height do for x in 0..width-1 do yield! (if x = 0 then [|0f;0f;0f;1f|] else [|1f;1f;1f;1f|])|]
+            |> Array.collect BitConverter.GetBytes
+        let image = { Width=width; Height=height; Format=Rbt.Gpu.Device.TextureFormat.RGBA32Float; Data=data }
+        let clamp,nearest = Rbt.Gpu.Device.AddressMode.ClampToEdge,Rbt.Gpu.Device.FilterMode.Nearest
+        let filter : Rbt.Gpu.Device.SamplerDescriptor =
+            { AddressModeU=clamp; AddressModeV=clamp; AddressModeW=clamp
+              MagFilter=Rbt.Gpu.Device.FilterMode.Linear; MinFilter=nearest; MipmapFilter=nearest; MaxAnisotropy=1f; Compare=Option.None }
+        let bindings = Bindings()
+        bindings[struct(0,8)] <- Texture(image,Option.None)
+        bindings[struct(0,136)] <- Filter filter
+        let shader = Shader.compile (load bytes)
+        let lanes =
+            [|for value in inputs do
+                let l = Lane shader
+                l.Inputs[0] <- value
+                yield l|]
+        run shader bindings Unchecked.defaultof<Slice> lanes
+        [for l in lanes -> l.Outputs[0]]
+    let rejectFor reason what bytes =
+        match (try decodeBytes bytes with e -> failwithf "%s escaped decodeBytes: %O" what e) with
+        | Error message when message.Contains(reason:string) -> ()
+        | Error message -> failwithf "%s: expected '%s'; got '%s'" what reason message
+        | Ok _ -> failwithf "%s: expected rejection" what
+
+    // --- texldd; v0 is (du/dx, dv/dx, du/dy, dv/dy) on an 8x2 texture ---
+    let uv8 = def 0 [0.09375f;0.5f;0f;0f]
+    let supplied = ps [dclS;uv8;texldd r0 c0 v0 (src input 0 "zwzw");finish]
+    for what,(a,b,c,d),expected in
+        ["zero",(0f,0f,0f,0f),mag
+         "underflow",(1e-30f,0f,0f,1e-30f),mag
+         "one texel",(0.125f,0f,0f,0f),mag
+         "du/dx uses width",(0.2f,0f,0f,0f),min'
+         "dv/dx uses height",(0f,0.4f,0f,0f),mag
+         "du/dy uses width",(0f,0f,0.2f,0f),min'
+         "dv/dy uses height",(0f,0f,0f,0.4f),mag
+         "tall dv/dx",(0f,0.6f,0f,0f),min'
+         "tall dv/dy",(0f,0f,0f,0.6f),min'
+         "negative",(-0.2f,0f,0f,0f),min'
+         "length along x",(0.1f,0.4f,0f,0f),min'
+         "length along y",(0f,0f,-0.1f,0.4f),min'
+         "axes are not added",(0.1f,0f,0f,0.4f),mag] do
+        equal ("texldd " + what) [expected] (sampled 8 2 supplied [Vector4(a,b,c,d)])
+
+    // v0 = (v, u, 0, du) needs a different swizzle for each operand.
+    let packed = Vector4(0.5f,0.09375f,0f,0.2f)
+    let check what expected body = equal what [expected] (sampled 8 2 (ps ([dclS;def 0 [0f;0f;0f;0f]] @ body @ [finish])) [packed])
+    let uv,du,dv = src input 0 "yxzz",src input 0 "wzzz",src input 0 "zwzz"
+    check "swizzled du" min' [texldd r0 uv du c0]
+    check "swizzled dv" mag [texldd r0 uv dv c0]
+    check "modified gradient" min' [texldd r0 uv c0 (neg du)]
+    check "aliased texldd" min' [mov r0 v0;texldd r0 (src temp 0 "yxzz") (src temp 0 "wzzz") (src temp 0 "zzzz")]
+    check "masked texldd" (Vector4(0f,0.09375f,0f,0.2f)) [mov r0 v0;texldd (dst temp 0 "xz") uv du c0]
+    check "texldd result swizzle" (Vector4(1f,0f,0f,0f)) [op 93 [r0;uv;src sampler 0 "wzyx";du;c0]]
+    check "predicated texldd" (Vector4(0.5f,0f,0f,1f)) [mov r0 v0;setp 4 p0 v0 (src input 0 "xxxx");when' p0s (texldd r0 uv du c0)]
+    check "only xy of a gradient" min' [mov (dst temp 1 "xy") du;texldd r0 uv (all temp 1) c0]
+
+    // Neighbouring pixels take different branches: v0 = (u, v, z, 0).
+    let gradients = [uv8;def 1 [0.2f;0f;0.5f;0f];defi 0 2]
+    let big,zero = all constant 1,src constant 1 "yyyy"
+    let small = ifc 4 (src input 0 "zzzz") (src constant 1 "zzzz")
+    let divergent = [for z in [0f;1f;1f;0f] -> Vector4(0.09375f,0.5f,z,0f)]
+    let target = 0xa0e41000u
+    let call,label,ret = op 25 [target],op 30 [target],op 28 []
+    let callnz = op 26 [target;p0at "xxxx"]
+    let setLeft = setp 4 (dst 19u 0 "x") (src input 0 "zzzz") (src constant 1 "zzzz")
+    let start = texldd r0 v0 zero zero
+    for what,body in
+        ["if/else",[small;texldd r0 v0 big zero;elseOp;texldd r0 v0 zero zero;endif;finish]
+         "rep",[start;rep 0;small;texldd r0 v0 zero big;breakOp;endif;endrep;finish]
+         "callnz",[start;setLeft;callnz;finish;ret;label;texldd r0 v0 big zero;ret]] do
+        equal ("texldd in divergent " + what) [min';mag;mag;min'] (sampled 8 2 (ps (dclS::gradients @ body)) divergent)
+
+    // --- texldb; v0 = (u, v, _, bias) ---
+    let implicit = ps [dclS;texldb r0 v0;finish]
+    /// A quad with the given (u,v) steps along x and y.
+    let quad (u,v) (ux,vx) (uy,vy) bias =
+        [for i in 0..3 ->
+            let x,y = float32 (i &&& 1),float32 (i >>> 1)
+            Vector4(u+ux*x+uy*y,v+vx*x+vy*y,0f,bias)]
+    for what,step,bias,expected in
+        ["bias -6",0.125f,-6f,mag
+         "bias 6",0.125f,6f,min'
+         "no bias",0.125f,0f,mag
+         "below the threshold",0.125f,2.9f,mag
+         "above the threshold",0.125f,3.1f,min'
+         "minified without bias",4f,0f,min'
+         "minified, bias -6",4f,-6f,mag
+         "zero, bias 15",0f,15f,mag] do
+        for axis,dx,dy in ["x",(0f,step),(0f,0f);"y",(0f,0f),(0f,step)] do
+            equal (sprintf "texldb %s along %s" what axis) (List.replicate 4 expected)
+                (sampled 2 1 implicit (quad (0.375f,0f) dx dy bias))
+    // u stays in the right half of the black column, where only point filtering is black.
+    let u,v = (0.05f,0f),(0f,0.2f) // 0.4 texel each
+    let none = (0f,0f)
+    for what,dx,dy,bias,minified in
+        ["u uses width",u,none,1.5f,true
+         "u uses width along y",none,u,1.5f,true
+         "u below the threshold",u,none,1.2f,false
+         "v uses height",v,none,1.2f,false
+         "length of a gradient",(0.05f,0.2f),none,1f,true
+         "axes are not added",u,v,1f,false] do
+        let black = sampled 8 2 implicit (quad (0.065f,0.5f) dx dy bias) |> List.map (fun x -> x.X = 0f)
+        equal ("texldb " + what) (List.replicate 4 minified) black
+
+    let steep = quad (0.375f,0f) (0f,0.125f) none 6f
+    let biased what expected body inputs = equal what expected (sampled 2 1 (ps (dclS::def 0 [0.5f;0.5f;0.5f;0.5f]::body)) inputs)
+    let all4 = List.replicate 4 min'
+    biased "swizzled texldb" all4 [texldb r0 (src input 0 "zyxx");finish] (steep |> List.map (fun x -> Vector4(6f,x.Y,x.X,-6f)))
+    biased "aliased texldb" all4 [mov r0 v0;texldb r0 r0s;finish] steep
+    biased "masked texldb" (steep |> List.map (fun x -> Vector4(x.X,x.Y,0f,1f))) [mov r0 v0;texldb (dst temp 0 "zw") v0;finish] steep
+    biased "texldb in an unconditional call" all4 [call;finish;ret;label;texldb r0 v0;ret] steep
+    // Lanes with a false predicate still take part in the derivatives of the others.
+    let alternating = steep |> List.mapi (fun i x -> Vector4(x.X,x.Y,float32 (i &&& 1),x.W))
+    biased "predicated texldb" [min';Vector4 0.5f;min';Vector4 0.5f]
+        [mov r0 c0;setp 4 (dst 19u 0 "x") (src input 0 "zzzz") c0;when' (p0at "xxxx") (texldb r0 v0);finish] alternating
+
+    // --- rejections ---
+    let shader body = ps (dclS::gradients @ body @ [finish])
+    for what,body in
+        ["if",[small;texldb r0 v0;endif]
+         "else",[small;elseOp;texldb r0 v0;endif]
+         "rep",[rep 0;texldb r0 v0;endrep]
+         "loop",[op 27 [all 15u 0;all constInt 0];texldb r0 v0;op 29 []]] do
+        rejectFor "uniform control flow" ("texldb in " + what) (shader (start::body))
+    let called body = ps (dclS::gradients @ [start;setLeft] @ body @ [finish;ret;label;texldb r0 v0;ret])
+    load (called [call]) |> ignore
+    rejectFor "uniform control flow" "texldb in callnz" (called [callnz])
+    rejectFor "uniform control flow" "texldb in a call from if" (called [small;call;endif])
+
+    let bad reason what instruction = rejectFor reason what (shader [mov (dst temp 1 "x") v0;mov (dst temp 2 "xyz") v0;mov (dst temp 3 "y") v0;instruction])
+    let r1,r2,r3 = all temp 1,all temp 2,all temp 3
+    for control in [1;2;3;4;0x80] do bad "controls" (sprintf "texldd control %x" control) (compare 93 control [r0;v0;s0;v0;v0])
+    for control in [3;4;6;0x12;0x82] do bad "controls" (sprintf "texld control %x" control) (compare 66 control [r0;v0;s0])
+    bad "controls" "texldl control 2" (compare 95 2 [r0;v0;s0])
+    for name,instruction in ["texldd",texldd r0 v0 v0 v0;"texldb",texldb r0 v0] do
+        for flags in [0x20000000u;0x40000000u;0x80000000u] do
+            bad "instruction flags" (sprintf "%s flags %08x" name flags) ((List.head instruction ||| flags)::List.tail instruction)
+        bad "truncated instruction operand" (name + " missing operand") ((List.head instruction - 0x01000000u)::List.take (List.length instruction-2) (List.tail instruction))
+        bad "trailing instruction words" (name + " extra operand") ((List.head instruction + 0x01000000u)::List.tail instruction @ [v0])
+    let unwritten = "undeclared or unwritten"
+    for what,coordinate in ["y",r1;"x",r3] do
+        bad unwritten ("texldd without coordinate " + what) (texldd r0 coordinate v0 v0)
+        bad unwritten ("texldb without coordinate " + what) (texldb r0 coordinate)
+        bad unwritten ("texldd without dx " + what) (texldd r0 v0 coordinate v0)
+        bad unwritten ("texldd without dy " + what) (texldd r0 v0 v0 coordinate)
+    bad unwritten "texldb without bias" (texldb r0 r2)
+    bad "not readable" "sampler as gradient" (texldd r0 v0 s0 v0)
+    for what,operand in ["undeclared",all sampler 1;"negated",neg s0;"temp",r2] do
+        bad "expected declared sampler" ("texldd sampler: " + what) (op 93 [r0;v0;operand;v0;v0])
+        bad "expected declared sampler" ("texldb sampler: " + what) (compare 66 2 [r0;v0;operand])
+
+    let t0 = all address 0
+    let sm2 instruction = program ps20 [dcl 0u (full address 0);dclS;instruction;finish]
+    load (sm2 (op 66 [r0;t0;s0])) |> ignore
+    rejectFor "controls" "ps_2_0 texldb" (sm2 (texldb r0 t0))
+    rejectFor "opcode 93" "ps_2_0 texldd" (sm2 (texldd r0 t0 t0 t0))
+    let vertexSample instruction = vs [dclS;instruction;mov (full output 0) r0s]
+    rejectFor "opcode 66" "vs_3_0 texldb" (vertexSample (texldb r0 v0))
+    rejectFor "opcode 93" "vs_3_0 texldd" (vertexSample (texldd r0 v0 v0 v0))
+
+    let good = shader [texldb r0 v0;texldd (dst temp 0 "x") v0 v0 v0]
+    load good |> ignore
+    for n in 0..good.Length-1 do reject (sprintf "texldb and texldd, truncated to %d" n) (Array.take n good)
+
 /// Several semantics in disjoint components of one vs_3_0 output or ps_3_0 input register.
 let testPacked () =
     let tex index = 5u ||| (uint32 (index:int) <<< 16)
@@ -775,6 +949,7 @@ testPredicate()
 testCalls()
 testRelative()
 testVertexTexture()
+testLod()
 testPacked()
 testMalformed()
 testDamage()

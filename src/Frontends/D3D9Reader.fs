@@ -285,23 +285,47 @@ let private lower (bytes:byte[]) : Kernel =
         check added "duplicate constant definition"
 
     // --- textures ---
-    let sample opcode control =
-        check (control = 0 || (control = 1 && opcode = 66)) "texture LOD bias is not expressible in the IR"
+    /// Isotropic LOD for the (u,v) gradients along x and y, from the base level size.
+    let gradientLod texture (ux,vx) (uy,vy) =
+        let level = e.Value(I32,fun v -> Instr.Const(v,Scalar I32,CI32 0))
+        let size = e.Value(I32,fun v -> Instr.TextureSize(v,Vec(I32,2),texture,level.Id))
+        let extent i = e.Convert(F32,UnOp.IToF,e.Value(I32,fun v -> Instr.Extract(v,Scalar I32,size.Id,i)))
+        let width,height = extent 0,extent 1
+        let squared (u:Value) (v:Value) =
+            let x,y = e.Mul(u,width),e.Mul(v,height)
+            e.Add(e.Mul(x,x),e.Mul(y,y))
+        let rho2 = e.Bin(BinOp.Max,squared ux vx,squared uy vy)
+        // The smallest normal number stands in for zero (and NaN). Its LOD is -63,
+        // so every legal bias still leaves it magnified.
+        let least = e.Float 1.17549435e-38f
+        e.Mul(e.Float 0.5f,e.Un(UnOp.Log2,e.Select(e.Ge(rho2,least),rho2,least)))
+    /// texld, texldp (control 1), texldb (control 2), texldd (93) and texldl (95).
+    let sample depth opcode control =
+        check (control = 0 || (opcode = 66 && (control = 1 || (control = 2 && sm3)))) "unsupported texture instruction controls"
+        check (control <> 2 || depth = 0) "texldb requires uniform control flow"
         let d = dest()
         check (d.File <> Reg.Address) "invalid texture destination"
         let coord,sampler = source(),source()
         check (sampler.File = Reg.Sampler && sampler.Modifier = Modifier.Plain && samplers.Contains sampler.Index) "expected declared sampler"
         let x,y = read coord 0,read coord 1
         let uv =
-            if control = 0 then e.Compose [x;y] else
+            if control <> 1 then e.Compose [x;y] else
             let w = read coord 3
             e.Compose [e.Bin(BinOp.Div,x,w);e.Bin(BinOp.Div,y,w)]
         let texture,state = textureOf sampler.Index,samplerOf sampler.Index
+        let atLod (lod:Value) = e.Value(F32,fun v -> Instr.SampleTextureLodWithSampler(v,float4,texture,state,uv.Id,lod.Id))
         let texel =
-            if opcode = 66 then e.Value(F32,fun v -> Instr.SampleTextureWithSampler(v,float4,texture,state,uv.Id))
-            else
-                let lod = read coord 3
-                e.Value(F32,fun v -> Instr.SampleTextureLodWithSampler(v,float4,texture,state,uv.Id,lod.Id))
+            match opcode with
+            | 93 ->
+                let dx,dy = source(),source()
+                let gradient (s:Source) = read s 0,read s 1
+                atLod (gradientLod texture (gradient dx) (gradient dy))
+            | 95 -> atLod (read coord 3)
+            | _ when control = 2 ->
+                let dx = e.Value(F32,fun v -> Instr.Dfdx(v,Scalar F32,x.Id)),e.Value(F32,fun v -> Instr.Dfdx(v,Scalar F32,y.Id))
+                let dy = e.Value(F32,fun v -> Instr.Dfdy(v,Scalar F32,x.Id)),e.Value(F32,fun v -> Instr.Dfdy(v,Scalar F32,y.Id))
+                atLod (e.Add(gradientLod texture dx dy,read coord 3))
+            | _ -> e.Value(F32,fun v -> Instr.SampleTextureWithSampler(v,float4,texture,state,uv.Id))
         assign e write d (fun i -> e.Extract(texel.Id,sampler.Channel i))
 
     // A killed pixel keeps running so that its quad can still take derivatives
@@ -475,8 +499,9 @@ let private lower (bytes:byte[]) : Kernel =
             | 96 when sm3 -> leaveIf exits (flag (source())) // breakp [!]p0.c
             | 94 when sm3 -> setp control
             | 65 when pixel -> texkill()
-            | 66 when pixel -> sample opcode control
-            | 95 when sm3 -> sample opcode control
+            | 66 when pixel -> sample depth opcode control
+            | 93 when pixel && sm3 -> sample depth opcode control
+            | 95 when sm3 -> sample depth opcode control
             | _ -> alu opcode
             cursor.Done()
         stop

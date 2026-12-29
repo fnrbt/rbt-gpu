@@ -87,6 +87,102 @@ let psPredicated =
         0x13000001u; 0x80080800u; 0xb0551000u; 0xa0550001u              // (p0.y) mov oC0.w, c1.y
         0x0000ffffu |]
 
+// The texldd and texldb shaders are hand-assembled too. They sample a 2x1 texture at
+// u = 0.375 and pack one LOD per channel, through the red channel of s0. Gradients
+// are chosen so that swapping width and height, or replacing the length of a
+// gradient by its larger component, changes a channel.
+
+/// ps_3_0, with c0.zz = (0, 0) and c1 = (0.9, 0, 0.45, 0). Larger gradient in texels:
+/// 0, 1.8, 0.9 and length(0.9, 0.9).
+let psTexldd =
+    tokens [|
+        0xffff0300u
+        0x0200001fu; 0x90000000u; 0xa00f0800u                           // dcl_2d s0
+        0x05000051u; 0xa00f0000u                                        // def c0, 0.375, 0.5, 0, 0
+        0x3ec00000u; 0x3f000000u; 0x00000000u; 0x00000000u
+        0x05000051u; 0xa00f0001u                                        // def c1, 0.9, 0, 0.45, 0
+        0x3f666666u; 0x00000000u; 0x3ee66666u; 0x00000000u
+        0x0500005du; 0x80010000u; 0xa0e40000u; 0xa0000800u; 0xa0aa0000u; 0xa0aa0000u // texldd r0.x, c0, s0.x, c0.z, c0.z
+        0x0500005du; 0x80020000u; 0xa0e40000u; 0xa0000800u; 0xa0e40001u; 0xa0aa0000u // texldd r0.y, c0, s0.x, c1, c0.z
+        0x0500005du; 0x80040000u; 0xa0e40000u; 0xa0000800u; 0xa0aa0000u; 0xa0e10001u // texldd r0.z, c0, s0.x, c0.z, c1.yxzw
+        0x0500005du; 0x80080000u; 0xa0e40000u; 0xa0000800u; 0xa0020001u; 0xa0aa0000u // texldd r0.w, c0, s0.x, c1.zxxx, c0.z
+        0x02000001u; 0x800f0800u; 0x80e40000u                           // mov oC0, r0
+        0x0000ffffu |]
+
+/// The same constants in dynamic control flow. Larger gradient in texels:
+/// left 1.8, 0.9, 0.9 (on both axes) and length(0.9, 0.9); right 0.9, 1.8, 1.8 and 0.
+let psTexlddFlow =
+    tokens [|
+        0xffff0300u
+        0x0200001fu; 0x80000005u; 0x900f0000u                           // dcl_texcoord v0
+        0x0200001fu; 0x90000000u; 0xa00f0800u                           // dcl_2d s0
+        0x05000051u; 0xa00f0000u                                        // def c0, 0.375, 0.5, 0, 0
+        0x3ec00000u; 0x3f000000u; 0x00000000u; 0x00000000u
+        0x05000051u; 0xa00f0001u                                        // def c1, 0.9, 0, 0.45, 0
+        0x3f666666u; 0x00000000u; 0x3ee66666u; 0x00000000u
+        0x02040029u; 0x90000000u; 0xa0550000u                           // if_lt v0.x, c0.y
+        0x0500005du; 0x80010000u; 0xa0e40000u; 0xa0000800u; 0xa0aa0000u; 0xa0e40001u // texldd r0.x, c0, s0.x, c0.z, c1
+        0x0500005du; 0x80020000u; 0xa0e40000u; 0xa0000800u; 0xa0e10001u; 0xa0aa0000u // texldd r0.y, c0, s0.x, c1.yxzw, c0.z
+        0x0500005du; 0x80040000u; 0xa0e40000u; 0xa0000800u; 0xa0560001u; 0xa0e10001u // texldd r0.z, c0, s0.x, c1.zyyy, c1.yxzw
+        0x0500005du; 0x80080000u; 0xa0e40000u; 0xa0000800u; 0xa0aa0000u; 0xa0020001u // texldd r0.w, c0, s0.x, c0.z, c1.zxxx
+        0x0000002au                                                     // else
+        0x0500005du; 0x80010000u; 0xa0e40000u; 0xa0000800u; 0xa0560001u; 0xa0aa0000u // texldd r0.x, c0, s0.x, c1.zyyy, c0.z
+        0x0500005du; 0x80020000u; 0xa0e40000u; 0xa0000800u; 0xa0e10001u; 0xa0e40001u // texldd r0.y, c0, s0.x, c1.yxzw, c1
+        0x0500005du; 0x80040000u; 0xa0e40000u; 0xa0000800u; 0xa1e40001u; 0xa0aa0000u // texldd r0.z, c0, s0.x, -c1, c0.z
+        0x0500005du; 0x80080000u; 0xa0e40000u; 0xa0000800u; 0xa0aa0000u; 0xa0aa0000u // texldd r0.w, c0, s0.x, c0.z, c0.z
+        0x0000002bu                                                     // endif
+        0x02000001u; 0x800f0800u; 0x80e40000u                           // mov oC0, r0
+        0x0000ffffu |]
+
+/// On a 16 pixel quad v = 2*v0.y moves 0.125 texel per pixel, which is LOD -3 before
+/// the biases -6, 6, 2.5 and 4.
+let psTexldb =
+    tokens [|
+        0xffff0300u
+        0x0200001fu; 0x80000005u; 0x900f0000u                           // dcl_texcoord v0
+        0x0200001fu; 0x90000000u; 0xa00f0800u                           // dcl_2d s0
+        0x05000051u; 0xa00f0000u                                        // def c0, 0.375, 0, -6, 6
+        0x3ec00000u; 0x00000000u; 0xc0c00000u; 0x40c00000u
+        0x05000051u; 0xa00f0001u                                        // def c1, 0.375, 0, 2.5, 4
+        0x3ec00000u; 0x00000000u; 0x40200000u; 0x40800000u
+        0x02000001u; 0x800f0001u; 0xa0e40000u                           // mov r1, c0
+        0x02000001u; 0x800f0002u; 0xa0e40001u                           // mov r2, c1
+        0x03000002u; 0x80020001u; 0x90550000u; 0x90550000u              // add r1.y, v0.y, v0.y
+        0x03000002u; 0x80020002u; 0x90550000u; 0x90550000u              // add r2.y, v0.y, v0.y
+        0x03020042u; 0x80010000u; 0x80a40001u; 0xa0000800u              // texldb r0.x, r1.xyzz, s0.x
+        0x03020042u; 0x80020000u; 0x80e40001u; 0xa0000800u              // texldb r0.y, r1, s0.x
+        0x03020042u; 0x80040000u; 0x80a40002u; 0xa0000800u              // texldb r0.z, r2.xyzz, s0.x
+        0x03020042u; 0x80080000u; 0x80e40002u; 0xa0000800u              // texldb r0.w, r2, s0.x
+        0x02000001u; 0x800f0800u; 0x80e40000u                           // mov oC0, r0
+        0x0000ffffu |]
+
+/// Red: no gradient with bias 15. Green: v = 2*v0.x with bias 4. Blue: 0.125 texel on
+/// each axis with bias 2.8, which adding up the axes would minify. Alpha: like green,
+/// but only written on the left half and 1 otherwise.
+let psTexldbPredicated =
+    tokens [|
+        0xffff0300u
+        0x0200001fu; 0x80000005u; 0x900f0000u                           // dcl_texcoord v0
+        0x0200001fu; 0x90000000u; 0xa00f0800u                           // dcl_2d s0
+        0x05000051u; 0xa00f0000u                                        // def c0, 0.375, 0.5, 15, 1
+        0x3ec00000u; 0x3f000000u; 0x41700000u; 0x3f800000u
+        0x05000051u; 0xa00f0001u                                        // def c1, 0.375, 0, 2.8, 4
+        0x3ec00000u; 0x00000000u; 0x40333333u; 0x40800000u
+        0x02000001u; 0x800f0001u; 0xa0e40000u                           // mov r1, c0
+        0x02000001u; 0x800f0002u; 0xa0e40001u                           // mov r2, c1
+        0x02000001u; 0x800f0003u; 0xa0e40001u                           // mov r3, c1
+        0x03000002u; 0x80020002u; 0x90000000u; 0x90000000u              // add r2.y, v0.x, v0.x
+        0x03000002u; 0x80020003u; 0x90550000u; 0x90550000u              // add r3.y, v0.y, v0.y
+        0x03000002u; 0x80020003u; 0x80550003u; 0x80550002u              // add r3.y, r3.y, r2.y
+        0x0304005eu; 0xb0011000u; 0x90000000u; 0xa0550000u              // setp_lt p0.x, v0.x, c0.y
+        0x02000001u; 0x800f0000u; 0xa0ff0000u                           // mov r0, c0.w
+        0x03020042u; 0x80010000u; 0x80a40001u; 0xa0000800u              // texldb r0.x, r1.xyzz, s0.x
+        0x03020042u; 0x80020000u; 0x80e40002u; 0xa0000800u              // texldb r0.y, r2, s0.x
+        0x03020042u; 0x80040000u; 0x80a40003u; 0xa0000800u              // texldb r0.z, r3.xyzz, s0.x
+        0x14020042u; 0x80080000u; 0xb0001000u; 0x80e40002u; 0xa0000800u // (p0.x) texldb r0.w, r2, s0.x
+        0x02000001u; 0x800f0800u; 0x80e40000u                           // mov oC0, r0
+        0x0000ffffu |]
+
 // The vsWine* and psWine* blobs are unmodified D3DXAssembleShader output of Wine 9's
 // builtin d3dx9_36.
 
