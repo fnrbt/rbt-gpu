@@ -13,9 +13,9 @@ open Rbt.Gpu.Virgl
 //
 // A resource normally lives for one call. With UploadBytes = 0 and a negative
 // UploadOffset it is instead persistent: -UploadOffset is a key, unique within
-// the worker process, naming a GPU-only 2D attachment. The first call to use a
-// key creates zeroed storage. Later calls with the same key and an otherwise
-// identical descriptor bind the same storage, until the key is released.
+// the worker process, naming a 2D texture with attachment usage. The first call
+// to use a key creates zeroed storage. Later calls with the same key and an
+// otherwise identical descriptor bind the same storage, until the key is released.
 
 /// Fills a nonempty `readback` with the pixels of resource `readbackIndex`, which
 /// must not be persistent, though the same call can copy into it from one that is.
@@ -82,6 +82,8 @@ let private maxTextureExtent = 4096u
 let private maxTextureBytes = 64u * 1024u * 1024u
 let private maxBufferBytes = 4 * 1024 * 1024
 let private maxUploadBytes = 64L * 1024L * 1024L
+let private maxDescriptors = 16
+let private maxStreamWords = 16376
 let private pageAlign (size: int) = (int64 size + 4095L) &&& ~~~4095L
 
 /// Depth attachments are GPU-only: never uploaded, downloaded or exported.
@@ -91,11 +93,34 @@ let private isDepth format = format = Pipe.FmtZ32Float || format = Pipe.FmtS8Uin
 /// sampled. Like depth, it is never uploaded, downloaded or exported.
 let private isHalfFloat format = format = Pipe.FmtR16G16B16A16Float
 
-/// Names the staging or output texture of a transport's own copy submissions.
+/// Gather `height` rows, `stride` bytes apart from `offset` on, without padding.
+let private pack (data: byte[]) offset stride row height =
+    let pixels = Array.zeroCreate<byte> (row * height)
+    for i = 0 to height - 1 do
+        Buffer.BlockCopy(data, offset + i * stride, pixels, i * row, row)
+    pixels
+
+/// Names the staging or output texture of a transport's own copy submissions, which
+/// no resource can have. Staging textures that share a submission with a draw count
+/// down from here, skipping the IDs of the resources in it.
 let private scratchId = 0x7FFFFFFFu
+
+/// Encodes a copy between level 0 of two textures, in `copyWordCount` words.
+let private copyWords dst dstX dstY src srcX srcY width height =
+    let cb = VirglCommandBuffer()
+    cb.ResourceCopyRegion(dst, 0u, dstX, dstY, 0u, src, 0u, srcX, srcY, 0u, width, height, 1u)
+    cb.ToArray()
+let private copyWordCount = 14
+
+/// A cached texture that can be evicted. Release goes through the transport that
+/// owns it and returns 0 on success. Only valid while holding that owner's gate.
+type private Victim = { Bytes: int64; Release: unit -> int }
 
 /// Keys and budget for persistent textures, shared by every transport in the
 /// worker process, as the driver accounts for them per worker.
+///
+/// Lock order: a transport's own gate, then `gate`, which is only ever held for
+/// bookkeeping. Gates of other transports are only tried, never waited for.
 module private Persistent =
     let maxSlots = 64
     let maxBytes = 256L * 1024L * 1024L
@@ -104,6 +129,28 @@ module private Persistent =
     let mutable bytes = 0L
     // 64 bits wide, so that it cannot wrap back into the range of valid keys.
     let mutable lastKey = 0L
+    // By gate, the transports with textures that others may evict. The function
+    // lists those textures as of now, and requires holding the gate.
+    let private owners = Dictionary<obj, unit -> Victim[]>(HashIdentity.Reference)
+
+    let offer (ownerGate: obj) victims = lock gate (fun () -> owners.[ownerGate] <- victims)
+    let withdraw (ownerGate: obj) = lock gate (fun () -> owners.Remove ownerGate |> ignore)
+
+    /// Run `action` on the victims of all other transports that are idle, keeping
+    /// them idle meanwhile. Skips any that are active, on this thread or another.
+    let withForeignVictims (action: Victim[] -> 'T) =
+        let candidates = lock gate (fun () -> Array.ofSeq owners)
+        let entered = List<KeyValuePair<obj, unit -> Victim[]>>(candidates.Length)
+        try
+            for owner in candidates do
+                // The caller's own gate is entered too. Monitors are reentrant, so
+                // trying alone would not exclude it.
+                if not (Threading.Monitor.IsEntered(owner.Key)) && Threading.Monitor.TryEnter(owner.Key) then
+                    entered.Add owner
+            // An owner may have withdrawn since the snapshot; then it lists nothing.
+            action (entered |> Seq.collect (fun owner -> owner.Value ()) |> Array.ofSeq)
+        finally
+            for owner in entered do Threading.Monitor.Exit(owner.Key)
 
     let nextKey () =
         let key = Threading.Interlocked.Increment(&lastKey)
@@ -115,18 +162,28 @@ module private Persistent =
             slots <- slots - 1
             bytes <- bytes - size)
 
-    /// Reserve budget and a key for every size, or for none of them.
-    let allocate (sizes: int64[]) =
+    /// Whether `sizes` would fit once the given slots and bytes were freed.
+    let fits (sizes: int64[]) freedSlots freedBytes =
         let total = Array.sum sizes
         lock gate (fun () ->
-            if slots + sizes.Length > maxSlots || bytes + total > maxBytes then
-                invalidOp "Gpu/1 persistent textures exceed 64 slots or 256 MiB"
-            slots <- slots + sizes.Length
-            bytes <- bytes + total)
-        try sizes |> Array.map (fun _ -> nextKey ())
-        with _ ->
-            Array.iter free sizes
-            reraise ()
+            slots - freedSlots + sizes.Length <= maxSlots && bytes - freedBytes + total <= maxBytes)
+
+    /// Reserve budget and a key for every size, or for none of them if they don't fit.
+    let tryAllocate (sizes: int64[]) =
+        let total = Array.sum sizes
+        let reserved =
+            lock gate (fun () ->
+                let fits = slots + sizes.Length <= maxSlots && bytes + total <= maxBytes
+                if fits then
+                    slots <- slots + sizes.Length
+                    bytes <- bytes + total
+                fits)
+        if not reserved then Option.None
+        else
+            try Some (sizes |> Array.map (fun _ -> nextKey ()))
+            with _ ->
+                Array.iter free sizes
+                reraise ()
 
 /// Whether the driver holds storage for a persistent key. A failed first use
 /// leaves that unknown.
@@ -142,11 +199,22 @@ type private Resource = {
     Size: int
     // CPU contents; empty if there are none. When present they are current.
     mutable Data: byte[]
-    // The rest is for image mode only. Key is zero until first use as an
-    // attachment. With a key and no Data, the contents are only on the GPU.
+    // The rest is for image mode only. Key is zero without persistent storage.
+    // With a key and no Data, the contents are only on the GPU. With both, the
+    // storage is a cache of Data that can be released at any time.
     mutable Key: int
     mutable Storage: StorageState
     mutable Image: ImageState
+    /// Left, top, right and bottom of the texels in which a cache may differ
+    /// from Data; all zero if there are none. Meaningless without both.
+    mutable Dirty: struct (uint32 * uint32 * uint32 * uint32)
+    /// A failed write left GPU-only contents undefined.
+    mutable Undefined: bool
+    /// The transport's clock at the last submission using this.
+    mutable LastUse: int64
+    /// Destruction was attempted, so other transports must not evict this: the
+    /// owner's capability may be gone, even if the release failed.
+    mutable Withdrawn: bool
 }
 
 /// One resource of one submission.
@@ -159,7 +227,18 @@ type private Bound = {
 
 let private createResource desc format size =
     { Desc = desc; Format = format; Size = size; Data = Array.empty
-      Key = 0; Storage = StorageState.Absent; Image = ImageState.NotRendered }
+      Key = 0; Storage = StorageState.Absent; Image = ImageState.NotRendered
+      Dirty = struct (0u, 0u, 0u, 0u); Undefined = false; LastUse = 0L; Withdrawn = false }
+
+/// Whether GPU copies support the texture: 8-bit color with render target usage.
+let private isCopyable (d: VirglResourceDesc) =
+    d.Target = Pipe.Texture2D && not (isDepth d.Format) && not (isHalfFloat d.Format) &&
+    d.Bind &&& Pipe.BindRenderTarget <> 0u
+
+/// Whether a region is nonempty and inside the texture.
+let private containsRegion (d: VirglResourceDesc) x y width height =
+    width > 0u && height > 0u &&
+    x <= d.Width && width <= d.Width - x && y <= d.Height && height <= d.Height - y
 
 /// A capability-backed VirGL device transport for RBT-OS Gpu/1. Color is
 /// preserved across calls. Depth must be cleared on first use in each call:
@@ -172,6 +251,18 @@ let private createResource desc format size =
 /// can render to several targets in turn, or to two at once. Downloading from a rendered 8-bit color
 /// texture copies just that region on the GPU and reads the copy back. It keeps no
 /// CPU pixels and changes neither the texture nor whether it can be exported.
+///
+/// Uploaded textures that are only sampled keep their CPU pixels and are cached in
+/// persistent storage, so that later calls upload just what was written since. The
+/// least recently used are released when the budget runs out. If the rest are all in
+/// use, a sampled texture is uploaded for a single call instead.
+///
+/// All transports in the process share the budget. To make room for an attachment, one
+/// can also evict cached textures of others that are idle, calling their `release` on its
+/// own thread. So attempt to destroy every texture before invalidating the capability.
+///
+/// Blits that copy pixels exactly, and equivalent region copies, work between
+/// 8-bit render target textures. The destination counts as rendered.
 /// ExportImage copies its color into a new image that later work cannot change.
 /// RGBA16Float textures require image mode and render target usage. They have no
 /// CPU transfers or export: draw them into an 8-bit target instead.
@@ -179,6 +270,13 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
     let resources = Dictionary<uint32, Resource>()
     let objects = Dictionary<uint32, uint32[]>()
     let mutable fence = 0UL
+    // Every texture with both a key and CPU contents, so never more than there are
+    // slots. These can be evicted, by other transports only while they hold `ownerGate`.
+    let cached = Dictionary<uint32, Resource>()
+    // Held throughout every operation that depends on keys or cached textures.
+    let ownerGate = obj ()
+    // Counts image-mode submissions, including failed ones.
+    let mutable clock = 0L
 
     let storage (r: Resource) =
         if r.Data.Length = 0 then r.Data <- Array.zeroCreate r.Size
@@ -198,7 +296,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
             descriptors.[pos] <- b.Id
             descriptors.[pos+1] <- d.Target
             descriptors.[pos+2] <- b.Resource.Format
-            descriptors.[pos+3] <- d.Bind
+            // The driver only creates, and zeroes, persistent color storage as a render
+            // target. Whether a texture may be rendered to still depends on d.Bind.
+            descriptors.[pos+3] <- if b.Persistent && not (isDepth d.Format) then d.Bind ||| Pipe.BindRenderTarget else d.Bind
             descriptors.[pos+4] <- d.Width
             descriptors.[pos+5] <- d.Height
             descriptors.[pos+6] <- uint32 b.Resource.Size
@@ -214,17 +314,20 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
             if b.Persistent then b.Resource.Storage <- StorageState.Present
         status
 
-    /// Copy tightly packed pixels into a persistent texture. The protocol has
-    /// no direct upload to one, so go through a texture that lasts one call.
+    /// A texture that lasts one call and carries tightly packed pixels for `r`. The
+    /// protocol has no direct upload to a persistent texture, only copies from these.
+    let staging id (r: Resource) width height (pixels: byte[]) =
+        { Id = id
+          Resource = createResource { r.Desc with Bind = Pipe.BindSamplerView; Width = width; Height = height } r.Format pixels.Length
+          Persistent = false
+          Upload = pixels }
+
+    /// Copy tightly packed pixels into a persistent texture, in its own submission.
     let copyInto id (r: Resource) x y width height (pixels: byte[]) =
-        let staging =
-            createResource { r.Desc with Bind = Pipe.BindSamplerView; Width = width; Height = height } r.Format pixels.Length
-        let cb = VirglCommandBuffer()
-        cb.ResourceCopyRegion(id, 0u, x, y, 0u, scratchId, 0u, 0u, 0u, 0u, width, height, 1u)
         let bindings =
             [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty }
-               { Id = scratchId; Resource = staging; Persistent = false; Upload = pixels } |]
-        send bindings (cb.ToArray()) (-1) Array.empty |> ignore
+               staging scratchId r width height pixels |]
+        send bindings (copyWords id x y scratchId 0u 0u width height) (-1) Array.empty |> ignore
 
     /// Copy a nonempty region of a persistent 8-bit color texture into a texture
     /// that lasts one call, and select that as the output. Fills `readback` with
@@ -232,12 +335,113 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
     let copyOut id (r: Resource) x y width height (readback: byte[]) =
         let output =
             createResource { r.Desc with Bind = Pipe.BindRenderTarget; Width = width; Height = height } r.Format (int (width * height * 4u))
-        let cb = VirglCommandBuffer()
-        cb.ResourceCopyRegion(scratchId, 0u, 0u, 0u, 0u, id, 0u, x, y, 0u, width, height, 1u)
         let bindings =
             [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty }
                { Id = scratchId; Resource = output; Persistent = false; Upload = Array.empty } |]
-        send bindings (cb.ToArray()) 1 readback
+        send bindings (copyWords scratchId 0u 0u id x y width height) 1 readback
+
+    let markAllDirty (r: Resource) = r.Dirty <- struct (0u, 0u, r.Desc.Width, r.Desc.Height)
+
+    /// The tightly packed pixels of a nonempty dirty rectangle.
+    let dirtyPixels (r: Resource) =
+        let struct (left, top, right, bottom) = r.Dirty
+        let width, height = right - left, bottom - top
+        if width = r.Desc.Width && height = r.Desc.Height then r.Data
+        else pack r.Data (int ((top * r.Desc.Width + left) * 4u)) (int r.Desc.Width * 4) (int width * 4) (int height)
+
+    /// Call whenever a texture stops being evictable by other transports.
+    let withdrawIfEmpty () =
+        if cached.Values |> Seq.forall (fun r -> r.Withdrawn) then Persistent.withdraw ownerGate
+
+    /// Release the texture's storage, key and budget. Returns 0, or the driver's
+    /// status on failure, which leaves all of them in place for a retry.
+    let tryRelease id (r: Resource) =
+        // Don't rely on the storage again, even if this fails.
+        markAllDirty r
+        let status = if r.Storage = StorageState.Absent then 0 else release (uint32 r.Key)
+        // The driver may never have created storage whose first use failed;
+        // -3 (RENDER_ERR_BAD_HANDLE) then is success.
+        if status = 0 || (r.Storage = StorageState.Unknown && status = -3) then
+            Persistent.free (pageAlign r.Size)
+            r.Key <- 0
+            r.Storage <- StorageState.Absent
+            if cached.Remove id then withdrawIfEmpty ()
+            0
+        else status
+
+    /// The cached textures `evictable` allows, least recently used first.
+    let victims (evictable: uint32 -> Resource -> bool) =
+        cached
+        |> Seq.filter (fun entry -> evictable entry.Key entry.Value)
+        |> Seq.sortBy (fun entry -> entry.Value.LastUse)
+        |> Seq.map (fun entry ->
+            let id, r = entry.Key, entry.Value
+            { Bytes = pageAlign r.Size; Release = fun () -> tryRelease id r })
+        |> Array.ofSeq
+
+    /// What other transports may evict while holding `ownerGate`. An exception from
+    /// this transport's callback must not fail their work; the key stays allocated.
+    let foreignVictims () =
+        victims (fun _ r -> not r.Withdrawn)
+        |> Array.map (fun v -> { v with Release = fun () -> try v.Release () with _ -> -1 })
+
+    /// Allocate keys for all sizes or none, evicting in order while the remaining
+    /// victims can suffice. Also returns how many victims it tried to release.
+    let evict (sizes: int64[]) (order: Victim[]) =
+        let mutable keys = Persistent.tryAllocate sizes
+        let mutable tried = 0
+        while keys.IsNone && tried < order.Length &&
+              Persistent.fits sizes (order.Length - tried) (order.[tried ..] |> Array.sumBy (fun v -> v.Bytes)) do
+            if order.[tried].Release () = 0 then keys <- Persistent.tryAllocate sizes
+            tried <- tried + 1
+        keys, tried
+
+    /// Keys for attachments, which have no fallback. Prefers evicting textures this
+    /// submission doesn't use, first from this transport and then from idle others,
+    /// over the ones it samples, which would then need another upload.
+    let reserveAttachments (sizes: int64[]) (attachments: HashSet<uint32>) =
+        match Persistent.tryAllocate sizes with
+        | Some keys -> Some keys
+        | Option.None ->
+            let own = victims (fun _ r -> r.LastUse <> clock)
+            match evict sizes own with
+            | Some keys, _ -> Some keys
+            | Option.None, tried ->
+                Persistent.withForeignVictims (fun foreign ->
+                    let sampled = victims (fun id r -> r.LastUse = clock && not (attachments.Contains id))
+                    // Don't immediately retry releases that just failed.
+                    fst (evict sizes (Array.concat [| own.[tried ..]; foreign; sampled |])))
+
+    /// A key for a sampled texture. Optional, so only evicts this transport's own.
+    let reserveSampled size =
+        match Persistent.tryAllocate [| size |] with
+        | Some keys -> Some keys
+        | Option.None -> fst (evict [| size |] (victims (fun _ r -> r.LastUse <> clock)))
+
+    /// Give every attachment a key, and every other texture with CPU contents
+    /// one if the budget allows. Does not upload anything.
+    let makeResident (ids: List<uint32>) (attachments: HashSet<uint32>) =
+        clock <- clock + 1L
+        for id in ids do resources.[id].LastUse <- clock
+        let assign id key =
+            let r = resources.[id]
+            r.Key <- key
+            if r.Data.Length > 0 then
+                markAllDirty r
+                r.Withdrawn <- false
+                cached.[id] <- r
+                Persistent.offer ownerGate foreignVictims
+        let fresh = attachments |> Seq.filter (fun id -> resources.[id].Key = 0) |> Array.ofSeq
+        if fresh.Length > 0 then
+            match reserveAttachments (fresh |> Array.map (fun id -> pageAlign resources.[id].Size)) attachments with
+            | Some keys -> Array.iter2 assign fresh keys
+            | Option.None -> invalidOp "Gpu/1 persistent textures exceed 64 slots or 256 MiB"
+        for id in ids do
+            let r = resources.[id]
+            if r.Key = 0 && r.Data.Length > 0 && r.Desc.Target = Pipe.Texture2D then
+                match reserveSampled (pageAlign r.Size) with
+                | Some keys -> assign id keys.[0]
+                | Option.None -> ()
 
     let transfer upload id level x y z width height depth stride (data: byte[]) =
         let r = resources.[id]
@@ -263,10 +467,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
             if width > 0u && height > 0u then
                 let size = row * int height
                 if upload then
-                    let pixels = Array.zeroCreate<byte> size
-                    for i = 0 to int height - 1 do
-                        Buffer.BlockCopy(data, i * int stride, pixels, i * row, row)
-                    copyInto id r x y width height pixels
+                    let undefined = r.Undefined && size <> r.Size
+                    r.Undefined <- true // Unless the copy succeeds.
+                    copyInto id r x y width height (pack data 0 (int stride) row (int height))
+                    r.Undefined <- undefined
                 // Having passed the bounds check, data of this size has no padding.
                 elif data.Length = size then copyOut id r x y width height data |> ignore
                 else
@@ -276,6 +480,11 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                         Buffer.BlockCopy(pixels, i * row, data, i * int stride, row)
         else
             let backing = storage r
+            if upload && r.Key <> 0 && width > 0u && height > 0u then
+                let struct (left, top, right, bottom) = r.Dirty
+                r.Dirty <-
+                    if right = 0u then struct (x, y, x + width, y + height)
+                    else struct (min left x, min top y, max right (x + width), max bottom (y + height))
             for i = 0 to int height - 1 do
                 let off = ((int y + i) * int d.Width + int x) * bpp
                 let pos = i * int stride
@@ -291,11 +500,13 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
         let mutable colors = Array.empty<uint32>
         let mutable depth = 0u
         let cleared = HashSet<uint32>()
-        // Textures used so far, and those whose first use was a color clear,
-        // which makes their earlier contents irrelevant.
+        // Textures used so far, and those whose first use was a color clear or a
+        // copy over all of it, which makes their earlier contents irrelevant.
         let touched = HashSet<uint32>()
         let discarded = HashSet<uint32>()
-        // Image mode only: every color and depth attachment.
+        // Color textures cleared, drawn or copied to so far.
+        let written = HashSet<uint32>()
+        // Image mode only: every color and depth attachment and copy destination.
         let attachments = HashSet<uint32>()
         // Report these violations after decoding the whole stream, so its
         // object creations and destructions still match the device's handles.
@@ -334,6 +545,23 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                     states.Add packet
                     bind handle
                     handle
+        /// Image mode only: an exact copy between regions of level 0 of two textures.
+        let copyRegion dst dstX dstY src srcX srcY width height =
+            match resources.TryGetValue dst, resources.TryGetValue src with
+            | (true, d), (true, s) when dst <> src && isCopyable d.Desc && isCopyable s.Desc && d.Desc.Format = s.Desc.Format &&
+                                        containsRegion d.Desc dstX dstY width height && containsRegion s.Desc srcX srcY width height ->
+                if not (written.Contains src) && s.Data.Length = 0 && (s.Storage <> StorageState.Present || s.Undefined) then
+                    unsupported.Add "Gpu/1 cannot copy from a texture without defined contents"
+                resource dst
+                resource src
+                // A later clear must not discard what this reads.
+                touched.Add src |> ignore
+                if touched.Add dst && width = d.Desc.Width && height = d.Desc.Height then
+                    discarded.Add dst |> ignore
+                attachments.Add dst |> ignore
+                written.Add dst |> ignore
+                stream.AddRange(copyWords dst dstX dstY src srcX srcY width height)
+            | _ -> unsupported.Add "Gpu/1 only copies exact regions between distinct 8-bit render target textures"
         for p in packets do
             let at i = words.[p.Offset + i]
             if p.Cmd = ContextCmd.CreateObject then
@@ -346,6 +574,21 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 let handle = bindState (at 1)
                 stream.Add(at 0)
                 stream.Add handle
+            elif imageMode && p.Cmd = ContextCmd.Blit then
+                let formatIs id format =
+                    match resources.TryGetValue id with
+                    | true, r -> r.Desc.Format = format
+                    | _ -> false
+                // All channels, nearest filter and no scissor; level and Z 0, depth 1;
+                // no scaling and no format conversion.
+                if at 1 = 0xFu && at 5 = 0u && at 14 = 0u && at 9 = 0u && at 18 = 0u && at 12 = 1u && at 21 = 1u &&
+                   at 10 = at 19 && at 11 = at 20 && formatIs (at 4) (at 6) && formatIs (at 13) (at 15) then
+                    copyRegion (at 4) (at 7) (at 8) (at 13) (at 16) (at 17) (at 10) (at 11)
+                else unsupported.Add "Gpu/1 only supports blits that copy pixels exactly"
+            elif imageMode && p.Cmd = ContextCmd.ResourceCopyRegion then
+                if at 2 = 0u && at 5 = 0u && at 7 = 0u && at 10 = 0u && at 13 = 1u then
+                    copyRegion (at 1) (at 3) (at 4) (at 6) (at 8) (at 9) (at 11) (at 12)
+                else unsupported.Add "Gpu/1 only copies level 0 of 2D textures"
             else
                 match p.Cmd with
                 | c when c = ContextCmd.BindShader -> bind (at 1)
@@ -369,14 +612,19 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                                 if resources.[id].Desc.Bind &&& (Pipe.BindRenderTarget ||| Pipe.BindDepthStencil) = 0u then
                                     unsupported.Add "Gpu/1 image mode requires render attachment usage"
                 | c when c = ContextCmd.Clear ->
+                    if imageMode && colors.Length = 0 then unsupported.Add "Gpu/1 clear lacks a color target"
                     if at 1 &&& Pipe.ClearDepth <> 0u then cleared.Add depth |> ignore
                     for i in 0 .. colors.Length - 1 do
-                        if at 1 &&& (Pipe.ClearColor0 <<< i) <> 0u && touched.Add colors.[i] then
-                            discarded.Add colors.[i] |> ignore
+                        if at 1 &&& (Pipe.ClearColor0 <<< i) <> 0u then
+                            written.Add colors.[i] |> ignore
+                            if touched.Add colors.[i] then discarded.Add colors.[i] |> ignore
                 | c when c = ContextCmd.DrawVbo ->
+                    if imageMode && colors.Length = 0 then unsupported.Add "Gpu/1 draw lacks a color target"
                     if not imageMode && depth <> 0u && not (cleared.Contains depth) then
                         invalidOp "Gpu/1 requires a depth clear before drawing"
-                    for id in colors do touched.Add id |> ignore
+                    for id in colors do
+                        touched.Add id |> ignore
+                        written.Add id |> ignore
                 | c when c = ContextCmd.SetVertexBuffers ->
                     for i in 3 .. 3 .. p.PayloadLen do resource (at i)
                 | c when c = ContextCmd.SetIndexBuffer -> resource (at 1)
@@ -393,50 +641,104 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                             // so views left over from another pass don't matter.
                             if Array.contains id colors || id = depth then
                                 unsupported.Add "Gpu/1 image mode cannot sample a bound attachment"
-                            elif r.Key = 0 && r.Data.Length = 0 && not (attachments.Contains id) then
+                            elif r.Desc.Bind &&& Pipe.BindSamplerView = 0u then
+                                unsupported.Add "Gpu/1 image mode requires sampler usage"
+                            elif r.Storage = StorageState.Absent && r.Data.Length = 0 && not (attachments.Contains id) then
                                 unsupported.Add "Gpu/1 image mode cannot sample a texture that was never uploaded or rendered"
                 | c when c = ContextCmd.Blit || c = ContextCmd.ResourceCopyRegion || c = ContextCmd.ResourceInlineWrite ->
                     invalidOp "Gpu/1 does not preserve arbitrary resource writes across contexts"
                 | _ -> ()
                 for i = 0 to p.PayloadLen do stream.Add(at i)
+        // Even if nothing else is left to submit.
+        if unsupported.Count > 0 then invalidOp unsupported.[0]
         if stream.Count > 0 then
-            if colors.Length = 0 || ids.Count > 16 || emitted.Count > 128 || stream.Count > 16376 then
+            // In image mode, a submission that only copies has no color attachments.
+            if (if imageMode then attachments.Count = 0 else colors.Length = 0) ||
+               ids.Count > maxDescriptors || emitted.Count > 128 || (not imageMode && stream.Count > maxStreamWords) then
                 invalidOp "Gpu/1 submission exceeds native limits or lacks a color target"
-            if unsupported.Count > 0 then invalidOp unsupported.[0]
-            let target = colors.[0] // Only used outside image mode, where it is the only one.
+            // The only color target outside image mode, and no resource at all in it.
+            let target = if imageMode then 0u else colors.[0]
+            // Check every size before allocating or uploading anything for this
+            // submission. Cached textures only count for what was written since.
+            let mutable backing = 0L
+            for id in ids do
+                let r = resources.[id]
+                if r.Desc.Target = Pipe.Buffer && r.Size > maxBufferBytes then
+                    invalidOp "Gpu/1 vertex, index or constant buffer exceeds 4 MiB"
+                if not (attachments.Contains id) then
+                    if r.Key <> 0 && r.Data.Length > 0 then
+                        let struct (left, top, right, bottom) = r.Dirty
+                        backing <- backing + pageAlign (int ((right - left) * (bottom - top) * 4u))
+                    elif r.Data.Length > 0 || id = target then
+                        backing <- backing + pageAlign r.Size
+            if backing > maxUploadBytes then invalidOp "Gpu/1 submission exceeds 64 MiB of transfers"
+            // Image mode only, as every attachment then persists between the pieces of an
+            // oversized stream. Empty if it fits. Throws if it cannot be split.
+            let segments =
+                if stream.Count > maxStreamWords then DrawBudget.split maxStreamWords (stream.ToArray())
+                else Array.empty
+            if imageMode then makeResident ids attachments
             let bindings =
                 [| for id in ids do
                        let r = resources.[id]
-                       let persistent = attachments.Contains id || isGpuOnly r
+                       let persistent = r.Key <> 0
                        let upload =
-                           if persistent || (not imageMode && id = target && discarded.Contains id) then Array.empty
+                           if persistent || (id = target && discarded.Contains id) then Array.empty
                            else r.Data
                        { Id = id; Resource = r; Persistent = persistent; Upload = upload } |]
-            // Check every size before allocating anything for this submission.
-            let mutable backing = 0L
-            for b in bindings do
-                if b.Resource.Desc.Target = Pipe.Buffer && b.Resource.Size > maxBufferBytes then
-                    invalidOp "Gpu/1 vertex, index or constant buffer exceeds 4 MiB"
-                if b.Upload.Length > 0 || (not imageMode && b.Id = target) then
-                    backing <- backing + pageAlign b.Resource.Size
-            if backing > maxUploadBytes then invalidOp "Gpu/1 submission exceeds 64 MiB of transfers"
             if imageMode then
-                let fresh =
-                    attachments |> Seq.map (fun id -> resources.[id]) |> Seq.filter (fun r -> r.Key = 0) |> Array.ofSeq
-                if fresh.Length > 0 then
-                    let keys = Persistent.allocate (fresh |> Array.map (fun r -> pageAlign r.Size))
-                    Array.iter2 (fun (r: Resource) key -> r.Key <- key) fresh keys
+                // Attachments may have evicted cached textures that this samples,
+                // which then need a full upload after all.
+                let mutable uploadBytes = bindings |> Array.sumBy (fun b -> pageAlign b.Upload.Length)
+                if uploadBytes > maxUploadBytes then invalidOp "Gpu/1 submission exceeds 64 MiB of transfers"
+                // Bring persistent copies of CPU contents up to date. Textures this only
+                // reads are refreshed at the start of the same submission while native
+                // limits allow, which an oversized stream never does. Others go first.
+                let mutable staged = Array.empty<Bound>
+                let mutable copies = Array.empty<uint32>
+                let mutable stagingId = scratchId
+                for b in bindings do
+                    let r = b.Resource
+                    if b.Persistent && r.Data.Length > 0 && not (discarded.Contains b.Id) then
+                        let struct (left, top, right, bottom) = r.Dirty
+                        if right > 0u then
+                            let width, height = right - left, bottom - top
+                            let size = pageAlign (int (width * height * 4u))
+                            if not (attachments.Contains b.Id) &&
+                               bindings.Length + staged.Length < maxDescriptors &&
+                               stream.Count + copies.Length + copyWordCount <= maxStreamWords &&
+                               uploadBytes + size <= maxUploadBytes then
+                                while ids.Contains stagingId do stagingId <- stagingId - 1u
+                                staged <- Array.append staged [| staging stagingId r width height (dirtyPixels r) |]
+                                copies <- Array.append copies (copyWords b.Id left top stagingId 0u 0u width height)
+                                stagingId <- stagingId - 1u
+                                uploadBytes <- uploadBytes + size
+                            else
+                                copyInto b.Id r left top width height (dirtyPixels r)
+                                r.Dirty <- struct (0u, 0u, 0u, 0u)
+                // If the submission fails, attachments that still have CPU contents
+                // revert to those. The contents of the others are undefined.
                 for id in attachments do
                     let r = resources.[id]
-                    // A failed submission leaves the target's contents undefined.
                     r.Image <- ImageState.NotRendered
-                    if r.Data.Length > 0 && not (discarded.Contains id) then
-                        copyInto id r 0u 0u r.Desc.Width r.Desc.Height r.Data
-                        r.Data <- Array.empty
-                send bindings (stream.ToArray()) (-1) Array.empty |> ignore
+                    if r.Data.Length > 0 then markAllDirty r else r.Undefined <- true
+                if segments.Length > 0 then
+                    // Nothing below runs unless every piece succeeds.
+                    for words in segments do send bindings words (-1) Array.empty |> ignore
+                elif staged.Length > 0 then
+                    stream.InsertRange(0, copies)
+                    send (Array.append bindings staged) (stream.ToArray()) (-1) Array.empty |> ignore
+                    // Until here a failure leaves the textures dirty. All that this only
+                    // reads are now current, whether refreshed here or before.
+                    for b in bindings do
+                        if b.Persistent && not (attachments.Contains b.Id) then
+                            b.Resource.Dirty <- struct (0u, 0u, 0u, 0u)
+                else send bindings (stream.ToArray()) (-1) Array.empty |> ignore
                 for id in attachments do
                     let r = resources.[id]
                     r.Data <- Array.empty
+                    if cached.Remove id then withdrawIfEmpty ()
+                    r.Undefined <- false
                     if not (isDepth r.Desc.Format) then r.Image <- ImageState.Ready
             else
                 send bindings (stream.ToArray()) (ids.IndexOf target) (storage resources.[target]) |> ignore
@@ -473,15 +775,16 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
         /// Rendering can continue into the texture without affecting the image.
         member _.ExportImage id =
             if not imageMode then invalidOp "Gpu/1 image export requires image mode"
-            let r =
-                match resources.TryGetValue id with
-                | true, r when isHalfFloat r.Desc.Format -> invalidOp "Gpu/1 cannot export RGBA16Float images"
-                | true, r when r.Image = ImageState.Exported -> invalidOp "Gpu/1 image was already exported"
-                | true, r when r.Image = ImageState.Ready -> r
-                | _ -> invalidOp "Gpu/1 texture has no rendered image"
-            let ticket = copyOut id r 0u 0u r.Desc.Width r.Desc.Height Array.empty
-            r.Image <- ImageState.Exported
-            ticket
+            lock ownerGate (fun () ->
+                let r =
+                    match resources.TryGetValue id with
+                    | true, r when isHalfFloat r.Desc.Format -> invalidOp "Gpu/1 cannot export RGBA16Float images"
+                    | true, r when r.Image = ImageState.Exported -> invalidOp "Gpu/1 image was already exported"
+                    | true, r when r.Image = ImageState.Ready -> r
+                    | _ -> invalidOp "Gpu/1 texture has no rendered image"
+                let ticket = copyOut id r 0u 0u r.Desc.Width r.Desc.Height Array.empty
+                r.Image <- ImageState.Exported
+                ticket)
 
     interface IVirglTransport with
         member _.DeviceName = "RBT-OS Gpu/1"
@@ -514,21 +817,21 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
             // copied, which stays on the CPU.
             resources.Add(id, createResource d format size)
         /// On failure the resource stays, and still counts against the budget,
-        /// so the caller can retry.
+        /// so the caller can retry. Either way other transports can't evict it anymore.
         member _.DestroyResource id =
-            match resources.TryGetValue id with
-            | true, r ->
-                if r.Key <> 0 then
-                    if r.Storage <> StorageState.Absent then
-                        let status = release (uint32 r.Key)
-                        // The driver may never have created storage whose first
-                        // use failed; -3 (RENDER_ERR_BAD_HANDLE) then is success.
-                        if status <> 0 && not (r.Storage = StorageState.Unknown && status = -3) then
-                            invalidOp ("Gpu/1 texture release failed (" + string status + ")")
-                    Persistent.free (pageAlign r.Size)
-                resources.Remove id |> ignore
-            | _ -> ()
-        member _.UploadResource(id, level, x, y, z, w, h, d, stride, data) = transfer true id level x y z w h d stride data
-        member _.DownloadResource(id, level, x, y, z, w, h, d, stride, data) = transfer false id level x y z w h d stride data
-        member _.Submit3d words = execute words
+            lock ownerGate (fun () ->
+                match resources.TryGetValue id with
+                | true, r ->
+                    if r.Key <> 0 then
+                        r.Withdrawn <- true
+                        withdrawIfEmpty ()
+                        let status = tryRelease id r
+                        if status <> 0 then invalidOp ("Gpu/1 texture release failed (" + string status + ")")
+                    resources.Remove id |> ignore
+                | _ -> ())
+        member _.UploadResource(id, level, x, y, z, w, h, d, stride, data) =
+            lock ownerGate (fun () -> transfer true id level x y z w h d stride data)
+        member _.DownloadResource(id, level, x, y, z, w, h, d, stride, data) =
+            lock ownerGate (fun () -> transfer false id level x y z w h d stride data)
+        member _.Submit3d words = lock ownerGate (fun () -> execute words)
         member _.WaitFence(value, _) = value <= fence

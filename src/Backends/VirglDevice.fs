@@ -133,6 +133,140 @@ and private ComputeOp =
     | CSetBindGroup of uint32 * uint64
     | CDispatch of uint32 * uint32 * uint32
 
+// --- Oversized submissions --------------------------------------------------
+
+/// Splits a render pass that exceeds a transport's command budget. Only for that
+/// case: a submission that fits needs none of this.
+module internal DrawBudget =
+    let private maxParts = 64
+
+    /// Split a stream with one pipeline and one render pass, after any clears, into
+    /// streams of at most `maxWords` words. Run in order, each in a fresh context but
+    /// with the same resources, they clear and draw exactly what the original does.
+    ///
+    /// Parts end at draws. The first is the start of the original, so it alone has the
+    /// clears. The others start with every object created and the latest state set so
+    /// far. An index buffer is bound only once an indexed draw needs it.
+    ///
+    /// Throws InvalidOperationException, before returning any part, if the stream has
+    /// anything else in it, or if a draw and its state don't fit in one part.
+    let split (maxWords: int) (words: uint32[]) : uint32[][] =
+        let fail reason = invalidOp ("Cannot split VirGL stream: " + reason)
+        let require ok reason = if not ok then fail reason
+        let packets = match decodeAndValidateStream words with Ok p -> p | Error e -> fail e
+        let size (segments: seq<ArraySegment<uint32>>) = segments |> Seq.sumBy (fun s -> s.Count)
+
+        let objects = Dictionary<uint32, int>() // handle -> object type
+        let creates = List<ArraySegment<uint32>>()
+        // The latest packet for each (replay order, stage or object type, slot).
+        let state = SortedDictionary<struct (int * int * uint32), ArraySegment<uint32>>()
+        let mutable index = ArraySegment<uint32>.Empty
+        // Everything since the last draw, except index buffers.
+        let pending = List<ArraySegment<uint32>>()
+        let parts = List<List<uint32>>()
+        // Offset of the index buffer packet in effect in the last part.
+        let mutable boundIndex = -1
+
+        for p in packets do
+            let cmd = p.Cmd
+            let packet = ArraySegment<uint32>(words, p.Offset, p.PayloadLen + 1)
+            let at i = words.[p.Offset + i]
+            let isObject kind handle =
+                match objects.TryGetValue handle with
+                | true, k -> k = kind
+                | _ -> false
+            let set order stage slot =
+                pending.Add packet
+                state.[struct (order, stage, slot)] <- packet
+            /// Set state that can be repeated but not changed.
+            let setFixed order stage name =
+                match state.TryGetValue(struct (order, stage, 0u)) with
+                | true, old when not (old.AsSpan().SequenceEqual(packet.AsSpan())) -> fail ("it changes the " + name)
+                | _ -> set order stage 0u
+
+            if cmd = ContextCmd.CreateObject then
+                require (p.ObjType <= ObjectType.Surface) "unsupported object type"
+                require (objects.TryAdd(at 1, p.ObjType)) "object handle created twice"
+                creates.Add packet
+                pending.Add packet
+            elif cmd = ContextCmd.SetFramebufferState then
+                for i in 2 .. p.PayloadLen do
+                    require (at i = 0u || isObject ObjectType.Surface (at i)) "unknown surface"
+                // Clears can use other framebuffers before the first draw.
+                if parts.Count = 0 then set 0 0 0u else setFixed 0 0 "framebuffer"
+            elif cmd = ContextCmd.Clear then
+                require (parts.Count = 0) "clear after a draw"
+                pending.Add packet
+            elif cmd = ContextCmd.BindObject then
+                let kind = p.ObjType
+                require (kind = ObjectType.Blend || kind = ObjectType.Rasterizer ||
+                         kind = ObjectType.Dsa || kind = ObjectType.VertexElements) "unsupported object binding"
+                require (isObject kind (at 1)) "unknown pipeline object"
+                setFixed 1 kind "pipeline"
+            elif cmd = ContextCmd.BindShader then
+                let handle, stage = at 1, at 2
+                require (stage <= Pipe.ShaderFragment) "unsupported shader stage"
+                require (isObject ObjectType.Shader handle || (handle = 0u && stage = Pipe.ShaderFragment)) "unknown shader"
+                setFixed 2 (int stage) "pipeline"
+            elif cmd = ContextCmd.SetViewportState then
+                // virglrenderer interprets viewport depth using the *bound* rasterizer.
+                require (state.ContainsKey(struct (1, ObjectType.Rasterizer, 0u))) "viewport set before the rasterizer"
+                require (p.PayloadLen = 7 && at 1 = 0u) "unsupported viewport"
+                set 3 0 0u
+            elif cmd = ContextCmd.SetScissorState then
+                require (p.PayloadLen = 3 && at 1 = 0u) "unsupported scissor"
+                set 4 0 0u
+            elif cmd = ContextCmd.SetConstantBuffer then
+                require (p.PayloadLen = 6 && at 1 = Pipe.ShaderVertex && at 2 = 0u) "inline constants other than the viewport correction"
+                set 5 0 0u
+            elif cmd = ContextCmd.SetUniformBuffer then
+                require (at 1 <= Pipe.ShaderFragment) "unsupported uniform buffer stage"
+                set 6 (int (at 1)) (at 2)
+            elif cmd = ContextCmd.SetSamplerViews || cmd = ContextCmd.BindSamplerStates then
+                let order, kind =
+                    if cmd = ContextCmd.SetSamplerViews then 7, ObjectType.SamplerView else 8, ObjectType.SamplerState
+                require (at 1 <= Pipe.ShaderFragment) "unsupported sampler stage"
+                let stage = int (at 1)
+                let sameLength =
+                    match state.TryGetValue(struct (order, stage, 0u)) with
+                    | true, old -> old.Count = packet.Count
+                    | _ -> true
+                require (at 2 = 0u && sameLength) "partial sampler update"
+                for i in 3 .. p.PayloadLen do
+                    require (at i = 0u || isObject kind (at i)) "unknown sampler object"
+                set order stage 0u
+            elif cmd = ContextCmd.SetVertexBuffers then set 9 0 0u
+            elif cmd = ContextCmd.SetBlendColor then set 10 0 0u
+            elif cmd = ContextCmd.SetStencilRef then set 11 0 0u
+            elif cmd = ContextCmd.SetIndexBuffer then index <- packet
+            elif cmd = ContextCmd.DrawVbo then
+                require (p.PayloadLen = 12 && at 4 <= 1u && at 12 = 0u) "unsupported draw"
+                let indexed = at 4 = 1u
+                require (not indexed || index.Count = 4) "indexed draw without an index buffer"
+                let newIndex = if indexed && boundIndex <> index.Offset then index else ArraySegment<uint32>.Empty
+                let fits =
+                    parts.Count > 0 &&
+                    parts.[parts.Count - 1].Count + size pending + newIndex.Count + packet.Count <= maxWords
+                let setup =
+                    if fits || parts.Count = 0 then pending :> seq<ArraySegment<uint32>>
+                    else Seq.append creates state.Values
+                let indexSetup = if fits || not indexed then newIndex else index
+                if not fits then
+                    require (parts.Count < maxParts) "too many parts"
+                    require (size setup + indexSetup.Count + packet.Count <= maxWords) "a single draw exceeds the budget"
+                    parts.Add(List<uint32>())
+                    boundIndex <- -1
+                let part = parts.[parts.Count - 1]
+                for segment in setup do part.AddRange segment
+                part.AddRange indexSetup
+                part.AddRange packet
+                if indexed then boundIndex <- index.Offset
+                pending.Clear()
+            else fail ("unsupported command " + string cmd)
+
+        require (parts.Count > 0) "it draws nothing"
+        parts |> Seq.map (fun part -> part.ToArray()) |> Array.ofSeq
+
 // --- VirglDevice ------------------------------------------------------------
 
 let mutable private lastHandleId = 0L
