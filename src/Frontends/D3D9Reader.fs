@@ -364,6 +364,71 @@ let private lower (bytes:byte[]) : Kernel =
         | 65 | 94 -> false                                         // texkill, setp
         | _ -> true
     let mutable instructions = 0
+
+    // --- subroutines ---
+    // Calls are inlined by decoding the callee again at each call site. A call
+    // only goes forward, so call graphs are acyclic.
+    let maxInstructions = 32768
+    /// Label to the position of its body, indexed at the first call.
+    let mutable functions : Dictionary<int,int> voption = ValueNone
+    /// Index everything after the first call, and bound the expanded program
+    /// before inlining any of it. The bodies are only checked when inlined,
+    /// which happens to all of them, because unused labels are rejected here.
+    let indexFunctions first : Dictionary<int,int> =
+        cursor.Revisit()
+        let bodies = Dictionary<int,int>()
+        let labels = Dictionary<int,int>() // label to function, 0 until it is defined
+        // Expanded size of each function. Function 0 is main: so far, with this call.
+        let sizes = ResizeArray<int>([instructions])
+        let calls = ResizeArray<struct(int*int)>() // caller, label; in order of the callers
+        let call label =
+            match labels.TryGetValue label with
+            | true,callee when callee > 0 -> reject "backward or recursive call"
+            | _ -> labels[label] <- 0
+            calls.Add(struct(sizes.Count-1,label))
+        call first
+        // Every instruction is executed at least once, so the source itself has
+        // to fit the budget. Stop there instead of indexing an oversized one.
+        let mutable seen = instructions
+        let mutable returned = false
+        let mutable ended = false
+        while not ended do
+            let token = cursor.Opcode()
+            let opcode = bits 0 0xffff token
+            if opcode = EndOpcode || opcode = 30 then check returned "function does not end in ret"
+            else check (not returned) "instruction after ret"
+            match opcode with
+            | EndOpcode -> ended <- true
+            | 30 ->
+                check (token = 0x0100001eu) "malformed label instruction"
+                let label = cursor.Label()
+                match labels.TryGetValue label with
+                | true,0 -> labels[label] <- sizes.Count
+                | true,_ -> reject "duplicate label"
+                | _ -> reject "unused label" // all possible callers precede it
+                bodies.Add(label,cursor.Position)
+                sizes.Add 0
+                returned <- false
+            | _ ->
+                seen <- seen+1
+                check (seen <= maxInstructions) "too many instructions"
+                sizes[sizes.Count-1] <- sizes[sizes.Count-1]+1
+                if opcode = 25 || opcode = 26 then call (cursor.Label())
+                returned <- (opcode = 28)
+                cursor.Skip()
+        check (labels.Count = bodies.Count) "call to undefined label"
+        // Callees follow their callers, so in reverse each callee is complete
+        // before its size and call depth are added to a caller.
+        let depths = Array.zeroCreate<int> sizes.Count
+        for i = calls.Count-1 downto 0 do
+            let struct(caller,label) = calls[i]
+            let callee = labels[label]
+            sizes[caller] <- sizes[caller]+sizes[callee]
+            check (sizes[caller] <= maxInstructions) "too many instructions"
+            depths[caller] <- max (depths[caller]) (depths[callee]+1)
+        check (depths[0] <= (if sm3 then 4 else 1)) "call nesting limit exceeded"
+        bodies
+
     // Parse nested regions in one pass, returning the opcode which closed the
     // region. Each loop owns a join of its break edges.
     let rec block depth loops (exits:Set<int> option ref option) : int =
@@ -371,10 +436,11 @@ let private lower (bytes:byte[]) : Kernel =
         let mutable stop = -1
         while stop < 0 do
             let token = cursor.Opcode()
-            instructions <- instructions+1
-            check (instructions <= 32768) "too many instructions"
             addresses.Clear()
             let opcode,control = bits 0 0xffff token,bits 16 255 token
+            // An end token closing main counts; one after main's ret is not read here.
+            instructions <- instructions+1
+            check (instructions <= maxInstructions) "too many instructions"
             if opcode = EndOpcode then stop <- EndOpcode else
             check (control = 0 || opcode = 41 || opcode = 45 || opcode = 66 || opcode = 94) "unsupported instruction controls"
             predicated <- token &&& PredicatedFlag <> 0u
@@ -385,10 +451,13 @@ let private lower (bytes:byte[]) : Kernel =
             if not declaration then executing <- true
             match opcode with
             | 29 | 39 | 42 | 43 -> stop <- opcode
+            | 28 when sm3 || not pixel -> stop <- opcode // ret only closes a whole function
+            | 30 -> reject "label without a preceding ret"
             | _ when defined.IsNone -> reject "instruction after unconditional break"
             | 0 -> ()
             | 31 -> declare()
             | 47 | 48 | 81 -> define opcode
+            | 25 | 26 when sm3 || not pixel -> call depth loops opcode
             | 40 when sm3 || not pixel -> conditional depth loops exits (boolean()) // if [!]b# or if [!]p0.c
             | 41 when sm3 -> conditional depth loops exits (compare control)
             | 27 | 38 when sm3 || not pixel -> repeat depth loops opcode
@@ -404,6 +473,33 @@ let private lower (bytes:byte[]) : Kernel =
             | _ -> alu opcode
             cursor.Done()
         stop
+    // call l# or callnz l#, [!]b# or [!]p0.c. The callee works on the caller's
+    // registers and aL. It counts towards the caller's loop nesting, but cannot
+    // break out of the caller's loops.
+    and call depth loops opcode =
+        let label = cursor.Label()
+        let condition = if opcode = 26 then ValueSome(boolean()) else ValueNone
+        cursor.Done()
+        let resume = cursor.Position
+        let bodies =
+            match functions with
+            | ValueSome bodies -> bodies
+            | ValueNone ->
+                let bodies = indexFunctions label
+                functions <- ValueSome bodies
+                bodies
+        let inlined depth =
+            cursor.Seek(bodies[label])
+            check (block depth loops None = 28) "unexpected control flow delimiter in subroutine"
+            cursor.Seek resume
+        match condition with
+        | ValueNone -> inlined depth
+        | ValueSome x ->
+            promote()
+            let entry = defined
+            let body,() = e.Capture(fun () -> inlined (depth+1))
+            defined <- join entry defined
+            e.Add(Instr.If(x.Id,body,empty))
     and leave exits =
         match exits with
         | None -> reject "break outside loop"
@@ -464,7 +560,11 @@ let private lower (bytes:byte[]) : Kernel =
         defined <- if count = 0 then entry else join breaks.Value defined
         e.Add(Instr.Loop body)
 
-    check (block 0 0 None = EndOpcode) "unexpected control flow delimiter"
+    let marker = block 0 0 None
+    check (marker = EndOpcode || marker = 28) "unexpected control flow delimiter"
+    // With calls, indexFunctions has already checked everything after main.
+    if marker = 28 && functions.IsNone then
+        check (bits 0 0xffff (cursor.Opcode()) = EndOpcode) "instruction or unused label after ret"
 
     // --- outputs ---
     match killed with

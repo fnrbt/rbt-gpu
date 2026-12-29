@@ -1,5 +1,6 @@
 module internal Gpu.D3D9Format
 
+open System.Collections.Generic
 open Gpu.DxbcFormat
 
 // Direct3D 9 shader model 2/3 token stream (d3d9types.h). Unlike DXBC there is
@@ -70,6 +71,19 @@ let private register pixel major token =
 type Cursor(bytes:byte[],pixel:bool,major:int) =
     let mutable pos = 4
     let mutable limit = 4
+    /// Start of each comment run to the instruction after it, once revisiting.
+    let mutable comments : Dictionary<int,int> voption = ValueNone
+    /// Position of the next instruction, once the current one is done.
+    member _.Position = pos
+    /// Continue at an instruction boundary returned by Position.
+    member _.Seek position =
+        pos <- position
+        limit <- position
+    /// Ignore the remaining operands of the current instruction.
+    member _.Skip() = pos <- limit
+    /// Instructions from here on may be read repeatedly. Comments do not count
+    /// towards the instruction limit, so each run may only be walked once.
+    member _.Revisit() = comments <- ValueSome(Dictionary<int,int>())
     /// Advance over comments to the next instruction (or the end token).
     member _.Opcode() =
         check (pos = limit) "invalid instruction length"
@@ -78,13 +92,23 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
             let token = word bytes pos
             pos <- pos+4
             token
+        let start = pos
         let mutable token = next()
-        while token &&& 0xffffu = 0xfffeu do
-            check (token < 0x80000000u) "invalid comment token"
-            let size = 4*bits 16 0x7fff token
-            check (size <= bytes.Length-pos) "truncated comment"
-            pos <- pos+size
-            token <- next()
+        if token &&& 0xffffu = 0xfffeu then
+            match comments with
+            | ValueSome known when known.ContainsKey start ->
+                pos <- known[start]
+                token <- next()
+            | _ ->
+                while token &&& 0xffffu = 0xfffeu do
+                    check (token < 0x80000000u) "invalid comment token"
+                    let size = 4*bits 16 0x7fff token
+                    check (size <= bytes.Length-pos) "truncated comment"
+                    pos <- pos+size
+                    token <- next()
+                match comments with
+                | ValueSome known -> known.Add(start,pos-4)
+                | ValueNone -> ()
         if bits 0 0xffff token = EndOpcode then
             check (token = 0xffffu && pos = bytes.Length) "invalid end token or trailing data"
             limit <- pos
@@ -101,6 +125,13 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
         let v = word bytes pos
         pos <- pos+4
         v
+    /// Label operand of call, callnz and label: l# without modifier or swizzle.
+    member this.Label() : int =
+        let token = this.Read()
+        check (token &&& 0xfffff800u = 0xa0e41000u) "expected label"
+        let index = bits 0 2047 token
+        check (major = 3 || index < 16) "label index out of range"
+        index
     member this.Dest() : Dest =
         let token = this.Read()
         let struct(file,index) = register pixel major token

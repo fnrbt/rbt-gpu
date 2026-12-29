@@ -334,6 +334,192 @@ let testPredicate () =
     pixel good p |> equal "truncation baseline" (Vector4(1f,6f,3f,8f))
     for n in 0..good.Length-1 do reject (sprintf "predicated, truncated to %d" n) (Array.take n good)
 
+let testCalls () =
+    let target n = 0xa0e41000u ||| uint32 (n:int)
+    let call n = op 25 [target n]
+    let callnz n guard = op 26 [target n;guard]
+    let ret = op 28 []
+    let label n = op 30 [target n]
+    let sub n body = label n::body @ [ret]
+    let defb index value = op 47 [full 14u index;value]
+    let loopDef index (count:int) (first:int) (step:int) = op 48 [full constInt index;uint32 count;uint32 first;uint32 step;0u]
+    let loop index = op 27 [all 15u 0;all constInt index]
+    let endloop = op 29 []
+    let accumulate = add r0 r0s v0
+    let c1,c2 = all constant 1,all constant 2
+    let on,off = Vector4(1f,2f,3f,4f),Vector4(5f,6f,7f,8f)
+    let defs = [def 0 [0f;0f;0f;0f];def 1 [1f;2f;3f;4f];def 2 [5f;6f;7f;8f];defi 0 3;defi 1 2;defb 0 1u;defb 1 0u]
+    /// r0 = v0 on entry; subs follow main's ret.
+    let shader main subs = ps (defs @ mov r0 v0::main @ [finish;ret] @ List.concat subs)
+    let check what expected main subs = equal what expected (pixel (shader main subs) p)
+    let rejectFor reason what bytes =
+        match (try decodeBytes bytes with e -> failwithf "%s escaped decodeBytes: %O" what e) with
+        | Error message when message.Contains(reason:string) -> ()
+        | Error message -> failwithf "%s: expected '%s'; got '%s'" what reason message
+        | Ok _ -> failwithf "%s: expected rejection" what
+
+    // --- caller state ---
+    check "ret without subroutines" p [] []
+    check "call" (2f*p) [call 0] [sub 0 [accumulate]]
+    check "call twice" (3f*p) [call 0;call 0] [sub 0 [accumulate]]
+    check "caller continues" (Vector4(5f,-2f,3f,0.5f)) [call 0;mov (dst temp 0 "x") c2] [sub 0 [mov (dst temp 0 "x") c1]]
+    check "shared and nested" (4f*p) [call 7;call 2047] [sub 7 [accumulate;call 2047];sub 2047 [accumulate]]
+    check "empty subroutine" p [call 0] [sub 0 []]
+    check "comments around subroutines" (3f*p) [call 0;call 0]
+        [[0x0001fffeu;0x0000001eu]::sub 0 [[0x0000fffeu];[0x0001fffeu;0x0000ffffu];accumulate;[0x0000fffeu]]]
+    check "temp first written by callee" on [call 0;mov r0 (all temp 1)] [sub 0 [mov (full temp 1) c1]]
+    check "call in rep" (4f*p) [rep 0;call 0;endrep] [sub 0 [accumulate]]
+    check "rep in callee" (7f*p) [rep 0;call 0;endrep] [sub 0 [rep 1;accumulate;endrep]]
+    check "break inside callee" (4f*p) [rep 0;call 0;endrep] [sub 0 [rep 1;accumulate;breakOp;endrep]]
+    equal "output written by callee" on (pixel (ps (defs @ [call 0;ret] @ List.concat [sub 0 [mov color c1]])) p)
+
+    // --- callnz and predicates; p > 0 is (true,false,true,true) ---
+    let set = setp 1 p0 v0 c0
+    let px,py = p0at "xxxx",p0at "yyyy"
+    for what,guard,taken in
+        ["p0.x",px,true;"p0.y",py,false;"!p0.x",no px,false;"!p0.y",no py,true
+         "b0",all 14u 0,true;"!b0",no (all 14u 0),false;"b1",all 14u 1,false;"!b1",no (all 14u 1),true] do
+        check ("callnz " + what) (if taken then on else p) [set;callnz 0 guard] [sub 0 [mov r0 c1]]
+    check "setp in callee" (Vector4(1f,-2f,3f,4f)) [call 0;when' p0s (mov r0 c1)] [sub 0 [set]]
+    check "setp in untaken callee" (Vector4(1f,-2f,3f,4f)) [set;callnz 0 py;when' p0s (mov r0 c1)] [sub 0 [setp 1 p0 c0 c1]]
+    check "callee clears its own condition" on [set;callnz 0 px;callnz 1 px] [sub 0 [setp 1 p0 c0 c1;mov r0 c1];sub 1 [mov r0 c2]]
+    check "call inside branches" off [set;ifp py;call 0;elseOp;call 1;endif] [sub 0 [mov r0 c1];sub 1 [mov r0 c2]]
+    check "temp from both branches" on [set;ifp py;call 0;elseOp;call 0;endif;mov r0 (all temp 1)] [sub 0 [mov (full temp 1) c1]]
+    rejectFor "not written on all paths" "temp from callnz" (shader [set;callnz 0 px;mov r0 (all temp 1)] [sub 0 [mov (full temp 1) c1]])
+    rejectFor "not written on all paths" "predicate from callnz" (shader [callnz 0 (all 14u 0);when' p0s (mov r0 c1)] [sub 0 [set]])
+
+    // --- aL ---
+    let addConstant index = op 2 [r0;r0s;relative (all constant index);all 15u 0]
+    let position = mov (full output 0) r0s
+    let vertexCalls main subs = vs ([loopDef 0 3 2 3;loopDef 1 1 20 0;mov r0 v0] @ main @ [position;ret] @ List.concat subs)
+    equal "aL in callee" (p+row 3+row 6+row 9)
+        (vertex (vertexCalls [loop 0;call 0;endloop] [sub 0 [addConstant 1]]) p)
+    equal "aL in conditional nested callee" (p+row 3+row 6+row 9)
+        (vertex (vertexCalls [setp 1 p0 v0 (neg v0);loop 0;callnz 0 px;endloop] [sub 0 [call 1];sub 1 [addConstant 1]]) p)
+    equal "aL restored after the callee's loop" (p+3f*row 20+row 2+row 5+row 8)
+        (vertex (vertexCalls [loop 0;call 0;endloop] [sub 0 [loop 1;addConstant 0;endloop;addConstant 0]]) p)
+    rejectFor "aL used outside a loop" "aL without the caller's loop" (vertexCalls [loop 0;call 0;endloop;call 0] [sub 0 [addConstant 1]])
+
+    // --- nesting ---
+    let nested levels body = List.foldBack (fun _ inner -> [rep 1] @ inner @ [endrep]) [1..levels] body
+    check "three loops around a callee's loop" (17f*p) (nested 3 [call 0]) [sub 0 (nested 1 [accumulate])]
+    rejectFor "loop nesting" "five loops across a call" (shader (nested 3 [call 0]) [sub 0 (nested 2 [accumulate])])
+    for what,exit in ["break",breakOp;"break_comp",compare 45 1 [src input 0 "xxxx";src input 0 "yyyy"];"breakp",breakp px] do
+        rejectFor "break outside loop" (what + " into the caller's loop") (shader [set;rep 0;call 0;endrep] [sub 0 [exit]])
+    /// l0 calls l1, which calls l2, ...
+    let chain count = [for i in 0..count-1 -> sub i (if i = count-1 then [accumulate] else [call (i+1)])]
+    check "four calls deep" (3f*p) [call 0;call 0] (chain 4)
+    rejectFor "call nesting" "five calls deep" (shader [call 0] (chain 5))
+
+    // --- vs_2_0 ---
+    let vs2 main subs = program vs20 ([dcl 0u (full input 0);defi 0 3;defb 0 1u;mov r0 v0] @ main @ [mov (full rastOut 0) r0s;ret] @ List.concat subs)
+    equal "vs_2_0 calls" (6f*p) (vertex (vs2 [call 15;callnz 0 (all 14u 0)] [sub 15 [accumulate];sub 0 [rep 0;accumulate;endrep;accumulate]]) p)
+    load (vs2 [] []) |> ignore
+    rejectFor "call nesting" "vs_2_0 nested call" (vs2 [call 0] (chain 2))
+    rejectFor "loop nesting" "vs_2_0 loops across a call" (vs2 [rep 0;call 0;endrep] [sub 0 [rep 0;accumulate;endrep]])
+    rejectFor "label index" "vs_2_0 l16" (vs2 [call 16] [sub 16 []])
+    reject "vs_2_0 callnz p0" (vs2 [callnz 0 px] [sub 0 []])
+    let ps2 rest = program ps20 ([dcl 0u (full address 0);mov r0 (all address 0)] @ rest)
+    load (ps2 [finish]) |> ignore
+    reject "ps_2_0 ret" (ps2 [finish;ret])
+    reject "ps_2_0 call" (ps2 ([call 0;finish;ret] @ sub 0 []))
+    reject "ps_2_0 callnz" (ps2 ([callnz 0 (all 14u 0);finish;ret] @ sub 0 []))
+
+    // --- layout ---
+    let raw what reason body = rejectFor reason what (ps (defs @ mov r0 v0::body))
+    let l0 = sub 0 [accumulate]
+    raw "undefined label" "undefined label" [call 0;call 1;finish;ret;label 0;ret]
+    raw "duplicate label" "duplicate label" ([call 0;finish;ret] @ l0 @ l0)
+    raw "unused label" "unused label" ([call 0;finish;ret] @ l0 @ sub 1 [])
+    raw "unused label without calls" "unused label" ([finish;ret] @ l0)
+    raw "label called only by itself" "unused label" ([call 0;finish;ret] @ l0 @ sub 1 [call 1])
+    raw "label called only by an unused one" "unused label" ([call 0;finish;ret] @ l0 @ sub 1 [call 2] @ sub 2 [])
+    raw "recursion" "recursive" ([call 0;finish;ret] @ sub 0 [call 0])
+    raw "mutual recursion" "recursive" ([call 0;finish;ret] @ sub 0 [call 1] @ sub 1 [call 0])
+    raw "backward call" "backward" ([call 0;call 1;finish;ret] @ l0 @ sub 1 [call 0])
+    raw "main without ret" "end in ret" ([call 0;finish] @ l0)
+    raw "main without ret or calls" "preceding ret" (finish::l0)
+    raw "subroutine without ret" "end in ret" [call 0;finish;ret;label 0;accumulate]
+    raw "subroutine without ret before label" "end in ret" ([call 0;call 1;finish;ret;label 0;accumulate] @ sub 1 [])
+    raw "code after main" "after ret" [finish;ret;finish]
+    raw "code after main with calls" "after ret" ([call 0;finish;ret;finish] @ l0)
+    raw "second ret" "after ret" [finish;ret;ret]
+    raw "code after subroutine" "after ret" ([call 0;finish;ret] @ l0 @ [accumulate])
+    let branch = ifc 1 (src input 0 "xxxx") (src input 0 "yyyy")
+    raw "ret in if" "endif" [finish;branch;ret;endif]
+    raw "ret in rep" "end of loop" [finish;rep 0;ret;endrep]
+    raw "ret in callee's if" "after ret" ([call 0;finish;ret] @ [label 0;branch;ret;endif;ret])
+    raw "if open at callee's ret" "endif" ([call 0;finish;ret] @ sub 0 [branch])
+    raw "if open at main's ret" "endif" ([call 0;finish;branch;ret] @ l0)
+    raw "label in if" "end in ret" ([call 0;finish;branch;label 0;endif;ret])
+    for what,opening,closing in ["endif",branch,endif;"else",branch,elseOp;"endrep",rep 0,endrep] do
+        raw (what + " in callee") "delimiter in subroutine" ([opening;call 0;closing;finish;ret] @ sub 0 [closing])
+    raw "def in callee" "declaration after" ([call 0;finish;ret] @ sub 0 [def 3 [0f;0f;0f;0f]])
+    raw "dcl in callee" "declaration after" ([call 0;finish;ret] @ sub 0 [dcl 0x10000000u (full sampler 0)])
+    raw "defb in callee" "declaration after" ([call 0;finish;ret] @ sub 0 [defb 2 1u])
+
+    // --- operands and instruction tokens ---
+    let bad what instruction = reject what (shader [set;instruction] [l0])
+    load (shader [set;call 0] [l0]) |> ignore
+    load (shader [set;callnz 0 px] [l0]) |> ignore
+    for what,operand in
+        ["swizzle",src 18u 0 "xxxx";"unmarked",target 0 &&& 0x7fffffffu;"negated",neg (target 0);"not",no (target 0)
+         "relative",relative (target 0);"reserved bit",target 0 ||| 0x4000u;"temp",r0s;"l2048",target 0 ||| 0x800u] do
+        bad ("call operand: " + what) (op 25 [operand])
+        bad ("callnz operand: " + what) (op 26 [operand;px])
+        reject ("label operand: " + what) (shader [set;call 0] [[op 30 [operand];ret]])
+    bad "call without label" (op 25 [])
+    bad "call with extra operand" (op 25 [target 0;px])
+    bad "callnz without condition" (op 26 [target 0])
+    bad "callnz with extra operand" (op 26 [target 0;px;px])
+    for what,guard in
+        ["p0.xyzw",p0s;"negated p0",neg px;"p1",src 19u 1 "xxxx";"temp",src temp 0 "xxxx"
+         "integer",all constInt 0;"b2 without defb",all 14u 2;"b16",all 14u 16] do
+        bad ("callnz condition: " + what) (callnz 0 guard)
+    reject "callnz on unwritten p0" (shader [callnz 0 px] [l0])
+    let flag extra = function token::rest -> (token ||| extra)::rest | [] -> []
+    for extra in [0x00010000u;0x00800000u;0x10000000u;0x20000000u;0x40000000u;0x80000000u] do
+        bad (sprintf "call flags %08x" extra) (flag extra (call 0))
+        bad (sprintf "callnz flags %08x" extra) (flag extra (callnz 0 px))
+        reject (sprintf "ret flags %08x" extra) (ps [mov color v0;flag extra ret])
+        reject (sprintf "callee ret flags %08x" extra) (shader [call 0] [[label 0;flag extra ret]])
+        reject (sprintf "label flags %08x" extra) (shader [call 0] [[flag extra (label 0);ret]])
+    reject "predicated call" (shader [set;when' px [0x02000019u;target 0;target 0]] [l0])
+    reject "ret operand" (ps [mov color v0;op 28 [v0]])
+    reject "label without operand" (shader [call 0] [[op 30 [];ret]])
+    reject "label with extra operand" (shader [call 0] [[op 30 [target 0;target 0];ret]])
+    let good = shader [set;callnz 0 px] [sub 0 [call 1];sub 1 [accumulate]]
+    pixel good p |> equal "truncation baseline" (2f*p)
+    for n in 0..good.Length-1 do reject (sprintf "calls, truncated to %d" n) (Array.take n good)
+
+    // --- expansion limits; decoded directly, to keep these out of the damage corpus ---
+    let accept what bytes = match decodeBytes bytes with Ok _ -> () | Error e -> failwithf "%s: %s" what e
+    let nops count = List.replicate count (op 0 [])
+    // dcl, mov, finish and ret, then 4 calls of 8189 nops and a ret: exactly 32768.
+    let expanded extra = ps (mov r0 v0::nops extra @ [call 0;call 0;call 0;call 0;finish;ret] @ sub 0 ([0x0000fffeu]::nops 8189))
+    accept "32768 expanded instructions" (expanded 0)
+    rejectFor "too many instructions" "32769 expanded instructions" (expanded 1)
+    // Without ret the end token counts as an instruction; after ret it does not.
+    let flat count = ps (nops (count-3) @ [mov r0 v0;finish])
+    accept "32767 instructions and end" (flat 32767)
+    rejectFor "too many instructions" "32768 instructions and end" (flat 32768)
+    let flatRet count = ps (nops (count-4) @ [mov r0 v0;finish;ret])
+    accept "32768 instructions with ret" (flatRet 32768)
+    rejectFor "too many instructions" "32769 instructions with ret" (flatRet 32769)
+    // The budget ends indexing before the missing ret at the end is noticed.
+    raw "oversized source after a call" "too many instructions" ([call 0;finish;ret;label 0] @ nops 32768)
+    let calls count n = List.replicate count (call n)
+    rejectFor "too many instructions" "fan-out"
+        (shader (calls 200 0) [sub 0 (calls 200 1);sub 1 (calls 200 2);sub 2 (calls 200 3);sub 3 [accumulate]])
+    // Comments are free, but must not be walked again by each of the calls.
+    accept "repeated comments" (ps (mov r0 v0::calls 10000 0 @ [finish;ret] @ sub 0 [List.replicate 200000 0x0000fffeu]))
+
+    // Plain calls add no control flow nesting; conditional ones add one level each.
+    let deep levels guard = shader ([set] @ List.replicate levels branch @ [guard] @ List.replicate levels endif) [l0]
+    accept "call at the nesting limit" (deep 64 (call 0))
+    accept "callnz at the nesting limit" (deep 63 (callnz 0 px))
+    rejectFor "control flow nesting" "callnz past the nesting limit" (deep 64 (callnz 0 px))
+
 let testRelative () =
     let mova mask = op 46 [dst address 0 mask;v0]
     let position = full output 0
@@ -468,11 +654,12 @@ let testDamage () =
 testAlu()
 testFlow()
 testPredicate()
+testCalls()
 testRelative()
 testVertexTexture()
 testMalformed()
 testDamage()
-printfn "D3D9 reader: ALU, control flow, predication, relative constants and malformed streams passed"
+printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants and malformed streams passed"
 let device = SoftwareDevice.create() |> ok
 try D3D9Draw.run Gpu.D3D9Reader.decodeBytes device
 finally device.Dispose()

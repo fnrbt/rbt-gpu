@@ -87,8 +87,8 @@ let psPredicated =
         0x13000001u; 0x80080800u; 0xb0551000u; 0xa0550001u              // (p0.y) mov oC0.w, c1.y
         0x0000ffffu |]
 
-// vsWinePredicate and psWinePredicate are unmodified D3DXAssembleShader output of
-// Wine 9's builtin d3dx9_36.
+// The vsWine* and psWine* blobs are unmodified D3DXAssembleShader output of Wine 9's
+// builtin d3dx9_36.
 
 /// vs_3_0
 /// dcl_position v0; dcl_texcoord v1; dcl_position o0; dcl_texcoord o1
@@ -113,3 +113,29 @@ let vsWinePredicate = Convert.FromBase64String "AAP+/x8AAAIAAACAAAAPkB8AAAIFAACA
 /// (!p0.x) mov r0, c2
 /// mov oC0, r0
 let psWinePredicate = Convert.FromBase64String "AAP//x8AAAIFAACAAAAPkFEAAAUAAA+gAAAAPwAAAAAAAAAAAAAAAFEAAAUBAA+gAACAPwAAAAAAAAAAAACAP1EAAAUCAA+gAAAAAAAAgD8AAAAAAACAP1EAAAUDAA+gAAAAAAAAAAAAAAAAAACAPwEAAAIAAA+AAwDkoF4AAQMAEAGwAACqkAAAAKABAAATAAAPgAAQALABAOSgAQAAEwAAD4AAEAC9AgDkoAEAAAIACA+AAADkgP//AAA="
+
+/// vs_3_0
+/// dcl_position v0; dcl_texcoord v1; dcl_position o0; dcl_texcoord o1
+/// mov o0, v0
+/// call l2
+/// ret
+/// label l2
+/// mov o1, v1
+/// ret
+let vsWineCall = Convert.FromBase64String "AAP+/x8AAAIAAACAAAAPkB8AAAIFAACAAQAPkB8AAAIAAACAAAAP4B8AAAIFAACAAQAP4AEAAAIAAA/gAADkkBkAAAECEOSgHAAAAB4AAAECEOSgAQAAAgEAD+ABAOSQHAAAAP//AAA="
+
+/// ps_3_0
+/// dcl_texcoord v0
+/// def c0, 0.5, 0, 0, 0; def c1, 1, 0, 0, 1; def c2, 0, 1, 0, 1
+/// mov r0, c1
+/// setp_gt p0.x, v0.x, c0.x
+/// callnz l0, !p0.x
+/// mov oC0, r0
+/// ret
+/// label l0
+/// call l1
+/// ret
+/// label l1
+/// mov r0, c2
+/// ret
+let psWineCall = Convert.FromBase64String "AAP//x8AAAIFAACAAAAPkFEAAAUAAA+gAAAAPwAAAAAAAAAAAAAAAFEAAAUBAA+gAACAPwAAAAAAAAAAAACAP1EAAAUCAA+gAAAAAAAAgD8AAAAAAACAPwEAAAIAAA+AAQDkoF4AAQMAEAGwAAAAkAAAAKAaAAACABDkoAAQAL0BAAACAAgPgAAA5IAcAAAAHgAAAQAQ5KAZAAABARDkoBwAAAAeAAABARDkoAEAAAIAAA+AAgDkoBwAAAD//wAA"

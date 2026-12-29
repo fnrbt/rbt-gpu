@@ -115,14 +115,20 @@ let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
                 failwithf "%s at (%d,%d): expected %A, got %A" predicated x y want pixels.[off..off+3]
     printfn "PASS: %s %s masked writes" dev.DeviceName predicated
 
+    /// Opaque green on the left half, opaque red on the right.
+    let drawSplit name what vsBlob psBlob =
+        let pixels: byte[] = render name vsBlob psBlob
+        for y = 0 to size-1 do
+            for x = 0 to size-1 do
+                let want = if x < size/2 then [|0uy;255uy;0uy;255uy|] else [|255uy;0uy;0uy;255uy|]
+                let off = (size*y+x)*4
+                if pixels.[off..off+3] <> want then
+                    failwithf "%s at (%d,%d): expected %A, got %A" name x y want pixels.[off..off+3]
+        printfn "PASS: %s %s %s" dev.DeviceName name what
+
     // The vertex shader's if/else sets TEXCOORD0.z to 1 at the right corners and 0 at
     // the left ones, so it interpolates to u and the pixel shader splits at x = 8.
-    let wine = "vs_3_0/ps_3_0 Wine predicate"
-    let pixels: byte[] = render wine D3D9Fixtures.vsWinePredicate D3D9Fixtures.psWinePredicate
-    for y = 0 to size-1 do
-        for x = 0 to size-1 do
-            let want = if x < size/2 then [|0uy;255uy;0uy;255uy|] else [|255uy;0uy;0uy;255uy|]
-            let off = (size*y+x)*4
-            if pixels.[off..off+3] <> want then
-                failwithf "%s at (%d,%d): expected %A, got %A" wine x y want pixels.[off..off+3]
-    printfn "PASS: %s %s if/else and predicated colors" dev.DeviceName wine
+    drawSplit "vs_3_0/ps_3_0 Wine predicate" "if/else and predicated colors" D3D9Fixtures.vsWinePredicate D3D9Fixtures.psWinePredicate
+    // The vertex subroutine writes TEXCOORD0. Where u <= 0.5, a conditional and a nested
+    // call replace red by green.
+    drawSplit "vs_3_0/ps_3_0 Wine call" "call, callnz and nested call" D3D9Fixtures.vsWineCall D3D9Fixtures.psWineCall
