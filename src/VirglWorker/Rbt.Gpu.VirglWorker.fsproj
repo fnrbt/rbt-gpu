@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>false</IsPackable>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <!-- Linked rather than referenced: the worker uses internals of the VirGL frontend, and the
+       published Frontends package must not depend on Render. -->
+  <ItemGroup>
+    <Compile Include="../Frontends/TgsiReader.fs" Link="TgsiReader.fs" />
+    <Compile Include="../Frontends/VirglState.fs" Link="VirglState.fs" />
+    <Compile Include="../Frontends/Virgl.fs" Link="Virgl.fs" />
+    <Compile Include="../Frontends/VirglWorker.fs" Link="VirglWorker.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+    <ProjectReference Include="../Render/Rbt.Gpu.Render.fsproj" />
+  </ItemGroup>
+</Project>

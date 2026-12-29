@@ -54,6 +54,33 @@ let private pack (data: byte[]) (pitch: uint64) (row: int) (rows: int) : byte[] 
         for y in 0 .. rows - 1 do Array.Copy(data, int64 y * int64 pitch, packed, int64 y * int64 row, int64 row)
         packed
 
+/// The size in bytes of a resource that a context supports, or raise Rejected.
+let internal resourceBytes
+    (target: uint32, format: uint32, bind: uint32, width: uint32, height: uint32, depth: uint32,
+     arraySize: uint32, lastLevel: uint32, nrSamples: uint32, flags: uint32) : uint64 =
+    check (depth = 1u && arraySize = 1u && lastLevel = 0u && nrSamples <= 1u && flags = 0u)
+        "Layered, mipmapped, multisampled and flagged resources are not supported"
+    check (width > 0u && height > 0u) "Resource is empty"
+    let isBuffer = (target = 0u)
+    if isBuffer then
+        check (format = 64u && bind = 16u && height = 1u) "Unsupported buffer resource"
+        check (uint64 width <= MaxBufferBytes) "Buffer is too large"
+    else
+        // VIRGL_BIND_RENDER_TARGET is 2 and VIRGL_BIND_SAMPLER_VIEW is 8.
+        check (target = 2u && format = 67u && (bind = 2u || bind = 8u || bind = 10u)) "Unsupported texture resource"
+        check (width <= MaxTextureExtent && height <= MaxTextureExtent) "Texture is too large"
+    let bytes = if isBuffer then uint64 width else uint64 width * uint64 height * 4UL
+    check (bytes <= MaxResourceBytes) "Resource is too large"
+    bytes
+
+/// Always a render attachment, since that is how it is zeroed, and always copyable.
+let private imageDescriptor (width: uint32) (height: uint32) (sampled: bool) : TextureDescriptor =
+    let usage =
+        TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+        ||| (if sampled then TextureUsage.TextureBinding else TextureUsage.None)
+    { Width = width; Height = height; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+      Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm; Usage = usage; Label = "virgl-target" }
+
 /// One guest context. IDs and object handles are private to it. Invalid guest input
 /// returns Error and changes nothing; device exceptions propagate. The caller owns the
 /// device and must dispose this first. Neither may be used concurrently.
@@ -101,15 +128,8 @@ type Context(device: IGpuDevice) =
                 device.WriteBuffer(buffer, offset, (if left >= uint64 zeros.Length then zeros else Array.zeroCreate (int left)))
             Storage.Buffer buffer)
 
-    /// Always a render attachment, since that is how it is zeroed.
     let createTarget (width: uint32) (height: uint32) (sampled: bool) =
-        let usage =
-            TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
-            ||| (if sampled then TextureUsage.TextureBinding else TextureUsage.None)
-        let image: TextureDescriptor =
-            { Width = width; Height = height; DepthOrArrayLayers = 1u; MipLevelCount = 1u
-              Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm; Usage = usage; Label = "virgl-target" }
-        let texture = device.CreateTexture image
+        let texture = device.CreateTexture(imageDescriptor width height sampled)
         orUndo (fun () -> device.DestroyTexture texture) (fun () ->
             let description: TextureViewDescriptor =
                 { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }
@@ -133,6 +153,34 @@ type Context(device: IGpuDevice) =
             submit (fun encoder -> encoder.CopyBufferToTexture(staging, 0UL, width * 4u, texture, x, y, width, height))
         finally
             device.DestroyBuffer staging
+
+    /// Run f on a texture or, if copied, on a GPU copy of it that lasts for the call.
+    let useImage (id: uint32) (copied: bool) (f: Resource -> GpuTexture -> 'T) : Result<'T, string> =
+        guarded (fun () ->
+            let resource = find resources id
+            match resource.Storage with
+            | Storage.Buffer _ -> reject "Only render targets can be read back"
+            | Storage.Target(texture, _) when not copied -> f resource texture
+            | Storage.Target(texture, _) ->
+                let copy = device.CreateTexture(imageDescriptor resource.Width resource.Height false)
+                try
+                    submit (fun encoder -> encoder.CopyTextureToTexture(texture, copy, resource.Width, resource.Height))
+                    f resource copy
+                finally
+                    device.DestroyTexture copy)
+
+    let readPixels (resource: Resource) (texture: GpuTexture) : byte[] =
+        let pixels = Array.zeroCreate<byte> (int resource.Bytes)
+        let staging =
+            device.CreateBuffer { Size = resource.Bytes; Usage = BufferUsage.CopyDst; Label = "virgl-readback" }
+        try
+            submit (fun encoder ->
+                encoder.CopyTextureToBuffer(
+                    texture, 0u, 0u, resource.Width, resource.Height, staging, 0UL, resource.Width * 4u))
+            device.ReadBuffer(staging, 0UL, pixels)
+        finally
+            device.DestroyBuffer staging
+        pixels
 
     // --- pipelines ---
 
@@ -296,21 +344,10 @@ type Context(device: IGpuDevice) =
         guarded (fun () ->
             check (id <> 0u && not (resources.ContainsKey id)) "Resource ID is zero or in use"
             check (resources.Count < MaxResources) "Too many resources"
-            check (depth = 1u && arraySize = 1u && lastLevel = 0u && nrSamples <= 1u && flags = 0u)
-                "Layered, mipmapped, multisampled and flagged resources are not supported"
-            check (width > 0u && height > 0u) "Resource is empty"
-            let isBuffer = (target = 0u)
-            if isBuffer then
-                check (format = 64u && bind = 16u && height = 1u) "Unsupported buffer resource"
-                check (uint64 width <= MaxBufferBytes) "Buffer is too large"
-            else
-                // VIRGL_BIND_RENDER_TARGET is 2 and VIRGL_BIND_SAMPLER_VIEW is 8.
-                check (target = 2u && format = 67u && (bind = 2u || bind = 8u || bind = 10u)) "Unsupported texture resource"
-                check (width <= MaxTextureExtent && height <= MaxTextureExtent) "Texture is too large"
-            let bytes = if isBuffer then uint64 width else uint64 width * uint64 height * 4UL
-            check (bytes <= MaxResourceBytes) "Resource is too large"
+            let bytes =
+                resourceBytes (target, format, bind, width, height, depth, arraySize, lastLevel, nrSamples, flags)
             check (bytes <= MaxTotalBytes - totalBytes) "Resource memory limit exceeded"
-            let storage = if isBuffer then createBuffer bytes else createTarget width height ((bind &&& 8u) <> 0u)
+            let storage = if target = 0u then createBuffer bytes else createTarget width height ((bind &&& 8u) <> 0u)
             let resource: Resource =
                 { Id = id; Bind = bind; Width = width; Height = height; Bytes = bytes; Storage = storage }
             resources.Add(id, resource)
@@ -345,33 +382,30 @@ type Context(device: IGpuDevice) =
             | Storage.Target(texture, _) -> writeTexture texture x y width height packed)
 
     /// Execute one command stream, all of it or, if any part is invalid, none of it.
-    member _.Submit(words: uint32[]) : Result<unit, string> =
+    member this.Submit(words: uint32[]) : Result<unit, string> = this.SubmitTracked words |> Result.map ignore
+
+    /// Submit, returning the distinct IDs of the resources it cleared or drew to.
+    member internal _.SubmitTracked(words: uint32[]) : Result<uint32[], string> =
         guarded (fun () ->
             let next, staged = decode resources session words
             // Also drops anything compiled for this stream if it fails. Shaders that the
             // stream itself destroys are collected afterwards.
             orUndo collect (fun () -> execute staged)
             session <- next
-            if compiled.Count > 0 then collect ())
+            if compiled.Count > 0 then collect ()
+            [| for target in staged.Targets -> target.Id |])
 
     /// The whole of a texture: tightly packed RGBA8, first row first.
-    member _.Readback(id: uint32) : Result<byte[], string> =
-        guarded (fun () ->
-            let resource = find resources id
-            match resource.Storage with
-            | Storage.Buffer _ -> reject "Only render targets can be read back"
-            | Storage.Target(texture, _) ->
-                let pixels = Array.zeroCreate<byte> (int resource.Bytes)
-                let staging =
-                    device.CreateBuffer { Size = resource.Bytes; Usage = BufferUsage.CopyDst; Label = "virgl-readback" }
-                try
-                    submit (fun encoder ->
-                        encoder.CopyTextureToBuffer(
-                            texture, 0u, 0u, resource.Width, resource.Height, staging, 0UL, resource.Width * 4u))
-                    device.ReadBuffer(staging, 0UL, pixels)
-                finally
-                    device.DestroyBuffer staging
-                pixels)
+    member _.Readback(id: uint32) : Result<byte[], string> = useImage id false readPixels
+
+    /// Readback through a GPU copy. Image-only backends cannot read a texture directly
+    /// if it was written by the host after it was last rendered to.
+    member internal _.ReadbackCopy(id: uint32) : Result<byte[], string> = useImage id true readPixels
+
+    /// Run f on the device texture of a resource, or on a GPU copy as for ReadbackCopy.
+    /// f must not keep the texture.
+    member internal _.WithImage(id: uint32, copied: bool, f: GpuTexture -> 'T) : Result<'T, string> =
+        useImage id copied (fun _ texture -> f texture)
 
     /// Destroy a resource and unbind it everywhere. Surfaces of it stay unusable even if
     /// the ID is used again.

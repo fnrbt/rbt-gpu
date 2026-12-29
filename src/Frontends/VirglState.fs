@@ -164,6 +164,8 @@ type Operation =
 type Staged() =
     member val Operations = ResizeArray<Operation>()
     member val Pipelines = HashSet<PipelineKey>()
+    /// Every resource that Operations clear or draw to.
+    member val Targets = HashSet<Resource>()
     member val Vertices = 0UL with get, set
     member val Pixels = 0UL with get, set
     member val ShaderUnits = 0 with get, set
@@ -175,6 +177,7 @@ type Staged() =
         this.Pixels <- this.Pixels + uint64 layers * uint64 target.Width * uint64 target.Height
         check (this.Operations.Count < MaxOperations && this.Pixels <= MaxPixels) "Stream exceeds the drawing limit"
         this.Operations.Add operation
+        this.Targets.Add target |> ignore
 
 // --- packets ----------------------------------------------------------------
 
