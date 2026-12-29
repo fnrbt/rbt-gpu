@@ -19,6 +19,9 @@
     <Compile Include="D3D9Format.fs" />
     <Compile Include="D3D9Alu.fs" />
     <Compile Include="D3D9Reader.fs" />
+    <Compile Include="TgsiReader.fs" />
+    <Compile Include="VirglState.fs" />
+    <Compile Include="Virgl.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

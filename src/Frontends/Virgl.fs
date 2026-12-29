@@ -1,0 +1,321 @@
+module Rbt.Gpu.Frontends.Virgl
+
+// A VirGL3D guest context rendered through IGpuDevice.
+//
+// Streams are fully decoded and validated by VirglState before any of them executes.
+// Resources are initialized to zero when created, so nothing can read stale memory.
+// Every submission is waited for, so host writes and destruction never race with it.
+
+open System
+open System.Collections.Generic
+open Rbt.Gpu.Device
+open Rbt.Gpu.Frontends.VirglState
+
+// --- limits -----------------------------------------------------------------
+
+let private MaxResources = 4096
+/// Also the largest upload and readback of a Render client, so it bounds transfers too.
+let private MaxResourceBytes = 67108864UL
+let private MaxTotalBytes = 536870912UL
+// Conservative portable limits. Exceeding what a native backend supports fails inside the
+// Render provider, which closes it for every client, so reject before creating anything.
+let private MaxTextureExtent = 4096u
+let private MaxBufferBytes = 4194304UL
+let private ZeroChunk = 1048576UL
+
+// --- helpers ----------------------------------------------------------------
+
+/// Run f, and undo if it does not complete. The original error still propagates.
+let private orUndo (undo: unit -> unit) (f: unit -> 'T) : 'T =
+    let mutable completed = false
+    try
+        let result = f ()
+        completed <- true
+        result
+    finally
+        if not completed then undo ()
+
+let private transparent: Color4 = { R = 0f; G = 0f; B = 0f; A = 0f }
+
+let private beginPass (encoder: IGpuCommandEncoder) view load color =
+    let attachment: RenderPassColorAttachment =
+        { View = view; LoadOp = load; StoreOp = StoreOp.Store; ClearValue = color }
+    encoder.BeginRenderPass { ColorAttachments = [| attachment |]; DepthStencilAttachment = Option.None; Label = "virgl" }
+
+let private clearView encoder view color = (beginPass encoder view LoadOp.Clear color).End()
+
+/// Rows of a validated transfer without padding. Data that has none is returned as is:
+/// padding between rows always makes it longer than the rows themselves.
+let private pack (data: byte[]) (pitch: uint64) (row: int) (rows: int) : byte[] =
+    if data.Length = row * rows then data
+    else
+        let packed = Array.zeroCreate<byte> (row * rows)
+        for y in 0 .. rows - 1 do Array.Copy(data, int64 y * int64 pitch, packed, int64 y * int64 row, int64 row)
+        packed
+
+/// One guest context. IDs and object handles are private to it. Invalid guest input
+/// returns Error and changes nothing; device exceptions propagate. The caller owns the
+/// device and must dispose this first. Neither may be used concurrently.
+[<Sealed>]
+type Context(device: IGpuDevice) =
+    do if isNull (box device) then nullArg "device"
+
+    let resources = Dictionary<uint32, Resource>()
+    let pipelines = Dictionary<PipelineKey, GpuRenderPipeline>()
+    /// Shaders that have at least one module.
+    let compiled = HashSet<Shader>()
+    let mutable totalBytes = 0UL
+    let mutable session = emptySession
+    let mutable disposed = false
+
+    let guarded (f: unit -> 'T) : Result<'T, string> =
+        if disposed then Error "VirGL context is disposed"
+        else
+            try Ok(f ())
+            with Rejected reason -> Error reason
+
+    let submit (record: IGpuCommandEncoder -> unit) =
+        let encoder = device.CreateCommandEncoder()
+        record encoder
+        let fence = device.Submit [| encoder.Finish() |]
+        // The device bounds its own waits; the work itself was bounded by validation.
+        if not (device.WaitFence(fence, UInt64.MaxValue)) then raise (TimeoutException "VirGL submission did not complete")
+
+    // --- resources ---
+
+    let createBuffer (size: uint64) =
+        let buffer =
+            device.CreateBuffer { Size = size; Usage = BufferUsage.Vertex ||| BufferUsage.CopyDst; Label = "virgl-buffer" }
+        orUndo (fun () -> device.DestroyBuffer buffer) (fun () ->
+            let zeros = Array.zeroCreate<byte> (int (min size ZeroChunk))
+            for offset in 0UL .. ZeroChunk .. size - 1UL do
+                let left = size - offset
+                device.WriteBuffer(buffer, offset, (if left >= uint64 zeros.Length then zeros else Array.zeroCreate (int left)))
+            Storage.Buffer buffer)
+
+    let createTarget (width: uint32) (height: uint32) =
+        let usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+        let image: TextureDescriptor =
+            { Width = width; Height = height; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+              Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm; Usage = usage; Label = "virgl-target" }
+        let texture = device.CreateTexture image
+        orUndo (fun () -> device.DestroyTexture texture) (fun () ->
+            let description: TextureViewDescriptor =
+                { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }
+            let view = device.CreateTextureView(texture, description)
+            orUndo (fun () -> device.DestroyTextureView view) (fun () ->
+                submit (fun encoder -> clearView encoder view transparent)
+                Storage.Target(texture, view)))
+
+    let destroyStorage storage =
+        match storage with
+        | Storage.Buffer buffer -> device.DestroyBuffer buffer
+        | Storage.Target(texture, view) ->
+            device.DestroyTextureView view
+            device.DestroyTexture texture
+
+    let writeTexture texture x y width height (packed: byte[]) =
+        let usage = BufferUsage.CopySrc ||| BufferUsage.CopyDst
+        let staging = device.CreateBuffer { Size = uint64 packed.Length; Usage = usage; Label = "virgl-upload" }
+        try
+            device.WriteBuffer(staging, 0UL, packed)
+            submit (fun encoder -> encoder.CopyBufferToTexture(staging, 0UL, width * 4u, texture, x, y, width, height))
+        finally
+            device.DestroyBuffer staging
+
+    // --- pipelines ---
+
+    let destroyModules (shader: Shader) =
+        for i in 0 .. shader.Modules.Length - 1 do
+            match shader.Modules[i] with
+            | ValueSome shaderModule ->
+                shader.Modules[i] <- ValueNone
+                device.DestroyShaderModule shaderModule
+            | ValueNone -> ()
+
+    let removePipelines (unwanted: PipelineKey -> bool) =
+        for key in pipelines.Keys |> Seq.filter unwanted |> Seq.toArray do
+            let pipeline = pipelines[key]
+            pipelines.Remove key |> ignore
+            device.DestroyRenderPipeline pipeline
+
+    /// Destroy pipelines and modules of shaders the session no longer has.
+    let collect () =
+        let live = liveShaders session
+        removePipelines (fun key -> not (live.Contains key.Vertex && live.Contains key.Fragment))
+        for shader in compiled |> Seq.filter (live.Contains >> not) |> Seq.toArray do
+            compiled.Remove shader |> ignore
+            destroyModules shader
+
+    let shaderModule (shader: Shader) kernel =
+        match shader.Modules[kernel] with
+        | ValueSome existing -> existing
+        | ValueNone ->
+            let description: ShaderModuleDescriptor =
+                { Source = ShaderModuleSource.IrKernel(shader.Kernels[kernel]); Label = "virgl-shader" }
+            let created = accept (device.CreateShaderModule description)
+            shader.Modules[kernel] <- ValueSome created
+            compiled.Add shader |> ignore
+            created
+
+    let createPipeline (key: PipelineKey) =
+        let target: ColorTargetState = { Format = TextureFormat.RGBA8Unorm; Blend = Option.None; WriteMask = key.Mask }
+        let vertex = shaderModule key.Vertex key.Kernel
+        let fragment = shaderModule key.Fragment 0
+        let description: RenderPipelineDescriptor =
+            { BindGroupLayouts = [||]
+              VertexShader = vertex
+              VertexEntryPoint = key.Vertex.Kernels[key.Kernel].Name
+              VertexBuffers = key.Layouts
+              FragmentShader = Some fragment
+              FragmentEntryPoint = key.Fragment.Kernels[0].Name
+              Targets = [| target |]
+              Primitive = { Topology = PrimitiveTopology.TriangleList; FrontFace = FrontFace.CCW; CullMode = CullMode.None }
+              DepthStencil = Option.None
+              Label = "virgl-pipeline" }
+        pipelines.Add(key, accept (device.CreateRenderPipeline description))
+
+    // --- execution ---
+
+    let drawInto (pass: IGpuRenderPass) (call: DrawCall) =
+        let area = call.Area
+        pass.SetPipeline(pipelines[call.Pipeline])
+        pass.SetViewport(area.X, area.Y, area.W, area.H, area.Near, area.Far)
+        call.Buffers |> Array.iteri (fun slot (struct (buffer, offset)) -> pass.SetVertexBuffer(uint32 slot, buffer, offset))
+        pass.Draw(call.Count, 1u, call.First, 0u)
+
+    /// Consecutive draws to one target share a pass.
+    let record (operations: ResizeArray<Operation>) (encoder: IGpuCommandEncoder) =
+        let mutable at = 0
+        while at < operations.Count do
+            match operations[at] with
+            | Operation.Clear(view, color) ->
+                clearView encoder view color
+                at <- at + 1
+            | Operation.Draw first ->
+                let pass = beginPass encoder first.Target LoadOp.Load transparent
+                let mutable drawing = true
+                while drawing do
+                    match operations[at] with
+                    | Operation.Draw call when call.Target = first.Target ->
+                        drawInto pass call
+                        at <- at + 1
+                        drawing <- at < operations.Count
+                    | _ -> drawing <- false
+                pass.End()
+
+    let execute (staged: Staged) =
+        if staged.Operations.Count > 0 then
+            let missing = staged.Pipelines |> Seq.filter (pipelines.ContainsKey >> not) |> Seq.toArray
+            if pipelines.Count + missing.Length > MaxPipelines then removePipelines (staged.Pipelines.Contains >> not)
+            for key in missing do createPipeline key
+            submit (record staged.Operations)
+
+    /// Create a zeroed resource: a byte buffer for vertices, or an RGBA8 render target.
+    /// Targets may also declare the sampler view binding, as Mesa does for any texture;
+    /// commands that would sample them are rejected.
+    member _.CreateResource
+        (id: uint32, target: uint32, format: uint32, bind: uint32, width: uint32, height: uint32, depth: uint32,
+         arraySize: uint32, lastLevel: uint32, nrSamples: uint32, flags: uint32) : Result<unit, string> =
+        guarded (fun () ->
+            check (id <> 0u && not (resources.ContainsKey id)) "Resource ID is zero or in use"
+            check (resources.Count < MaxResources) "Too many resources"
+            check (depth = 1u && arraySize = 1u && lastLevel = 0u && nrSamples <= 1u && flags = 0u)
+                "Layered, mipmapped, multisampled and flagged resources are not supported"
+            check (width > 0u && height > 0u) "Resource is empty"
+            let isBuffer = (target = 0u)
+            if isBuffer then
+                check (format = 64u && bind = 16u && height = 1u) "Unsupported buffer resource"
+                check (uint64 width <= MaxBufferBytes) "Buffer is too large"
+            else
+                check (target = 2u && format = 67u && (bind = 2u || bind = 10u)) "Unsupported texture resource"
+                check (width <= MaxTextureExtent && height <= MaxTextureExtent) "Texture is too large"
+            let bytes = if isBuffer then uint64 width else uint64 width * uint64 height * 4UL
+            check (bytes <= MaxResourceBytes) "Resource is too large"
+            check (bytes <= MaxTotalBytes - totalBytes) "Resource memory limit exceeded"
+            let storage = if isBuffer then createBuffer bytes else createTarget width height
+            let resource: Resource = { Id = id; Width = width; Height = height; Bytes = bytes; Storage = storage }
+            resources.Add(id, resource)
+            totalBytes <- totalBytes + bytes)
+
+    /// Write a box. A zero stride means tightly packed rows; data may end after the last
+    /// row or after that row's padding.
+    member _.TransferWrite
+        (id: uint32, level: uint32, x: uint32, y: uint32, z: uint32, width: uint32, height: uint32, depth: uint32,
+         stride: uint32, layerStride: uint32, data: byte[]) : Result<unit, string> =
+        guarded (fun () ->
+            let resource = find resources id
+            check (level = 0u && z = 0u && depth = 1u) "Invalid transfer level or layer"
+            check (width > 0u && height > 0u) "Transfer is empty"
+            // Bounded even when most of the data is padding.
+            check (uint64 stride <= MaxResourceBytes && uint64 layerStride <= MaxResourceBytes) "Transfer stride is too large"
+            check (not (isNull data) && uint64 data.Length <= MaxResourceBytes) "Transfer data is missing or too large"
+            check (uint64 x + uint64 width <= uint64 resource.Width && uint64 y + uint64 height <= uint64 resource.Height)
+                "Transfer exceeds the resource"
+            let texel = match resource.Storage with Storage.Buffer _ -> 1UL | Storage.Target _ -> 4UL
+            let row = uint64 width * texel
+            let pitch = if stride = 0u then row else uint64 stride
+            check (pitch >= row && pitch % texel = 0UL) "Invalid transfer stride"
+            // Height is at most MaxTextureExtent, so none of this can wrap.
+            let needed = pitch * uint64 (height - 1u) + row
+            check (layerStride = 0u || uint64 layerStride >= needed) "Invalid transfer layer stride"
+            check (uint64 data.Length >= needed && uint64 data.Length <= pitch * uint64 height)
+                "Transfer data has the wrong length"
+            let packed = pack data pitch (int row) (int height)
+            match resource.Storage with
+            | Storage.Buffer buffer -> device.WriteBuffer(buffer, uint64 x, packed)
+            | Storage.Target(texture, _) -> writeTexture texture x y width height packed)
+
+    /// Execute one command stream, all of it or, if any part is invalid, none of it.
+    member _.Submit(words: uint32[]) : Result<unit, string> =
+        guarded (fun () ->
+            let next, staged = decode resources session words
+            // Also drops anything compiled for this stream if it fails. Shaders that the
+            // stream itself destroys are collected afterwards.
+            orUndo collect (fun () -> execute staged)
+            session <- next
+            if compiled.Count > 0 then collect ())
+
+    /// The whole of a render target: tightly packed RGBA8, first row first.
+    member _.Readback(id: uint32) : Result<byte[], string> =
+        guarded (fun () ->
+            let resource = find resources id
+            match resource.Storage with
+            | Storage.Buffer _ -> reject "Only render targets can be read back"
+            | Storage.Target(texture, _) ->
+                let pixels = Array.zeroCreate<byte> (int resource.Bytes)
+                let staging =
+                    device.CreateBuffer { Size = resource.Bytes; Usage = BufferUsage.CopyDst; Label = "virgl-readback" }
+                try
+                    submit (fun encoder ->
+                        encoder.CopyTextureToBuffer(
+                            texture, 0u, 0u, resource.Width, resource.Height, staging, 0UL, resource.Width * 4u))
+                    device.ReadBuffer(staging, 0UL, pixels)
+                finally
+                    device.DestroyBuffer staging
+                pixels)
+
+    /// Destroy a resource and unbind it everywhere. Surfaces of it stay unusable even if
+    /// the ID is used again.
+    member _.DestroyResource(id: uint32) : Result<unit, string> =
+        guarded (fun () ->
+            let resource = find resources id
+            session <- unbindResource resource session
+            resources.Remove id |> ignore
+            totalBytes <- totalBytes - resource.Bytes
+            destroyStorage resource.Storage)
+
+    /// Destroy every GPU object of this context, but not the device.
+    member _.Dispose() : unit =
+        if not disposed then
+            disposed <- true
+            session <- emptySession
+            removePipelines (fun _ -> true)
+            for shader in compiled do destroyModules shader
+            compiled.Clear()
+            for resource in resources.Values do destroyStorage resource.Storage
+            resources.Clear()
+            totalBytes <- 0UL
+
+    interface IDisposable with
+        member this.Dispose() = this.Dispose()

@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Capture unmodified Mesa virpipe into triangle.json and triangle-alt.json.
+
+Mesa's virgl driver talks to a small vtest v0 server in this file, backed by the
+installed libvirglrenderer on llvmpipe. Payloads are recorded verbatim. The files
+are written only if, for both cases, virgl readback, the host's copy of the target
+and a separate llvmpipe render all match exactly.
+
+Regenerate from the repository root with:
+    python3 -I -B tests/virgl-input/capture.py
+Needs Python 3 on little-endian Linux, Mesa EGL/GLES2 with virpipe and llvmpipe, and
+libvirglrenderer. Observed working with Mesa 25.2.8 and libvirglrenderer 1.0.0.
+"""
+
+import ctypes as C
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import sys
+import tempfile
+
+WIDTH, HEIGHT = 32, 24
+VERTEX_SHADER = b"attribute vec4 p; void main(){gl_Position=p;}"
+BLUE = b"\0\0\xff\xff"
+# Pixel corners (2,3), (26,6), (6,21), or their mirror image; no edge crosses a
+# pixel center, so coverage is exactly the area, (24*18 - 4*3) / 2.
+TRIANGLE_PIXELS = 210
+
+
+def case(sign, red, green):
+    """Return (vertices, fragment shader, RGBA8 triangle color)."""
+    return (struct.pack("<12f", -0.875 * sign, -0.75, 0, 1, 0.625 * sign, -0.5, 0, 1,
+                        -0.625 * sign, 0.75, 0, 1),
+            b"precision highp float; void main(){gl_FragColor=vec4(%d.,%d.,0.,1.);}" % (red, green),
+            bytes((255 * red, 255 * green, 0, 255)))
+
+
+CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1)}
+
+TIMEOUT = 60
+MAX_PAYLOAD = 64 << 10
+MAX_TOTAL = 512 << 10
+MAX_PACKETS = 128
+FORK = multiprocessing.get_context("fork")
+
+# vtest command ids. Header is <length, id>; length is in dwords, except for
+# CREATE_RENDERER where it is in bytes.
+GET_CAPS, CREATE, UNREF, GET, PUT, SUBMIT, BUSY_WAIT, CREATE_RENDERER, GET_CAPS2, PING = range(1, 11)
+NAMES = dict(enumerate(
+    "GET_CAPS CREATE UNREF GET PUT SUBMIT BUSY_WAIT CREATE_RENDERER GET_CAPS2 PING".split(), 1))
+# PUT is an 11-dword header plus the 48 vertex bytes.
+FIXED_DWORDS = {GET_CAPS: 0, CREATE: 10, UNREF: 1, GET: 11, PUT: 11 + 12, BUSY_WAIT: 2,
+                GET_CAPS2: 0, PING: 0}
+CREATE_FIELDS = ("handle target format bind width height depth array_size "
+                 "last_level nr_samples flags").split()
+TRANSFER_FIELDS = "handle level stride layer_stride x y z width height depth size".split()
+
+PIPE_BUFFER, PIPE_TEXTURE_2D = 0, 2
+BIND_RENDER_TARGET = 1 << 1
+FORMAT_R8G8B8A8_UNORM = 67
+USE_EGL, USE_SURFACELESS = 1 << 0, 1 << 3
+CONTEXT = 1
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+# ---- virglrenderer backend ----
+
+WRITE_FENCE = C.CFUNCTYPE(None, C.c_void_p, C.c_uint32)
+
+
+class Callbacks(C.Structure):
+    # Version 1; the three GL context callbacks stay null because virglrenderer uses EGL.
+    _fields_ = [("version", C.c_int), ("write_fence", WRITE_FENCE), ("unused", C.c_void_p * 3)]
+
+
+class ResourceArgs(C.Structure):
+    _fields_ = [(name, C.c_uint32) for name in CREATE_FIELDS]
+
+
+class Box(C.Structure):
+    _fields_ = [(name, C.c_uint32) for name in ("x", "y", "z", "w", "h", "d")]
+
+
+class Iovec(C.Structure):
+    _fields_ = [("base", C.c_void_p), ("length", C.c_size_t)]
+
+
+class Backend:
+    def __init__(self):
+        self.lib = C.CDLL("libvirglrenderer.so.1")
+        for name in ("get_cap_set", "fill_caps", "ctx_attach_resource", "ctx_detach_resource",
+                     "resource_unref", "context_destroy", "cleanup"):
+            getattr(self.lib, "virgl_renderer_" + name).restype = None
+        self.finish = C.CDLL("libGLESv2.so.2").glFinish
+        self.finish.restype = None
+        self.callbacks = Callbacks(version=1, write_fence=WRITE_FENCE(lambda cookie, fence: None))
+        self.check("init", C.byref(self.callbacks), USE_EGL | USE_SURFACELESS, C.byref(self.callbacks))
+
+    def call(self, name, *args):
+        return getattr(self.lib, "virgl_renderer_" + name)(*args)
+
+    def check(self, name, *args):
+        result = self.call(name, *args)
+        require(result == 0, f"virgl_renderer_{name} returned {result}")
+
+    def caps(self, capset):
+        version, size = C.c_uint32(), C.c_uint32()
+        self.call("get_cap_set", capset, C.byref(version), C.byref(size))
+        require(0 < size.value <= 65536, f"capset {capset} has size {size.value}")
+        data = C.create_string_buffer(size.value)
+        self.call("fill_caps", capset, 1, data)
+        return data.raw
+
+    def create(self, event):
+        args = ResourceArgs(*(event[name] for name in CREATE_FIELDS))
+        self.check("resource_create", C.byref(args), None, 0)
+        self.call("ctx_attach_resource", CONTEXT, event["handle"])
+
+    def unref(self, handle):
+        self.call("ctx_detach_resource", CONTEXT, handle)
+        self.call("resource_unref", handle)
+
+    def submit(self, data):
+        self.check("submit_cmd", C.create_string_buffer(data, len(data)), CONTEXT, len(data) // 4)
+
+    def transfer(self, direction, t, data):
+        """Run a "read" or "write" transfer on a copy of data; return the copy."""
+        buffer = C.create_string_buffer(data, len(data))
+        iov = Iovec(C.addressof(buffer), len(data))
+        box = Box(t["x"], t["y"], t["z"], t["width"], t["height"], t["depth"])
+        self.check(f"transfer_{direction}_iov", t["handle"], CONTEXT, t["level"], t["stride"],
+                   t["layer_stride"], C.byref(box), C.c_uint64(0), C.byref(iov), 1)
+        return buffer.raw
+
+    def close(self):
+        self.call("context_destroy", CONTEXT)
+        self.call("cleanup", C.byref(self.callbacks))
+
+
+# ---- vtest v0 server ----
+
+def receive(connection, size, eof_ok=False):
+    data = bytearray()
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            require(eof_ok and not data, "connection closed inside a packet")
+            return None
+        data += chunk
+    return bytes(data)
+
+
+def serve(vertices, listener, client_pid):
+    """Serve one Mesa client; return (target handle, target pixels, events)."""
+    backend = Backend()
+    listener.settimeout(TIMEOUT)
+    connection, _ = listener.accept()
+    listener.close()
+    connection.settimeout(TIMEOUT)
+    pid, uid, _ = struct.unpack("3i", connection.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    require((pid, uid) == (client_pid, os.getuid()), "unexpected vtest peer")
+
+    events, live = [], {}  # live maps each handle to its create event.
+    target = pixels = None  # Set by the only GET; nothing after it is recorded.
+    ready, total = False, 0
+
+    for number in range(MAX_PACKETS + 1):
+        header = receive(connection, 8, eof_ok=True)
+        if header is None:
+            break
+        require(number < MAX_PACKETS, "too many packets")
+        length, command = struct.unpack("<2I", header)
+        name = NAMES.get(command)
+        require(name, f"unsupported vtest command {command}")
+        require(length == FIXED_DWORDS.get(command, length), f"bad {name} length {length}")
+        require((command == CREATE_RENDERER) != ready, f"{name} out of order")
+        require(pixels is None or command not in (CREATE, GET, PUT), f"{name} after readback")
+        size = length if command == CREATE_RENDERER else length * 4
+        total += size
+        require(size <= MAX_PAYLOAD and total <= MAX_TOTAL, f"{name} is too large")
+        payload = receive(connection, size)
+
+        if command == CREATE_RENDERER:
+            require(0 < length <= 64, "bad renderer name length")
+            backend.check("context_create", CONTEXT, length, payload)
+            ready = True
+
+        elif command == PING:
+            pass  # v0 servers do not answer; the BUSY_WAIT that follows tells Mesa so.
+
+        elif command in (GET_CAPS, GET_CAPS2):
+            capset = 2 if command == GET_CAPS2 else 1
+            caps = backend.caps(capset)
+            connection.sendall(struct.pack("<2I", len(caps) + 1, capset) + caps)
+
+        elif command == BUSY_WAIT:
+            backend.finish()
+            connection.sendall(struct.pack("<3I", 1, BUSY_WAIT, 0))
+
+        elif command == CREATE:
+            event = {"op": "create", **dict(zip(CREATE_FIELDS, (*struct.unpack("<10I", payload), 0)))}
+            handle = event["handle"]
+            require(handle and handle not in live, f"bad new handle {handle}")
+            backend.create(event)
+            live[handle] = event
+            events.append(event)
+
+        elif command == UNREF:
+            handle, = struct.unpack("<I", payload)
+            require(pixels is not None and handle in live, f"unexpected unref of handle {handle}")
+            backend.unref(handle)
+            del live[handle]
+
+        elif command == SUBMIT:
+            backend.submit(payload)
+            if pixels is None:
+                require(not any(path in payload for path in (b"/home/", b"/tmp/", b"/usr/")),
+                        "command stream contains a path")
+                events.append({"op": "submit", "data": payload.hex()})
+
+        else:  # GET or PUT
+            fields = dict(zip(TRANSFER_FIELDS, struct.unpack_from("<11I", payload)))
+            handle, data_size = fields["handle"], fields.pop("size")
+            require(handle in live, f"{name} of unknown handle {handle}")
+            resource = live[handle]
+            shape = tuple(resource[key] for key in ("target", "width", "height", "depth"))
+            if command == PUT:
+                data = payload[44:]
+                require(data == vertices and data_size == len(vertices), "PUT is not the vertices")
+                box = {"level": 0, "x": 0, "y": 0, "z": 0,
+                       "width": data_size, "height": 1, "depth": 1}
+                require(shape == (PIPE_BUFFER, data_size, 1, 1) and box.items() <= fields.items(),
+                        f"PUT is not a whole buffer: {fields}")
+                backend.transfer("write", fields, data)
+                events.append({"op": "put", **fields, "data": data.hex()})
+            else:
+                require([event["op"] for event in events] == ["create", "create", "put", "submit"],
+                        "unexpected commands before readback")
+                require(shape == (PIPE_TEXTURE_2D, WIDTH, HEIGHT, 1)
+                        and resource["format"] == FORMAT_R8G8B8A8_UNORM
+                        and resource["bind"] & BIND_RENDER_TARGET, "GET is not of the RGBA8 target")
+                require(data_size == WIDTH * HEIGHT * 4 and fields == {
+                    "handle": handle, "level": 0, "stride": WIDTH * 4, "layer_stride": 0,
+                    "x": 0, "y": 0, "z": 0, "width": WIDTH, "height": HEIGHT, "depth": 1,
+                }, f"GET is not the whole target: {fields}, size {data_size}")
+                target, pixels = handle, backend.transfer("read", fields, bytes(data_size))
+                connection.sendall(pixels)
+
+    connection.close()
+    require(pixels is not None, "Mesa never read the target back")
+    backend.close()
+    return target, pixels, events
+
+
+# ---- GLES2 client ----
+
+def render(vertices, fragment_shader, listener=None):
+    """Draw the triangle; return (RGBA8 bottom row first, GL_RENDERER, GL_VERSION)."""
+    if listener:
+        listener.close()
+    egl, gl = C.CDLL("libEGL.so.1"), C.CDLL("libGLESv2.so.2")
+    pointer, integer = C.c_void_p, C.c_int
+    for name, result, *arguments in (
+            ("eglGetPlatformDisplay", pointer, C.c_uint, pointer, pointer),
+            ("eglInitialize", C.c_uint, pointer, pointer, pointer),
+            ("eglBindAPI", C.c_uint, C.c_uint),
+            ("eglChooseConfig", C.c_uint, pointer, pointer, pointer, integer, pointer),
+            ("eglCreateContext", pointer, pointer, pointer, pointer, pointer),
+            ("eglMakeCurrent", C.c_uint, pointer, pointer, pointer, pointer),
+            ("eglDestroyContext", C.c_uint, pointer, pointer),
+            ("eglTerminate", C.c_uint, pointer)):
+        function = getattr(egl, name)
+        function.restype, function.argtypes = result, arguments
+
+    def egl_call(name, *args):
+        result = getattr(egl, name)(*args)
+        require(result, f"{name} failed: {egl.eglGetError():#x}")
+        return result
+
+    display = egl_call("eglGetPlatformDisplay", 0x31DD, None, None)  # SURFACELESS_MESA
+    egl_call("eglInitialize", display, None, None)
+    egl_call("eglBindAPI", 0x30A0)  # OPENGL_ES_API
+    config, count = pointer(), integer()
+    # SURFACE_TYPE=PBUFFER_BIT, RENDERABLE_TYPE=OPENGL_ES2_BIT, NONE
+    egl_call("eglChooseConfig", display, (integer * 5)(0x3033, 1, 0x3040, 4, 0x3038),
+             C.byref(config), 1, C.byref(count))
+    require(count.value, "no GLES2 EGL config")
+    # CONTEXT_CLIENT_VERSION=2, NONE
+    context = egl_call("eglCreateContext", display, config, None,
+                       (integer * 3)(0x3098, 2, 0x3038))
+    egl_call("eglMakeCurrent", display, None, None, context)
+
+    gl.glGetString.restype = C.c_char_p
+    renderer = (gl.glGetString(0x1F01) or b"").decode()
+    version = (gl.glGetString(0x1F02) or b"").decode()
+    print(f"GL_RENDERER={renderer} GL_VERSION={version}", file=sys.stderr)
+
+    def generate(name):
+        value = C.c_uint()
+        getattr(gl, name)(1, C.byref(value))
+        return value.value
+
+    status = integer()
+    program = gl.glCreateProgram()
+    for kind, source in ((0x8B31, VERTEX_SHADER), (0x8B30, fragment_shader)):
+        shader = gl.glCreateShader(kind)
+        gl.glShaderSource(shader, 1, C.byref(C.c_char_p(source)), None)
+        gl.glCompileShader(shader)
+        gl.glGetShaderiv(shader, 0x8B81, C.byref(status))  # COMPILE_STATUS
+        require(status.value, "shader compilation failed")
+        gl.glAttachShader(program, shader)
+    gl.glBindAttribLocation(program, 0, b"p")
+    gl.glLinkProgram(program)
+    gl.glGetProgramiv(program, 0x8B82, C.byref(status))  # LINK_STATUS
+    require(status.value, "program link failed")
+    gl.glUseProgram(program)
+
+    texture_2d, framebuffer, array_buffer = 0x0DE1, 0x8D40, 0x8892
+    rgba, unsigned_byte = 0x1908, 0x1401
+    texture = generate("glGenTextures")
+    gl.glBindTexture(texture_2d, texture)
+    for parameter, value in ((0x2801, 0x2600), (0x2800, 0x2600),   # MIN/MAG_FILTER=NEAREST
+                             (0x2802, 0x812F), (0x2803, 0x812F)):  # WRAP_S/T=CLAMP_TO_EDGE
+        gl.glTexParameteri(texture_2d, parameter, value)
+    gl.glTexImage2D(texture_2d, 0, rgba, WIDTH, HEIGHT, 0, rgba, unsigned_byte, None)
+    gl.glBindFramebuffer(framebuffer, generate("glGenFramebuffers"))
+    gl.glFramebufferTexture2D(framebuffer, 0x8CE0, texture_2d, texture, 0)  # COLOR_ATTACHMENT0
+    require(gl.glCheckFramebufferStatus(framebuffer) == 0x8CD5, "framebuffer incomplete")
+
+    gl.glViewport(0, 0, WIDTH, HEIGHT)
+    gl.glDisable(0x0BD0)  # DITHER
+    gl.glClearColor(*map(C.c_float, (0, 0, 1, 1)))
+    gl.glClear(0x4000)  # COLOR_BUFFER_BIT
+    gl.glBindBuffer(array_buffer, generate("glGenBuffers"))
+    gl.glBufferData(array_buffer, C.c_ssize_t(len(vertices)), vertices, 0x88E4)  # STATIC_DRAW
+    gl.glEnableVertexAttribArray(0)
+    gl.glVertexAttribPointer(0, 4, 0x1406, 0, 16, None)  # FLOAT
+    gl.glDrawArrays(4, 0, 3)  # TRIANGLES
+    pixels = C.create_string_buffer(WIDTH * HEIGHT * 4)
+    gl.glReadPixels(0, 0, WIDTH, HEIGHT, rgba, unsigned_byte, pixels)
+    error = gl.glGetError()
+    require(error == 0, f"GL error {error:#x}")
+
+    egl_call("eglMakeCurrent", display, None, None, None)
+    egl_call("eglDestroyContext", display, context)
+    egl_call("eglTerminate", display)
+    return pixels.raw, renderer, version
+
+
+# ---- process control ----
+
+def child(result, driver, socket_path, function, args):
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(TIMEOUT)  # Bounds hangs inside native code too.
+    os.environ.clear()
+    os.environ.update({
+        "LC_ALL": "C",
+        "EGL_PLATFORM": "surfaceless",
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "GALLIUM_DRIVER": driver,
+        "MESA_SHADER_CACHE_DISABLE": "true",
+        "LP_NUM_THREADS": "1",
+        "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+    })
+    if socket_path:
+        os.environ["VTEST_SOCKET_NAME"] = socket_path
+    result.send(function(*args))
+
+
+def start(children, name, driver, function, *args, socket_path=None):
+    receiver, sender = FORK.Pipe(duplex=False)
+    process = FORK.Process(name=name, target=child,
+                           args=(sender, driver, socket_path, function, args))
+    process.start()
+    children.append(process)
+    sender.close()
+    return process, receiver
+
+
+def finish(process, receiver):
+    require(receiver.poll(TIMEOUT + 5), f"{process.name} timed out")
+    try:
+        result = receiver.recv()
+    except EOFError:
+        raise RuntimeError(f"{process.name} failed; see stderr above") from None
+    process.join(5)
+    require(process.exitcode == 0, f"{process.name} exit code {process.exitcode}")
+    return result
+
+
+def capture(vertices, fragment_shader, color):
+    """Render one case in fresh processes; return its checked JSON document."""
+    children = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="virgl-capture-", dir="/tmp") as directory:
+            path = os.path.join(directory, "vtest.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(path)
+                listener.listen(1)
+                # The client starts first, so the server knows which PID to accept.
+                client = start(children, "virgl client", "virpipe", render, vertices,
+                               fragment_shader, listener, socket_path=path)
+                server = start(children, "vtest server", "llvmpipe", serve, vertices,
+                               listener, client[0].pid)
+            rgba, renderer, version = finish(*client)
+            target, host_rgba, events = finish(*server)
+        baseline, baseline_renderer, baseline_version = finish(
+            *start(children, "llvmpipe baseline", "llvmpipe", render, vertices, fragment_shader))
+    finally:
+        for process in children:
+            if process.is_alive():
+                process.kill()
+            process.join()
+
+    require(renderer.startswith("virgl") and "llvmpipe" in renderer.lower(),
+            f"client is not virgl on llvmpipe: {renderer}")
+    require(baseline_renderer.startswith("llvmpipe"),
+            f"baseline is not llvmpipe: {baseline_renderer}")
+    # Any Mesa will do, but both renders must use the same one.
+    mesa = version.partition("Mesa ")[2]
+    require(mesa and mesa == baseline_version.partition("Mesa ")[2],
+            f"Mesa versions missing or different: {version} / {baseline_version}")
+    require(rgba == host_rgba, "glReadPixels differs from the host target")
+    require(rgba == baseline, "virgl differs from llvmpipe")
+    pixels = [rgba[i:i + 4] for i in range(0, len(rgba), 4)]
+    require(set(pixels) == {color, BLUE}, f"image is not a {color.hex()} triangle on blue")
+    require(pixels.count(color) == TRIANGLE_PIXELS,
+            f"triangle covers {pixels.count(color)} pixels, expected {TRIANGLE_PIXELS}")
+
+    return {
+        "width": WIDTH,
+        "height": HEIGHT,
+        "target": target,
+        "events": events,
+        "rgba": rgba.hex(),
+        "provenance": {
+            "generator": "tests/virgl-input/capture.py",
+            "vtest_protocol": 0,
+            "renderer": renderer,
+            "version": version,
+            "baseline_renderer": baseline_renderer,
+            "baseline_version": baseline_version,
+        },
+    }
+
+
+def write(path, text):
+    """Replace path atomically; a symlink there is replaced, not followed."""
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with open(descriptor, "w", encoding="utf-8") as file:
+            os.fchmod(descriptor, 0o644)
+            file.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def main():
+    require(len(sys.argv) == 1, "this program takes no arguments")
+    require(sys.platform == "linux" and sys.byteorder == "little", "needs little-endian Linux")
+    require(not any(os.environ.get(name) for name in ("LD_PRELOAD", "LD_LIBRARY_PATH")),
+            "unset LD_PRELOAD and LD_LIBRARY_PATH to use the installed libraries")
+
+    documents = {}
+    for name, arguments in CASES.items():
+        print(f"== {name}", file=sys.stderr)
+        documents[name] = capture(*arguments)
+    for name, document in documents.items():
+        write(Path(__file__).resolve().with_name(name), json.dumps(document, indent=1) + "\n")
+        print(f"wrote {name}: {len(document['events'])} events, target {document['target']}",
+              file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError) as error:
+        sys.exit(f"capture failed: {error}")
