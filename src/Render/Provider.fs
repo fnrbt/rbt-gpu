@@ -334,6 +334,7 @@ type Connection
 
     let gate = obj ()
     let mutable closed: string = null
+    let mutable cleanupFailed = false
     let mutable lastSerial = 0UL
     let mutable lastHandle = 0UL
     let mutable objects = 0
@@ -1045,7 +1046,7 @@ type Connection
     /// Drop all connection state, then idle and dispose the device exactly once.
     /// This blocks for as long as the backend's WaitIdle and Dispose do. It never
     /// throws: cleanup failures are appended to the closed reason and returned, but
-    /// only by the call that did the cleanup.
+    /// only by the call that did the cleanup. cleanupFailed records them for good.
     let close (reason: string) : exn option =
         if not (isNull closed) then Option.None
         else
@@ -1077,6 +1078,7 @@ type Connection
             try device.Dispose() with error -> errors.Add error
             if errors.Count = 0 then Option.None
             else
+                cleanupFailed <- true
                 // The message includes those of the inner exceptions.
                 let failure = AggregateException("Device cleanup failed", errors)
                 closed <- closed + "; " + failure.Message
@@ -1107,6 +1109,11 @@ type Connection
     member internal _.ExecuteForPresent(batch: Batch, presentId: uint64)
         : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
         execute batch (ValueSome presentId)
+
+    /// Whether idling or disposing the device raised when the connection closed, on
+    /// its own or by Dispose. The device may then still hold resources. Never reset;
+    /// false while the connection is open.
+    member _.CleanupFailed : bool = lock gate (fun () -> cleanupFailed)
 
     interface IDisposable with
         /// Raises if this call closes the connection and device cleanup fails. The

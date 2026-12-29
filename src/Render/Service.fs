@@ -228,6 +228,11 @@ type Session
                     close error.Message |> ignore // closed includes any cleanup failure
                     Error closed)
 
+    /// Whether device cleanup failed when the session closed, on its own or by
+    /// Dispose. The device may then still hold resources. Never reset; false while
+    /// the session is open.
+    member _.CleanupFailed : bool = connection.CleanupFailed
+
     interface IDisposable with
         /// Raises if this call closes the session and device cleanup fails. The
         /// session is closed regardless, and disposing it again does nothing.

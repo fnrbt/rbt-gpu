@@ -194,6 +194,34 @@ type VirglDevice(transport: IVirglTransport) =
     let mutable lastFence = 0UL
     let mutable disposed = false
 
+#if RBT_GPU_QA
+    // Depth-tested indexed draws per color texture, for QA builds only. Each recorded
+    // entry is a texture, whether its earlier contents were replaced, draws and indices.
+    let qaRecorded = List<struct (uint64 * bool * int * uint64)>()
+    // What has been submitted successfully since each texture's last export.
+    let qaDrawn = Dictionary<uint64, struct (int * uint64)>()
+    let mutable qaExported = struct (0, 0UL)
+
+    let qaCommit () =
+        for entry in qaRecorded do
+            let struct (texture, replaced, draws, indices) = entry
+            let struct (oldDraws, oldIndices) =
+                match qaDrawn.TryGetValue texture with
+                | true, drawn when not replaced -> drawn
+                | _ -> struct (0, 0UL)
+            qaDrawn.[texture] <- struct (oldDraws + draws, oldIndices + indices)
+        qaRecorded.Clear()
+
+    /// Whether the pipeline writes color, and tests and writes depth.
+    let qaTestsDepth (rp: VRenderPipeline) =
+        rp.Fs.IsSome
+        && rp.Desc.Targets |> Array.exists (fun t -> t.WriteMask <> ColorWriteMask.None)
+        && (match rp.Desc.DepthStencil with
+            | Some ds ->
+                ds.DepthWriteEnabled && ds.DepthCompare <> CompareFunction.Always && ds.DepthCompare <> CompareFunction.Never
+            | Option.None -> false)
+#endif
+
     let bytesPerTexel = function
         | RGBA16Float -> 8
         | RGBA32Float -> 16
@@ -356,6 +384,10 @@ type VirglDevice(transport: IVirglTransport) =
         let mutable indexBinding = ValueNone
         let boundVbs = Dictionary<uint32, uint64 * uint64>() // slot -> (bufId, offset)
         let boundBgs = Dictionary<uint32, VBindGroup>()
+#if RBT_GPU_QA
+        let mutable qaDraws = 0
+        let mutable qaIndices = 0UL
+#endif
 
         let bindResources (rp: VRenderPipeline) =
             let bindStage (shader: VShader) (shaderType: uint32) =
@@ -457,7 +489,16 @@ type VirglDevice(transport: IVirglTransport) =
                         let mode = topologyToPipe rp.Desc.Primitive.Topology
                         if not viewportEmpty then
                             cb.DrawVbo(0u, count, mode, true, inst, bias, firstInst, 0u, UInt32.MaxValue)
+#if RBT_GPU_QA
+                            if count > 0u && inst > 0u && zHandle <> 0u && qaTestsDepth rp then
+                                qaDraws <- qaDraws + 1
+                                qaIndices <- qaIndices + uint64 count
+#endif
                 | Option.None -> ()
+#if RBT_GPU_QA
+        for ca in rpDesc.ColorAttachments do
+            qaRecorded.Add(struct (views.[ca.View.Id].TexId, (ca.LoadOp = LoadOp.Clear), qaDraws, qaIndices))
+#endif
 
     let recordComputePass (cb: VirglCommandBuffer) (ops: ComputeOp list) =
         let mutable curPipe : VComputePipeline option = Option.None
@@ -508,6 +549,9 @@ type VirglDevice(transport: IVirglTransport) =
     /// exported once; rendering into the texture again makes a new one.
     member _.ExportImage(texture: GpuTexture) : int =
         if disposed then raise (ObjectDisposedException "VirglDevice")
+#if RBT_GPU_QA
+        qaExported <- struct (0, 0UL)
+#endif
         match textures.TryGetValue texture.Id with
         | false, _ -> invalidArg "texture" "Unknown or destroyed VirGL texture"
         | true, t ->
@@ -518,8 +562,22 @@ type VirglDevice(transport: IVirglTransport) =
                 waitForSubmission ()
                 let ticket = images.ExportImage t.ResId
                 if ticket <= 0 then invalidOp "VirGL transport returned an invalid image ticket"
+#if RBT_GPU_QA
+                match qaDrawn.TryGetValue texture.Id with
+                | true, drawn ->
+                    qaExported <- drawn
+                    qaDrawn.Remove texture.Id |> ignore
+                | _ -> ()
+#endif
                 ticket
             | _ -> invalidOp "VirGL transport does not support image export"
+
+#if RBT_GPU_QA
+    /// The depth-tested indexed draws, and their total index count, submitted to the
+    /// texture of the last ExportImage call since its previous export or clear. Zeros
+    /// if that call failed.
+    member _.LastExportDraws : struct (int * uint64) = qaExported
+#endif
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
@@ -611,6 +669,9 @@ type VirglDevice(transport: IVirglTransport) =
                 waitForSubmission ()
                 transport.DestroyResource t.ResId
                 textures.Remove tex.Id |> ignore
+#if RBT_GPU_QA
+                qaDrawn.Remove tex.Id |> ignore
+#endif
             | _ -> ()
 
         member _.WriteTexture(tex, data, rowStride, width, height) =
@@ -623,6 +684,9 @@ type VirglDevice(transport: IVirglTransport) =
                     invalidArg "data" "VirGL texture write out of bounds"
                 waitForSubmission ()
                 transport.UploadResource(t.ResId, 0u, 0u, 0u, 0u, width, height, 1u, uint32 pitch, data)
+#if RBT_GPU_QA
+                qaDrawn.Remove tex.Id |> ignore
+#endif
             | _ -> ()
 
         member _.CreateTextureView(tex, desc) =
@@ -844,10 +908,16 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.Submit(cbs) =
             let cb = VirglCommandBuffer()
+#if RBT_GPU_QA
+            qaRecorded.Clear() // Left over if an earlier submission failed.
+#endif
             let finishForTransfer () =
                 if cb.Count > 0 then
                     lastFence <- transport.Submit3d (cb.ToArray())
                     cb.ClearBuffer()
+#if RBT_GPU_QA
+                    qaCommit ()
+#endif
                 waitForSubmission ()
 
             // Only texel bytes participate in a copy. Padding belongs to the
@@ -900,6 +970,9 @@ type VirglDevice(transport: IVirglTransport) =
                             match buffers.TryGetValue srcId, textures.TryGetValue dstId with
                             | (true, s), (true, d) ->
                                 copyRows true s sOff stride d x y w h
+#if RBT_GPU_QA
+                                qaRecorded.Add(struct (dstId, true, 0, 0UL))
+#endif
                             | _ -> ()
                         | CmdCopyTexToBuf(srcId, x, y, w, h, dstId, dOff, stride) ->
                             match textures.TryGetValue srcId, buffers.TryGetValue dstId with
@@ -912,10 +985,16 @@ type VirglDevice(transport: IVirglTransport) =
                                 cb.Blit(0xFu, Pipe.FilterNearest, false, 0u, 0u, w, h,
                                         d.ResId, 0u, d.VirglFormat, 0u, 0u, 0u, w, h, 1u,
                                         s.ResId, 0u, s.VirglFormat, 0u, 0u, 0u, w, h, 1u)
+#if RBT_GPU_QA
+                                qaRecorded.Add(struct (dstId, true, 0, 0UL))
+#endif
                             | _ -> ()
 
             if cb.Count > 0 then
                 lastFence <- transport.Submit3d (cb.ToArray())
+#if RBT_GPU_QA
+            qaCommit ()
+#endif
             { Id = lastFence }
 
         member _.WaitFence(fence, timeoutNs) =
