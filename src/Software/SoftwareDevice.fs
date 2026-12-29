@@ -13,6 +13,11 @@ let mutable private nextDevice = 0L
 let private result f =
     try Ok (f ()) with :? InvalidOperationException as e -> Error e.Message
 
+let private withoutSrgb = function
+    | RGBA8UnormSrgb -> RGBA8Unorm
+    | BGRA8UnormSrgb -> BGRA8Unorm
+    | format -> format
+
 type private Commands = { Dependencies: HashSet<uint64>; Steps: ResizeArray<unit -> unit> }
 type private Group = { Layout: GpuBindGroupLayout; Values: BindGroupEntry[] }
 
@@ -26,7 +31,7 @@ type private Device() =
     let alive = HashSet<uint64>()
     let buffers = Dictionary<uint64,BufferUsage * byte[]>()
     let textures = Dictionary<uint64,TextureUsage * Image>()
-    let views = Dictionary<uint64,GpuTexture>()
+    let views = Dictionary<uint64,struct (GpuTexture * TextureFormat)>()
     let samplers = Dictionary<uint64,SamplerDescriptor>()
     let shaders = Dictionary<uint64,Shader>()
     let layouts = Dictionary<uint64,BindGroupLayoutEntry[]>()
@@ -58,12 +63,14 @@ type private Device() =
         let u,image = get textures t.Id
         require (u &&& usage = usage) "Incorrect texture usage"
         image
-    let layoutEntries (ls:GpuBindGroupLayout[]) = Array.map (fun (l:GpuBindGroupLayout) -> get layouts l.Id) ls
+    // Shares the texture's bytes, but reads and writes them in the view's format.
+    let viewed t format usage : Image = { texture t usage with Image.Format=format }
+    let layoutEntries(ls:GpuBindGroupLayout[]) = Array.map (fun (l:GpuBindGroupLayout) -> get layouts l.Id) ls
     let resolve track expected resource =
         let view (v:GpuTextureView) usage =
-            let t = get views v.Id
+            let struct (t,format) = get views v.Id
             track t.Id
-            texture t usage
+            viewed t format usage
         match expected,resource with
         | (UniformBuffer | StorageBuffer _),BufferBinding(b,off,size) ->
             track b.Id
@@ -142,9 +149,9 @@ type private Device() =
                 idle ()
                 let attachments = HashSet<uint64>()
                 let attach depth (v:GpuTextureView) =
-                    let t = get views v.Id
+                    let struct (t,format) = get views v.Id
                     require (attachments.Add t.Id) "Aliased render attachment"
-                    let img = texture t TextureUsage.RenderAttachment
+                    let img = viewed t format TextureUsage.RenderAttachment
                     track t.Id
                     require (depthFormat img.Format = depth) "Wrong attachment format"
                     img
@@ -201,7 +208,10 @@ type private Device() =
                     let bindings = resources p.Desc.BindGroupLayouts
                     for r in bindings.Values do
                         match r with
-                        | Texture(t,_) -> require (not (Array.exists (fun a -> obj.ReferenceEquals(t,a)) colors || Option.exists (fun a -> obj.ReferenceEquals(t,a)) depth)) "Render attachment feedback loop"
+                        | Texture(t,_) ->
+                            // Views of one texture are separate images over the same bytes.
+                            let aliases (a:Image) = obj.ReferenceEquals(t.Data,a.Data)
+                            require (not (Array.exists aliases colors || Option.exists aliases depth)) "Render attachment feedback loop"
                         | _ -> ()
                     let d = { Pipeline=p; Vertices=vb; Indices=ib; Viewport=viewport; Scissor=scissor; Blend=blend
                               Count=int count; Instances=int instances; First=first; Base=baseVertex; FirstInstance=firstInstance; Bindings=bindings }
@@ -278,8 +288,9 @@ type private Device() =
         member _.WriteTexture(t,data,pitch,w,h) = transfer true (texture t TextureUsage.CopyDst) 0u 0u w h data 0UL pitch ()
         member _.CreateTextureView(t,d) =
             let img = texture t TextureUsage.None
-            require (d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && Option.forall ((=) img.Format) d.Format) "Unsupported view range or format"
-            { Id=add views t }
+            let format = defaultArg d.Format img.Format
+            require (d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && withoutSrgb format = withoutSrgb img.Format) "Unsupported view range or format"
+            { Id=add views (struct (t,format)) }
         member _.DestroyTextureView v = remove views v.Id
         member _.CreateSampler s =
             require (s.MaxAnisotropy >= 0f && s.MaxAnisotropy <= 1f && s.Compare.IsNone) "Comparison and anisotropic samplers are unsupported"

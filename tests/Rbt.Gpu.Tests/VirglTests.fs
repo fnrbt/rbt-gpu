@@ -239,12 +239,12 @@ void main() {
     match emitTgsiWithInfo vsC.Kernel, emitTgsiWithInfo fsC.Kernel with
     | Error e, _ | _, Error e -> Error e
     | Ok vsT, Ok fsT ->
-        if not (vsT.Text.Contains("DCL CONST[0][0..255]")) then Error "VS missing CONST[0]"
+        if not (vsT.Text.Contains("DCL CONST[1][")) then Error "VS missing uniform buffer"
         elif not (fsT.Text.Contains("DCL SAMP[0]")) then Error "FS missing SAMP[0]"
         elif not (fsT.Text.Contains("DCL SVIEW[0], 2D, FLOAT")) then Error "FS missing SVIEW[0]"
         elif not (fsT.Text.Contains("TEX ")) then Error "FS missing TEX"
-        elif not (fsT.Text.Contains("DEPTH")) then Error "FS missing DEPTH output"
-        elif not (fsT.Text.Contains("PROPERTY FS_DEPTH_LAYOUT ANY")) then Error "FS missing depth layout property"
+        elif not (fsT.Text.Contains(".z, POSITION")) then Error "FS missing fragment depth output"
+        elif not (fsT.Text.Contains("PROPERTY FS_DEPTH_LAYOUT 1")) then Error "FS missing depth layout property"
         else Ok ()
 
 // --- 5. TGSI emission: WGSL mat4 UBO + textureSample + select ---------------
@@ -287,7 +287,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     match emitTgsi vsEp.Kernel, emitTgsi fsEp.Kernel with
     | Error e, _ | _, Error e -> Error e
     | Ok vsT, Ok fsT ->
-        if not (vsT.StartsWith("VERT\n")) || not (vsT.Contains("CONST[0]")) then Error "WGSL VS TGSI invalid"
+        if not (vsT.StartsWith("VERT\n")) || not (vsT.Contains("CONST[1]")) then Error "WGSL VS TGSI invalid"
         elif not (fsT.StartsWith("FRAG\n")) || not (fsT.Contains("TEX ")) || not (fsT.Contains("UCMP ")) then
             Error (sprintf "WGSL FS TGSI invalid:\n%s" fsT)
         else Ok ()

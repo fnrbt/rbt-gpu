@@ -121,6 +121,10 @@ reject (kernel [zero; Instr.Extract(1, u, 0, 2)])
 reject (kernel [Instr.Const(0, Vec(U32, 2), CVec [CU32 1u])])
 reject (kernel [Instr.LoadBuiltin(0, u, Builtin.NumWorkgroupsX)])
 reject { kernel [zero; Instr.StoreBuffer(254, 0, 0)] with Buffers = [buf 254] }
-reject (kernel [for j in 0..64 do yield Instr.Const(j, u, CU32 (uint32 j))
-                for j in 1..64 do yield Instr.StoreBuffer(1, 0, j)])
+let pressure n =
+    { kernel [for j in 0..n do yield Instr.Const(j, u, CU32 (uint32 j))
+              for j in 1..n do yield Instr.StoreBuffer(1, 0, j)] with NextId = n+1 }
+let narrow = compileGen9Kernel (pressure 64) |> ok
+equal "high-pressure walker" (8,2,255u) (narrow.Simd,threadsPerGroup (toPackage (pressure 64) narrow),rightMask (toPackage (pressure 64) narrow))
+reject (pressure 128)
 printfn "Gen9 compiler vectors passed"

@@ -2,38 +2,11 @@
 #load "../src/Core/Ir.fs"
 #load "../src/Backends/Rdna.fs"
 
+#load "AmdDisasm.fs"
 open System
-open System.Runtime.InteropServices
-open System.Text
 open Gpu.Ir
 open Gpu.Rdna
-
-[<Literal>]
-let Lib = "libLLVM.so.21.1"
-[<DllImport(Lib)>] extern void LLVMInitializeAMDGPUDisassembler()
-[<DllImport(Lib)>] extern nativeint LLVMCreateDisasmCPU(string triple, string cpu, nativeint info, int tag, nativeint opInfo, nativeint symbol)
-[<DllImport(Lib)>] extern unativeint LLVMDisasmInstruction(nativeint dc, nativeint bytes, uint64 size, uint64 pc, StringBuilder text, unativeint capacity)
-[<DllImport(Lib)>] extern void LLVMDisasmDispose(nativeint dc)
-
-let disassemble (p: Program) =
-    LLVMInitializeAMDGPUDisassembler()
-    let dc = LLVMCreateDisasmCPU("amdgcn-amd-amdhsa", targetName p.Target, 0n, 0, 0n, 0n)
-    if dc = 0n then failwith "missing AMDGPU disassembler"
-    let pinned = GCHandle.Alloc(p.Code, GCHandleType.Pinned)
-    try
-        let text = StringBuilder(512)
-        let asm = StringBuilder()
-        let mutable pos = 0
-        while pos < p.Code.Length do
-            let ptr = pinned.AddrOfPinnedObject() + nativeint pos
-            let size = int (LLVMDisasmInstruction(dc, ptr, uint64 (p.Code.Length-pos), uint64 pos, text, 512un))
-            if size = 0 then failwithf "%A invalid instruction at %x" p.Target pos
-            asm.AppendLine(text.ToString()) |> ignore
-            pos <- pos + size
-        asm.ToString()
-    finally
-        pinned.Free()
-        LLVMDisasmDispose dc
+open AmdDisasm
 
 let u = Scalar U32
 let b = Scalar Bool
@@ -61,11 +34,26 @@ let vector =
     { kernel (index @ [Instr.LoadBuffer(3,v,1,2); Instr.LoadUniform(4,v,2,7)
                        Instr.Bin(5,f,BinOp.Dot,3,4); Instr.Un(6,f,UnOp.Sqrt,5); Instr.StoreBuffer(5,2,6)]) with
         Uniforms = [{Set=2;Binding=7;Ty=v;Name="weights"}] }
-for cpu in [Gfx1010; Gfx1011; Gfx1012; Gfx1013; Gfx1030; Gfx1031; Gfx1032; Gfx1033; Gfx1034; Gfx1035; Gfx1036; Gfx1100; Gfx1101; Gfx1102; Gfx1103] do
+let shaderMath =
+    let f = Scalar F32
+    kernel (index @ [Instr.LoadBuffer(3,f,1,2); Instr.Un(4,f,UnOp.Log2,3)
+                     Instr.Un(5,f,UnOp.Round,4); Instr.Un(6,f,UnOp.Exp2,5); Instr.StoreBuffer(5,2,6)])
+for cpu in [Gfx902; Gfx1031; Gfx1100] do
+    let assembly = compile cpu shaderMath |> ok |> disassemble
+    contains "v_log" assembly
+    contains "v_rndne" assembly
+    contains "v_exp" assembly
+
+let gcn = [Gfx802; Gfx803; Gfx900; Gfx902; Gfx906; Gfx90c]
+for cpu in gcn @ [Gfx1010; Gfx1011; Gfx1012; Gfx1013; Gfx1030; Gfx1031; Gfx1032; Gfx1033; Gfx1034; Gfx1035; Gfx1036; Gfx1100; Gfx1101; Gfx1102; Gfx1103] do
     let program = compile cpu add |> ok
     let assembly = disassemble program
-    contains "global_load" assembly
-    contains "global_store" assembly
+    let mem = if cpu = Gfx802 || cpu = Gfx803 then "flat_" else "global_"
+    contains (mem + "load") assembly
+    contains (mem + "store") assembly
+    let wave32 = not (List.contains cpu gcn)
+    check "wrong wave mode" ((program.KernelCodeProperties &&& 0x400us <> 0us) = wave32)
+    check "dispatch wave mismatch" ((program.DispatchInitiator &&& 0x8000u <> 0u) = wave32)
     contains "v_add" assembly
     contains "s_endpgm" assembly
     let pointer = program.KernargSgpr
@@ -75,11 +63,12 @@ for cpu in [Gfx1010; Gfx1011; Gfx1012; Gfx1013; Gfx1030; Gfx1031; Gfx1032; Gfx10
     check "missing workgroup X" (program.ComputePgmRsrc2 &&& 0x80u <> 0u)
     let lds = compile cpu shared |> ok
     check "LDS allocation" (lds.GroupSegmentBytes >= 4)
+    check "LDS not enabled for dispatch" (lds.DispatchRsrc2 >>> 15 &&& 0x1ffu = 1u)
     let sync = disassemble lds
-    contains "s_barrier" sync
+    if wave32 then contains "s_barrier" sync
     contains "ds_add" sync
-    contains "global_atomic_add" sync
-    compile cpu flow |> ok |> disassemble |> contains "global_store"
+    contains (mem + "atomic_add") sync
+    compile cpu flow |> ok |> disassemble |> contains (mem + "store")
     let dot = compile cpu vector |> ok
     disassemble dot |> contains "v_sqrt"
     let args = packKernargs dot (3,4,5) (function Storage 1 -> 0x123456789ABCDEF0UL | Storage 5 -> 9UL | Uniform(2,7) -> 18UL | a -> failwithf "%A" a)

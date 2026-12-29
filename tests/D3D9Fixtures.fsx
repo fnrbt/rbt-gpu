@@ -1,0 +1,47 @@
+open System
+
+// Unmodified output of vkd3d-compiler 1.17, entry point main:
+//   vkd3d-compiler -x hlsl -b d3dbc -p PROFILE
+// with PROFILE vs_2_0 or vs_3_0 for vs.hlsl, and ps_2_0 or ps_3_0 for ps.hlsl.
+
+// vs.hlsl:
+//
+// struct VS_INPUT
+// {
+//     float4 position : POSITION0;
+//     float4 uv : TEXCOORD0;
+// };
+//
+// struct VS_OUTPUT
+// {
+//     float4 position : POSITION0;
+//     float4 uv : TEXCOORD0;
+// };
+//
+// VS_OUTPUT main(VS_INPUT input)
+// {
+//     VS_OUTPUT output;
+//     output.position = input.position;
+//     output.uv = input.uv;
+//     return output;
+// }
+
+/// -p vs_2_0
+let vs2 = Convert.FromBase64String "AAL+//7/DQBDVEFCHAAAABwAAAAAAv7/AAAAABwAAAAAAAAAAAAAAHZrZDNkLXNoYWRlciAxLjE3AKurHwAAAgAAAIAAAA+QHwAAAgUAAIABAA+QAQAAAgAAD4AAAOSQAQAAAgEAD4ABAOSQAQAAAgAAD8AAAOSAAQAAAgAAD+ABAOSA//8AAA=="
+/// -p vs_3_0
+let vs3 = Convert.FromBase64String "AAP+//7/DQBDVEFCHAAAABwAAAAAA/7/AAAAABwAAAAAAAAAAAAAAHZrZDNkLXNoYWRlciAxLjE3AKurHwAAAgAAAIAAAA+QHwAAAgUAAIABAA+QHwAAAgAAAIAAAA/gHwAAAgUAAIABAA/gAQAAAgAAD4AAAOSQAQAAAgEAD4ABAOSQAQAAAgAAD+AAAOSAAQAAAgEAD+ABAOSA//8AAA=="
+
+// ps.hlsl:
+//
+// sampler2D tex : register(s0);
+// float4 tint : register(c0);
+//
+// float4 main(float4 uv : TEXCOORD0) : COLOR0
+// {
+//     return tex2D(tex, uv.xy) * tint;
+// }
+
+/// -p ps_2_0
+let ps2 = Convert.FromBase64String "AAL///7/IgBDVEFCHAAAAHAAAAAAAv//AgAAABwAAAAAAAAAAAAAAEQAAAADAAAAAQAAAEgAAAAAAAAAWAAAAAIAAAABAAAAYAAAAAAAAAB0ZXgABAAMAAEAAQABAAAAAQAAAHRpbnQAq6urAQADAAEABAABAAAAAQAAAHZrZDNkLXNoYWRlciAxLjE3AKurHwAAAgAAAIAAAA+wHwAAAgAAAJAACA+gAQAAAgAAD4AAAOSwQgAAAwAAD4AAAASAAAjkoAEAAAIBAA+AAADkoAUAAAMAAA+AAADkgAEA5IABAAACAAgPgAAA5ID//wAA"
+/// -p ps_3_0
+let ps3 = Convert.FromBase64String "AAP///7/IgBDVEFCHAAAAHAAAAAAA///AgAAABwAAAAAAAAAAAAAAEQAAAADAAAAAQAAAEgAAAAAAAAAWAAAAAIAAAABAAAAYAAAAAAAAAB0ZXgABAAMAAEAAQABAAAAAQAAAHRpbnQAq6urAQADAAEABAABAAAAAQAAAHZrZDNkLXNoYWRlciAxLjE3AKurHwAAAgUAAIAAAA+QHwAAAgAAAJAACA+gAQAAAgAAD4AAAOSQQgAAAwAAD4AAAASAAAjkoAEAAAIBAA+AAADkoAUAAAMAAA+AAADkgAEA5IABAAACAAgPgAAA5ID//wAA"

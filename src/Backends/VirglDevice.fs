@@ -35,13 +35,19 @@ type IVirglTransport =
     abstract Submit3d : words: uint32[] -> uint64
     abstract WaitFence : fence: uint64 * timeoutNs: uint64 -> bool
 
+/// Optional transport capability: hand off a rendered color resource without
+/// CPU readback. Returns a positive, opaque, worker-session-local ticket once
+/// per rendered image; throws when the resource has no exportable image. The
+/// exported image is a snapshot: later use of the resource does not change it.
+type IVirglImageTransport =
+    abstract ExportImage : resId: uint32 -> int
+
 // --- Internal handle records ------------------------------------------------
 
 type private VBuffer = {
     ResId: uint32
     Size: uint64
     Usage: BufferUsage
-    Shadow: byte[]
 }
 
 type private VTexture = {
@@ -69,7 +75,12 @@ type private VSampler = {
 
 type private VShader = {
     Tgsi: TgsiShader
+    /// Bytes the shader needs bound for each CONST slot; zero if unused.
+    UniformBytes: int[]
+    /// Bit N is set if CONST slot N has a runtime-indexed load.
+    DynamicUniforms: uint64
     Handle: uint32
+    mutable References: int
 }
 
 type private VBindGroupLayout = {
@@ -124,11 +135,46 @@ and private ComputeOp =
 
 // --- VirglDevice ------------------------------------------------------------
 
+let mutable private lastHandleId = 0L
+
+/// Managed handle IDs are unique across every VirglDevice in the process, so
+/// one device can never mistake another's handle for its own. They are never
+/// reused, and are unrelated to the per-device VirGL resource and object IDs.
+let private allocId () : uint64 =
+    let id = Threading.Interlocked.Increment(&lastHandleId)
+    if id <= 0L then invalidOp "VirGL handle space exhausted"
+    uint64 id
+
+/// virglrenderer truncates viewport origins and extents to integers. Fit one axis
+/// of a viewport to an integer range that it represents exactly, and find the
+/// clip-space transform that puts vertices back where the real viewport would.
+///
+/// The range is the pixels whose centers are in [origin, origin + extent), so
+/// clipping to it neither adds nor removes triangle samples at the viewport's
+/// edges. An integral extent keeps its size, whatever the origin, so its scale is
+/// exactly one; an integral origin as well gives the identity.
+///
+/// Returns the viewport's half size and center, then the clip-space scale and
+/// offset. The half size is zero if the viewport contains no pixel center.
+let private fitViewportAxis (origin: float32) (extent: float32) (targetSize: uint32) =
+    let origin, extent = float origin, float extent
+    let mutable first = ceil (origin - 0.5)
+    let mutable last = ceil (origin + extent - 0.5)
+    // GL silently clamps viewports beyond its limits, which would move vertices.
+    // Pixels outside the target don't matter, so leave them out instead.
+    if first < -16384.0 || last > 32767.0 || last - first > 16384.0 then
+        first <- max first 0.0
+        last <- min last (float targetSize)
+    let size = last - first
+    if size > 0.0 then
+        struct (float32 (size * 0.5), float32 (first + size * 0.5),
+                float32 (extent / size), float32 ((2.0 * (origin - first) + (extent - size)) / size))
+    else struct (0.0f, 0.0f, 1.0f, 0.0f)
+
 type VirglDevice(transport: IVirglTransport) =
-    let mutable nextId = 1UL
+    // Wire IDs, scoped to this device's transport and context.
     let mutable nextResId = 1u
     let mutable nextObjHandle = 1u
-    let allocId () = let id = nextId in nextId <- nextId + 1UL; id
     let allocRes () = let r = nextResId in nextResId <- nextResId + 1u; r
     let allocObj () = let h = nextObjHandle in nextObjHandle <- nextObjHandle + 1u; h
 
@@ -165,6 +211,22 @@ type VirglDevice(transport: IVirglTransport) =
         if lastFence <> 0UL && not (transport.WaitFence(lastFence, UInt64.MaxValue)) then
             invalidOp "VirGL submission did not complete"
 
+    // A shader module may be destroyed immediately after pipeline creation.
+    // VirGL pipelines bind the underlying shader object again on every use.
+    let retainShader (s: VShader) = s.References <- s.References + 1
+
+    let releaseShader (s: VShader) =
+        s.References <- s.References - 1
+        if s.References = 0 then pendingCmds.DestroyObject(ObjectType.Shader, s.Handle)
+
+    let releasePipeline (p: VRenderPipeline) =
+        releaseShader p.Vs
+        Option.iter releaseShader p.Fs
+        pendingCmds.DestroyObject(ObjectType.Blend, p.BlendHandle)
+        pendingCmds.DestroyObject(ObjectType.Rasterizer, p.RasterHandle)
+        pendingCmds.DestroyObject(ObjectType.Dsa, p.DsaHandle)
+        pendingCmds.DestroyObject(ObjectType.VertexElements, p.VeHandle)
+
     let releaseView (v: VTextureView) =
         if v.SurfaceHandle <> 0u then pendingCmds.DestroyObject(ObjectType.Surface, v.SurfaceHandle)
         if v.SamplerViewHandle <> 0u then pendingCmds.DestroyObject(ObjectType.SamplerView, v.SamplerViewHandle)
@@ -183,6 +245,38 @@ type VirglDevice(transport: IVirglTransport) =
                                  v.BaseLayer, v.LastLayer, v.BaseMip, v.LastMip, Pipe.SwizzleIdentityRgba)
             v.SamplerViewHandle <- h
         v.SamplerViewHandle
+
+    /// Bind exactly the uniform bytes that `shader` can read.
+    let bindUniforms (cb: VirglCommandBuffer) (shader: VShader) (groups: Dictionary<uint32, VBindGroup>) =
+        for KeyValue((setIdx, binding), slot) in shader.Tgsi.UniformMap do
+            let required = uint64 shader.UniformBytes.[slot]
+            if required > 0UL then
+                let inline where () = " at set " + string setIdx + ", binding " + string binding
+                let resource =
+                    match groups.TryGetValue(uint32 setIdx) with
+                    | true, bg -> bg.Entries.TryFind(uint32 binding)
+                    | _ -> Option.None
+                match resource with
+                | Some (BufferBinding(gb, off, sz)) ->
+                    match buffers.TryGetValue gb.Id with
+                    | true, bo ->
+                        if not (bo.Usage.HasFlag BufferUsage.Uniform) then
+                            invalidOp ("VirGL buffer lacks uniform usage" + where ())
+                        if off % 16UL <> 0UL then
+                            invalidArg "binding" ("VirGL uniform offset is not a multiple of 16" + where ())
+                        if off > bo.Size || sz > bo.Size - off then
+                            invalidArg "binding" ("VirGL uniform range exceeds buffer" + where ())
+                        let available = if sz = 0UL then bo.Size - off else sz
+                        if available < required then
+                            invalidArg "binding" ("VirGL shader needs " + string required + " uniform bytes but has " + string available + where ())
+                        // A runtime-indexed slot requires the backend's whole addressable
+                        // range. Loads beyond it would read as zero despite being in bounds.
+                        if available > required && ((shader.DynamicUniforms >>> slot) &&& 1UL) <> 0UL then
+                            invalidArg "binding" ("Unsupported VirGL uniform range: dynamically indexed uniforms are limited to " + string required + " bytes but the binding has " + string available + where ())
+                        cb.SetUniformBuffer(shader.Tgsi.PipeShaderType, uint32 slot, uint32 off, uint32 required, bo.ResId)
+                    | _ -> invalidOp ("Unknown or destroyed VirGL uniform buffer" + where ())
+                | Some _ -> invalidOp ("Expected a VirGL uniform buffer" + where ())
+                | Option.None -> invalidOp ("Missing VirGL uniform buffer" + where ())
 
     let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOp list) =
         // Resolve color & depth surfaces and dimensions
@@ -205,9 +299,24 @@ type VirglDevice(transport: IVirglTransport) =
         cb.SetFramebufferState(zHandle, cbufHandles.ToArray())
 
         // Default full-target viewport
-        let halfW = float32 fbW * 0.5f
-        let halfH = float32 fbH * 0.5f
-        cb.SetViewportState(0u, halfW, halfH, 0.5f, halfW, halfH, 0.5f)
+        let mutable viewport = struct (0.0f, 0.0f, float32 fbW, float32 fbH, 0.0f, 1.0f)
+        // A viewport without any pixel centers draws nothing.
+        let mutable viewportEmpty = false
+        // The last correction sent in this pass. NaN differs from every value, so
+        // the first viewport always sends one, even if an earlier pass did.
+        let mutable correction = struct (nanf, nanf, nanf, nanf)
+        // virglrenderer interprets viewport depth using the *bound* rasterizer.
+        let emitViewport () =
+            let struct (x, y, w, h, minD, maxD) = viewport
+            let struct (halfW, centerX, scaleX, offsetX) = fitViewportAxis x w fbW
+            let struct (halfH, centerY, scaleY, offsetY) = fitViewportAxis y h fbH
+            viewportEmpty <- halfW = 0.0f || halfH = 0.0f
+            if not viewportEmpty then
+                cb.SetViewportState(0u, halfW, halfH, maxD - minD, centerX, centerY, minD)
+                let struct (sx, sy, ox, oy) = correction
+                if sx <> scaleX || sy <> scaleY || ox <> offsetX || oy <> offsetY then
+                    correction <- struct (scaleX, scaleY, offsetX, offsetY)
+                    cb.SetViewportCorrection(scaleX, scaleY, offsetX, offsetY)
         cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
 
         // Clears
@@ -233,78 +342,36 @@ type VirglDevice(transport: IVirglTransport) =
 
         // Replay pass ops
         let mutable curPipe : VRenderPipeline option = Option.None
-        let mutable curIndexFmt = IndexFormat.Uint32
-        let mutable curIndexRes = 0u
+        let mutable indexBinding = ValueNone
         let boundVbs = Dictionary<uint32, uint64 * uint64>() // slot -> (bufId, offset)
         let boundBgs = Dictionary<uint32, VBindGroup>()
 
         let bindResources (rp: VRenderPipeline) =
-            let bindStage (tgsi: TgsiShader) (shaderType: uint32) =
-                for kv in boundBgs do
-                    let setIdx = int kv.Key
-                    let bg = kv.Value
-                    let viewHandles = SortedDictionary<int, uint32>()
-                    let sampHandles = SortedDictionary<int, uint32>()
-                    for ekv in bg.Entries do
-                        let b = int ekv.Key
-                        match ekv.Value with
-                        | BufferBinding(gb, off, sz) ->
-                            match buffers.TryGetValue gb.Id, tgsi.UniformMap.TryFind (setIdx, b) with
-                            | (true, bo), Some slot ->
-                                let byteLen = if sz > 0UL then int sz else int bo.Size
-                                let safeOff = min (int off) bo.Shadow.Length
-                                let safeLen = min byteLen (bo.Shadow.Length - safeOff)
-                                if slot = 0 && safeLen > 0 && safeLen <= 16384 then
-                                    let slice = Array.zeroCreate<byte> safeLen
-                                    Buffer.BlockCopy(bo.Shadow, safeOff, slice, 0, safeLen)
-                                    cb.SetConstantBuffer(shaderType, uint32 slot, slice)
-                                else
-                                    cb.SetUniformBuffer(shaderType, uint32 slot, uint32 safeOff, uint32 safeLen, bo.ResId)
+            let bindStage (shader: VShader) (shaderType: uint32) =
+                bindUniforms cb shader boundBgs
+                let tgsi = shader.Tgsi
+                if not tgsi.TextureMap.IsEmpty then
+                    let viewHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
+                    let sampHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
+                    for KeyValue((textureBinding, samplerBinding), slot) in tgsi.TextureMap do
+                        for bg in boundBgs.Values do
+                            match bg.Entries.TryFind(uint32 textureBinding) with
+                            | Some (CombinedImageSamplerBinding(tv, _) | TextureViewBinding tv) ->
+                                let v = views.[tv.Id]
+                                viewHandles.[slot] <- ensureSamplerView textures.[v.TexId] v cb
                             | _ -> ()
-                        | CombinedImageSamplerBinding(tv, gs) ->
-                            match tgsi.TextureMap.TryFind b with
-                            | Some slot ->
-                                match views.TryGetValue tv.Id with
-                                | true, v ->
-                                    match textures.TryGetValue v.TexId with
-                                    | true, t -> viewHandles.[slot] <- ensureSamplerView t v cb
-                                    | _ -> ()
-                                | _ -> ()
-                                match samplers.TryGetValue gs.Id with
-                                | true, s -> sampHandles.[slot] <- s.Handle
-                                | _ -> ()
-                            | Option.None -> ()
-                        | TextureViewBinding tv ->
-                            match tgsi.TextureMap.TryFind b with
-                            | Some slot ->
-                                match views.TryGetValue tv.Id with
-                                | true, v ->
-                                    match textures.TryGetValue v.TexId with
-                                    | true, t -> viewHandles.[slot] <- ensureSamplerView t v cb
-                                    | _ -> ()
-                                | _ -> ()
-                            | Option.None -> ()
-                        | SamplerBinding gs ->
-                            match samplers.TryGetValue gs.Id with
-                            | true, s ->
-                                for tKv in tgsi.TextureMap do
-                                    if not (sampHandles.ContainsKey tKv.Value) then
-                                        sampHandles.[tKv.Value] <- s.Handle
+                            match bg.Entries.TryFind(uint32 samplerBinding) with
+                            | Some (CombinedImageSamplerBinding(_, gs) | SamplerBinding gs) ->
+                                sampHandles.[slot] <- samplers.[gs.Id].Handle
                             | _ -> ()
-                    if viewHandles.Count > 0 then
-                        let maxSlot = viewHandles.Keys |> Seq.max
-                        let arr = Array.zeroCreate<uint32> (maxSlot + 1)
-                        for kv in viewHandles do arr.[kv.Key] <- kv.Value
-                        cb.SetSamplerViews(shaderType, 0u, arr)
-                    if sampHandles.Count > 0 then
-                        let maxSlot = sampHandles.Keys |> Seq.max
-                        let arr = Array.zeroCreate<uint32> (maxSlot + 1)
-                        for kv in sampHandles do arr.[kv.Key] <- kv.Value
-                        cb.BindSamplerStates(shaderType, 0u, arr)
+                        if viewHandles.[slot] = 0u || (textureBinding <> samplerBinding && sampHandles.[slot] = 0u) then
+                            invalidOp "Missing VirGL texture or sampler binding"
+                    cb.SetSamplerViews(shaderType, 0u, viewHandles)
+                    cb.BindSamplerStates(shaderType, 0u, sampHandles)
 
-            bindStage rp.Vs.Tgsi Pipe.ShaderVertex
+            bindStage rp.Vs Pipe.ShaderVertex
             match rp.Fs with
-            | Some fs -> bindStage fs.Tgsi Pipe.ShaderFragment
+            | Some fs -> bindStage fs Pipe.ShaderFragment
             | Option.None -> ()
 
             if rp.VbLocations.Length > 0 then
@@ -326,6 +393,7 @@ type VirglDevice(transport: IVirglTransport) =
                     curPipe <- Some rp
                     cb.BindObject(ObjectType.Blend, rp.BlendHandle)
                     cb.BindObject(ObjectType.Rasterizer, rp.RasterHandle)
+                    emitViewport ()
                     cb.BindObject(ObjectType.Dsa, rp.DsaHandle)
                     cb.BindObject(ObjectType.VertexElements, rp.VeHandle)
                     cb.BindShader(rp.Vs.Handle, Pipe.ShaderVertex)
@@ -336,22 +404,18 @@ type VirglDevice(transport: IVirglTransport) =
             | PSetBindGroup(setIdx, bgId) ->
                 match bgs.TryGetValue bgId with
                 | true, bg -> boundBgs.[setIdx] <- bg
-                | _ -> ()
+                | _ -> boundBgs.Remove setIdx |> ignore // don't draw with the previous group
             | PSetVertexBuffer(slot, bufId, off) ->
                 boundVbs.[slot] <- (bufId, off)
             | PSetIndexBuffer(bufId, iFmt, off) ->
-                curIndexFmt <- iFmt
-                match buffers.TryGetValue bufId with
-                | true, bo ->
-                    curIndexRes <- bo.ResId
-                    let iSize = match iFmt with IndexFormat.Uint16 -> 2u | IndexFormat.Uint32 -> 4u
-                    cb.SetIndexBuffer(Some (bo.ResId, iSize, uint32 off))
-                | _ -> ()
+                let bo = buffers.[bufId]
+                let iSize = match iFmt with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
+                if not (bo.Usage.HasFlag BufferUsage.Index) || off > bo.Size || off % iSize <> 0UL then
+                    invalidArg "off" "Invalid VirGL index buffer binding"
+                indexBinding <- ValueSome(struct (bo, iSize, off))
             | PSetViewport(x, y, w, h, minD, maxD) ->
-                let sx = w * 0.5f
-                let sy = h * 0.5f
-                let sz = (maxD - minD) * 0.5f
-                cb.SetViewportState(0u, sx, sy, sz, x + sx, y + sy, (minD + maxD) * 0.5f)
+                viewport <- struct (x, y, w, h, minD, maxD)
+                if curPipe.IsSome then emitViewport ()
             | PSetScissor(x, y, w, h) ->
                 cb.SetScissorState(0u, x, y, x + w, y + h)
             | PSetBlendColor c ->
@@ -364,15 +428,24 @@ type VirglDevice(transport: IVirglTransport) =
                     bindResources rp
                     let mode = topologyToPipe rp.Desc.Primitive.Topology
                     let maxIdx = if count > 0u then firstV + count - 1u else 0u
-                    cb.DrawVbo(firstV, count, mode, false, inst, 0, firstInst, firstV, maxIdx)
+                    if not viewportEmpty then
+                        cb.DrawVbo(firstV, count, mode, false, inst, 0, firstInst, firstV, maxIdx)
                 | Option.None -> ()
             | PDrawIndexed(count, inst, firstIdx, bias, firstInst) ->
                 match curPipe with
                 | Some rp ->
-                    bindResources rp
-                    let mode = topologyToPipe rp.Desc.Primitive.Topology
-                    let maxIdx = if count > 0u then firstIdx + count - 1u else 0u
-                    cb.DrawVbo(firstIdx, count, mode, true, inst, bias, firstInst, firstIdx, maxIdx)
+                    match indexBinding with
+                    | ValueNone -> invalidOp "Missing VirGL index buffer"
+                    | ValueSome(struct (bo, iSize, off)) ->
+                        if (uint64 firstIdx + uint64 count) * iSize > bo.Size - off then
+                            invalidArg "count" "VirGL draw exceeds index buffer"
+                        bindResources rp
+                        // virglrenderer uses DRAW_VBO.start only for non-indexed
+                        // draws. Indexed draws start at SET_INDEX_BUFFER.offset.
+                        cb.SetIndexBuffer(Some (bo.ResId, uint32 iSize, uint32 (off + uint64 firstIdx * iSize)))
+                        let mode = topologyToPipe rp.Desc.Primitive.Topology
+                        if not viewportEmpty then
+                            cb.DrawVbo(0u, count, mode, true, inst, bias, firstInst, 0u, UInt32.MaxValue)
                 | Option.None -> ()
 
     let recordComputePass (cb: VirglCommandBuffer) (ops: ComputeOp list) =
@@ -389,30 +462,26 @@ type VirglDevice(transport: IVirglTransport) =
             | CSetBindGroup(setIdx, bgId) ->
                 match bgs.TryGetValue bgId with
                 | true, bg -> boundBgs.[setIdx] <- bg
-                | _ -> ()
+                | _ -> boundBgs.Remove setIdx |> ignore // don't dispatch with the previous group
             | CDispatch(gx, gy, gz) ->
                 match curPipe with
                 | Some cp ->
                     let (lx, ly, lz) = match cp.Cs.Tgsi.Stage with Stage.Compute s -> s | _ -> (1, 1, 1)
+                    bindUniforms cb cp.Cs boundBgs
                     let ssbos = SortedDictionary<int, uint32 * uint32 * uint32>()
                     for kv in boundBgs do
                         let setIdx = int kv.Key
                         for ekv in kv.Value.Entries do
                             let b = int ekv.Key
                             match ekv.Value with
-                            | BufferBinding(gb, off, sz) ->
+                            | BufferBinding(gb, off, sz) when not (cp.Cs.Tgsi.UniformMap.ContainsKey((setIdx, b))) ->
                                 match buffers.TryGetValue gb.Id with
                                 | true, bo ->
-                                    match cp.Cs.Tgsi.UniformMap.TryFind (setIdx, b) with
+                                    match cp.Cs.Tgsi.BufferMap.TryFind b with
                                     | Some slot ->
                                         let len = if sz > 0UL then uint32 sz else uint32 bo.Size
-                                        cb.SetUniformBuffer(Pipe.ShaderCompute, uint32 slot, uint32 off, len, bo.ResId)
-                                    | Option.None ->
-                                        match cp.Cs.Tgsi.BufferMap.TryFind b with
-                                        | Some slot ->
-                                            let len = if sz > 0UL then uint32 sz else uint32 bo.Size
-                                            ssbos.[slot] <- (uint32 off, len, bo.ResId)
-                                        | Option.None -> ()
+                                        ssbos.[slot] <- (uint32 off, len, bo.ResId)
+                                    | Option.None -> ()
                                 | _ -> ()
                             | _ -> ()
                     if ssbos.Count > 0 then
@@ -423,26 +492,47 @@ type VirglDevice(transport: IVirglTransport) =
                     cb.LaunchGrid(uint32 lx, uint32 ly, uint32 lz, gx, gy, gz)
                 | Option.None -> ()
 
+    /// Snapshot the image last rendered into `texture` and return its ticket.
+    /// Requires a transport with image export. Each rendered image can be
+    /// exported once; rendering into the texture again makes a new one.
+    member _.ExportImage(texture: GpuTexture) : int =
+        if disposed then raise (ObjectDisposedException "VirglDevice")
+        match textures.TryGetValue texture.Id with
+        | false, _ -> invalidArg "texture" "Unknown or destroyed VirGL texture"
+        | true, t ->
+            if isDepthFormat t.Desc.Format || not (t.Desc.Usage.HasFlag TextureUsage.RenderAttachment) then
+                invalidArg "texture" "VirGL image export requires a color render attachment"
+            match box transport with
+            | :? IVirglImageTransport as images ->
+                waitForSubmission ()
+                let ticket = images.ExportImage t.ResId
+                if ticket <= 0 then invalidOp "VirGL transport returned an invalid image ticket"
+                ticket
+            | _ -> invalidOp "VirGL transport does not support image export"
+
     interface IGpuDevice with
-        member _.DeviceName = sprintf "VirGL (%s)" transport.DeviceName
+        member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
 
         member _.CreateBuffer(desc) =
             if desc.Size > uint64 System.Array.MaxLength then invalidArg "desc" "VirGL buffer exceeds addressable size"
             let id = allocId ()
             let resId = allocRes ()
             let size = max 16UL desc.Size
-            let mutable bind = 0u
-            if desc.Usage.HasFlag BufferUsage.Vertex then bind <- bind ||| Pipe.BindVertexBuffer
-            if desc.Usage.HasFlag BufferUsage.Index then bind <- bind ||| Pipe.BindIndexBuffer
-            if desc.Usage.HasFlag BufferUsage.Uniform then bind <- bind ||| Pipe.BindConstantBuffer
-            if desc.Usage.HasFlag BufferUsage.Storage then bind <- bind ||| Pipe.BindShaderBuffer
-            if bind = 0u then bind <- Pipe.BindVertexBuffer
+            // virglrenderer accepts exactly one buffer bind flag: it only picks the
+            // GL target used to allocate the storage. GL buffers are untyped, so
+            // the resource can still be bound for every usage kept in VBuffer.Usage.
+            let bind =
+                if desc.Usage.HasFlag BufferUsage.Vertex then Pipe.BindVertexBuffer
+                elif desc.Usage.HasFlag BufferUsage.Index then Pipe.BindIndexBuffer
+                elif desc.Usage.HasFlag BufferUsage.Uniform then Pipe.BindConstantBuffer
+                elif desc.Usage.HasFlag BufferUsage.Storage then Pipe.BindShaderBuffer
+                else Pipe.BindVertexBuffer
             transport.CreateResource(resId, {
                 Target = Pipe.Buffer; Format = Pipe.FmtR8Unorm; Bind = bind
                 Width = uint32 size; Height = 1u; Depth = 1u
                 ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u
             })
-            buffers.[id] <- { ResId = resId; Size = size; Usage = desc.Usage; Shadow = Array.zeroCreate<byte> (int size) }
+            buffers.[id] <- { ResId = resId; Size = desc.Size; Usage = desc.Usage }
             { Id = id }
 
         member _.DestroyBuffer(buf) =
@@ -460,7 +550,6 @@ type VirglDevice(transport: IVirglTransport) =
                 waitForSubmission ()
                 let n = uint32 data.Length
                 transport.UploadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, data)
-                Buffer.BlockCopy(data, 0, bo.Shadow, int offset, data.Length)
             | _ -> ()
 
         member _.ReadBuffer(buf, offset, dst) =
@@ -588,20 +677,20 @@ type VirglDevice(transport: IVirglTransport) =
             match kRes with
             | Error e -> Error e
             | Ok k ->
-            match emitTgsiWithInfo k with
+            match emitTgsiForDevice k with
             | Error e -> Error e
-            | Ok tgsi ->
+            | Ok (struct (tgsi, uniformBytes, dynamicUniforms)) ->
                 let id = allocId ()
                 let h = allocObj ()
                 pendingCmds.CreateShader(h, tgsi.PipeShaderType, tgsi.Text, uint32 tgsi.SharedBytes)
-                shaders.[id] <- { Tgsi = tgsi; Handle = h }
+                shaders.[id] <- { Tgsi = tgsi; UniformBytes = uniformBytes; DynamicUniforms = dynamicUniforms; Handle = h; References = 1 }
                 Ok { Id = id }
 
         member _.DestroyShaderModule(sm) =
             match shaders.TryGetValue sm.Id with
             | true, s ->
                 shaders.Remove sm.Id |> ignore
-                pendingCmds.DestroyObject(ObjectType.Shader, s.Handle)
+                releaseShader s
             | _ -> ()
 
         member _.CreateBindGroupLayout(desc) =
@@ -625,14 +714,18 @@ type VirglDevice(transport: IVirglTransport) =
         member _.CreateRenderPipeline(desc) =
             match shaders.TryGetValue desc.VertexShader.Id with
             | false, _ -> Error "missing vertex shader module"
+            | true, vs when vs.Tgsi.Stage <> Stage.Vertex -> Error "expected a vertex shader module"
+            | true, _ when desc.FragmentShader |> Option.exists (fun fm ->
+                not (shaders.ContainsKey fm.Id) || shaders.[fm.Id].Tgsi.Stage <> Stage.Fragment) ->
+                Error "missing or invalid fragment shader module"
+            | true, vs when vs.Tgsi.InputMap |> Map.exists (fun location _ ->
+                not (desc.VertexBuffers |> Array.exists (fun vb ->
+                    vb.Attributes |> Array.exists (fun a -> a.ShaderLocation = uint32 location)))) ->
+                Error "missing VirGL vertex input"
             | true, vs ->
-                let fsOpt =
-                    match desc.FragmentShader with
-                    | Some fm ->
-                        match shaders.TryGetValue fm.Id with
-                        | true, fs -> Some fs
-                        | _ -> Option.None
-                    | Option.None -> Option.None
+                let fsOpt = desc.FragmentShader |> Option.map (fun fm -> shaders.[fm.Id])
+                retainShader vs
+                Option.iter retainShader fsOpt
                 let id = allocId ()
                 let blendH = allocObj ()
                 let rasterH = allocObj ()
@@ -653,15 +746,17 @@ type VirglDevice(transport: IVirglTransport) =
                 | Some ds -> pendingCmds.CreateDsa(dsaH, true, ds.DepthWriteEnabled, ds.DepthCompare)
                 | Option.None -> pendingCmds.CreateDsa(dsaH, false, false, CompareFunction.Always)
 
-                let elements = List<uint32 * uint32 * uint32 * uint32>()
+                let elements = Array.zeroCreate<uint32 * uint32 * uint32 * uint32> vs.Tgsi.InputMap.Count
                 let vbLocs = List<uint32 * uint64>()
                 desc.VertexBuffers |> Array.iteri (fun slotIdx vbl ->
                     let slot = uint32 slotIdx
                     let divisor = match vbl.StepMode with VertexStepMode.Instance -> 1u | VertexStepMode.Vertex -> 0u
                     vbLocs.Add(slot, vbl.ArrayStride)
                     for attr in vbl.Attributes do
-                        elements.Add(uint32 attr.Offset, divisor, slot, vertexFormatToVirgl attr.Format))
-                pendingCmds.CreateVertexElements(veH, elements.ToArray())
+                        match vs.Tgsi.InputMap.TryFind(int attr.ShaderLocation) with
+                        | Some input -> elements.[input] <- uint32 attr.Offset, divisor, slot, vertexFormatToVirgl attr.Format
+                        | Option.None -> ())
+                pendingCmds.CreateVertexElements(veH, elements)
 
                 renderPipes.[id] <- {
                     Desc = desc; Vs = vs; Fs = fsOpt
@@ -674,22 +769,25 @@ type VirglDevice(transport: IVirglTransport) =
             match renderPipes.TryGetValue rp.Id with
             | true, p ->
                 renderPipes.Remove rp.Id |> ignore
-                pendingCmds.DestroyObject(ObjectType.Blend, p.BlendHandle)
-                pendingCmds.DestroyObject(ObjectType.Rasterizer, p.RasterHandle)
-                pendingCmds.DestroyObject(ObjectType.Dsa, p.DsaHandle)
-                pendingCmds.DestroyObject(ObjectType.VertexElements, p.VeHandle)
+                releasePipeline p
             | _ -> ()
 
         member _.CreateComputePipeline(desc) =
             match shaders.TryGetValue desc.Shader.Id with
             | false, _ -> Error "missing compute shader module"
+            | true, cs when cs.Tgsi.PipeShaderType <> Pipe.ShaderCompute -> Error "expected a compute shader module"
             | true, cs ->
+                retainShader cs
                 let id = allocId ()
                 computePipes.[id] <- { Desc = desc; Cs = cs }
                 Ok { Id = id }
 
         member _.DestroyComputePipeline(cp) =
-            computePipes.Remove cp.Id |> ignore
+            match computePipes.TryGetValue cp.Id with
+            | true, pipeline ->
+                computePipes.Remove cp.Id |> ignore
+                releaseShader pipeline.Cs
+            | _ -> ()
 
         member _.CreateCommandEncoder() =
             let ops = List<CmdOp>()
@@ -760,7 +858,6 @@ type VirglDevice(transport: IVirglTransport) =
                         else
                             transport.DownloadResource(tex.ResId, 0u, x, y + i, 0u, w, rows, 1u, uint32 row, tmp)
                             transport.UploadResource(bo.ResId, 0u, off, 0u, 0u, count, 1u, 1u, count, tmp)
-                            Buffer.BlockCopy(tmp, 0, bo.Shadow, int off, int count)
                         i <- i + rows
             if pendingCmds.Count > 0 then
                 cb.EmitRange(pendingCmds.ToArray())
@@ -783,7 +880,6 @@ type VirglDevice(transport: IVirglTransport) =
                                     invalidArg "cbs" "Invalid VirGL buffer copy region"
                                 if size > 0UL then
                                     cb.ResourceCopyRegion(d.ResId, 0u, uint32 dOff, 0u, 0u, s.ResId, 0u, uint32 sOff, 0u, 0u, uint32 size, 1u, 1u)
-                                    Buffer.BlockCopy(s.Shadow, int sOff, d.Shadow, int dOff, int size)
                             | _ -> ()
                         | CmdCopyBufToTex(srcId, sOff, stride, dstId, x, y, w, h) ->
                             match buffers.TryGetValue srcId, textures.TryGetValue dstId with
@@ -817,15 +913,28 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.Dispose() =
             if not disposed then
+                disposed <- true
+                // Transport resources can outlive this process's references to
+                // them, so one failure must not keep the rest from being released.
+                let errors = List<exn>()
+                let attempt action = try action () with e -> errors.Add e
                 for v in views.Values do releaseView v
                 views.Clear()
-                flushPendingOnly ()
-                waitForSubmission ()
-                for t in textures.Values do transport.DestroyResource t.ResId
+                for p in renderPipes.Values do releasePipeline p
+                for p in computePipes.Values do releaseShader p.Cs
+                for s in shaders.Values do releaseShader s
+                for s in samplers.Values do pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
+                renderPipes.Clear()
+                computePipes.Clear()
+                shaders.Clear()
+                samplers.Clear()
+                attempt flushPendingOnly
+                attempt waitForSubmission
+                for t in textures.Values do attempt (fun () -> transport.DestroyResource t.ResId)
                 textures.Clear()
-                for b in buffers.Values do transport.DestroyResource b.ResId
+                for b in buffers.Values do attempt (fun () -> transport.DestroyResource b.ResId)
                 buffers.Clear()
-                disposed <- true
+                if errors.Count > 0 then raise (AggregateException("VirGL device disposal failed", errors))
 
 // --- Pure exported sample scene builder (for rbt-os QEMU virglrenderer) -----
 
@@ -858,8 +967,8 @@ module VirglDevice =
             Outputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "outCol" } ]
             Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0; Body = fb.Take(); NextId = fb.NextId
         }
-        let vsTgsi = match emitTgsi vsK with Ok s -> s | Error e -> failwithf "sample VS TGSI: %s" e
-        let fsTgsi = match emitTgsi fsK with Ok s -> s | Error e -> failwithf "sample FS TGSI: %s" e
+        let vsTgsi = match emitTgsi vsK with Ok s -> s | Error e -> failwith ("sample VS TGSI: " + e)
+        let fsTgsi = match emitTgsi fsK with Ok s -> s | Error e -> failwith ("sample FS TGSI: " + e)
 
         let cb = VirglCommandBuffer()
         cb.CreateSurface(1u, colorResId, Pipe.FmtB8G8R8A8Unorm, 0u, 0u, 0u)
@@ -872,7 +981,7 @@ module VirglDevice =
         cb.BindObject(ObjectType.Rasterizer, 4u)
         let hw = float32 width * 0.5f
         let hh = float32 height * 0.5f
-        cb.SetViewportState(0u, hw, hh, 0.5f, hw, hh, 0.5f)
+        cb.SetViewportState(0u, hw, hh, 1.0f, hw, hh, 0.0f)
         cb.Clear(Pipe.ClearColor0, 0.1f, 0.15f, 0.25f, 1.0f, 1.0, 0u)
 
         // 3 vertices: pos (vec4) + color (vec4) = 32 bytes/vertex, 96 bytes total

@@ -255,3 +255,310 @@ module Compile =
             Body     = bld.Take()
             NextId   = bld.NextId
         }
+
+    // --- fragment (ShaderFill) ----------------------------------------------
+
+    /// The quotation uses something the fragment lowering does not cover.
+    exception UnsupportedQuotation of string
+
+    let private unsupported what = raise (UnsupportedQuotation what)
+
+    /// A lowered fragment value. Vectors stay split into scalar SSA values, so
+    /// every backend sees only scalar arithmetic plus one final Compose.
+    [<NoComparison; NoEquality>]
+    type private Operand =
+        | Lanes of ScalarTy * ValueId list
+        | Items of Operand list
+        | Closure of Var * Expr * Map<Var, Operand>
+
+    /// Width of the renderer's `Gpu.vecN` records. They are matched by name
+    /// because this assembly must not depend on the renderer.
+    let private vecWidth (t: System.Type) =
+        if isNull t.DeclaringType || t.DeclaringType.Name <> "Gpu" then None
+        else
+            match t.Name with
+            | "vec2" -> Some 2
+            | "vec3" -> Some 3
+            | "vec4" -> Some 4
+            | _ -> None
+
+    let private laneNames = [ "x"; "y"; "z"; "w" ]
+
+    /// Lower `fun (vPos: Gpu.vec2) -> (... : Gpu.vec4)` to a fragment kernel.
+    ///
+    /// Input 0 is a vec4<f32> whose xy is the pixel position. Output 0 is the
+    /// returned vec4<f32>, unmodified (the shader premultiplies).
+    ///
+    /// `uniformSlot` picks a (set, binding) for a named float32 or vector
+    /// capture; None bakes its current value in. Raises UnsupportedQuotation.
+    let fragmentWith (uniformSlot: string -> (int * int) option) (expr: Expr) : Kernel =
+        let bld = Builder()
+        let f32 = Scalar F32
+        let consts = System.Collections.Generic.Dictionary<struct (ScalarTy * int), ValueId>()
+        let uniforms = System.Collections.Generic.Dictionary<int * int, UniformDecl * obj * Operand>()
+
+        // The body has no control flow, so any earlier value can be reused.
+        let constant sty bits c =
+            let key = struct (sty, bits)
+            match consts.TryGetValue key with
+            | true, id -> id
+            | _ ->
+                let id = bld.Fresh()
+                bld.Emit(Instr.Const(id, Scalar sty, c))
+                consts.[key] <- id
+                id
+        let num (x: float32) = constant F32 (System.BitConverter.SingleToInt32Bits x) (CF32 x)
+        let bin sty op a b =
+            let id = bld.Fresh()
+            bld.Emit(Instr.Bin(id, Scalar sty, op, a, b))
+            id
+        let un sty op a =
+            let id = bld.Fresh()
+            bld.Emit(Instr.Un(id, Scalar sty, op, a))
+            id
+        let select sty cond a b =
+            let id = bld.Fresh()
+            bld.Emit(Instr.Select(id, Scalar sty, cond, a, b))
+            id
+        let extract v lane =
+            let id = bld.Fresh()
+            bld.Emit(Instr.Extract(id, f32, v, lane))
+            id
+
+        let add, sub = bin F32 BinOp.Add, bin F32 BinOp.Sub
+        let mul, div = bin F32 BinOp.Mul, bin F32 BinOp.Div
+        let least, most = bin F32 BinOp.Min, bin F32 BinOp.Max
+        let floor = un F32 UnOp.Floor
+        let clamp x lo hi = most lo (least hi x)
+        let mix a b t = add a (mul (sub b a) t)
+        let dot xs ys = List.map2 mul xs ys |> List.reduce add
+        // Floored, unlike BinOp.Rem / OpFRem, which truncate.
+        let floorMod a b = sub a (mul b (floor (div a b)))
+        // GLSL.std.450 SmoothStep is undefined for e0 >= e1; this is not.
+        let smoothstep e0 e1 x =
+            let t = clamp (div (sub x e0) (sub e1 e0)) (num 0.0f) (num 1.0f)
+            mul (mul t t) (sub (num 3.0f) (mul (num 2.0f) t))
+        // Intel and RDNA have no Pow. Log2 of a non-positive value is undefined
+        // in SPIR-V, so keep its operand positive; pow(0, y > 0) is 0.
+        let pow a b =
+            let positive = bin Bool BinOp.Gt a (num 0.0f)
+            let safe = select F32 positive a (num 1.0f)
+            select F32 positive (un F32 UnOp.Exp2 (mul b (un F32 UnOp.Log2 safe))) (num 0.0f)
+
+        let literal (o: obj) (t: System.Type) =
+            match vecWidth t with
+            | Some n ->
+                let lane (name: string) = num (t.GetProperty(name).GetValue o :?> float32)
+                Lanes(F32, laneNames |> List.take n |> List.map lane)
+            | None ->
+                match o with
+                | :? float32 as x -> Lanes(F32, [ num x ])
+                | :? int32 as x -> Lanes(I32, [ constant I32 x (CI32 x) ])
+                | :? bool as x -> Lanes(Bool, [ constant Bool (if x then 1 else 0) (CBool x) ])
+                | _ -> unsupported (sprintf "constant of type %s" t.Name)
+
+        let capture (o: obj) (t: System.Type) name =
+            let ty =
+                match vecWidth t with
+                | Some n -> Some(Vec(F32, n))
+                | None -> if t = typeof<float32> then Some f32 else None
+            match ty, (if ty.IsSome then uniformSlot name else None) with
+            | Some ty, Some((set, binding) as slot) ->
+                match uniforms.TryGetValue slot with
+                | true, (decl, value, operand) ->
+                    // Shadowed captures can share a name but not a slot.
+                    if decl.Name <> name || decl.Ty <> ty || not (value.Equals o) then
+                        unsupported (sprintf "uniform slot (%d,%d) is shared by different captures" set binding)
+                    operand
+                | _ ->
+                    let id = bld.Fresh()
+                    bld.Emit(Instr.LoadUniform(id, ty, set, binding))
+                    let lanes =
+                        match ty with
+                        | Vec(_, n) -> List.init n (extract id)
+                        | _ -> [ id ]
+                    let operand = Lanes(F32, lanes)
+                    uniforms.[slot] <- ({ Set = set; Binding = binding; Ty = ty; Name = name }, o, operand)
+                    operand
+            | _ -> literal o t
+
+        let scalarF32 = function
+            | Lanes(F32, [ x ]) -> x
+            | _ -> unsupported "expected a float32 operand"
+        let condition = function
+            | Lanes(Bool, [ x ]) -> x
+            | _ -> unsupported "expected a bool operand"
+
+        let rec choose cond a b =
+            match a, b with
+            | Lanes(s, xs), Lanes(t, ys) when s = t && xs.Length = ys.Length ->
+                Lanes(s, List.map2 (select s cond) xs ys)
+            | Items xs, Items ys when xs.Length = ys.Length -> Items(List.map2 (choose cond) xs ys)
+            | _ -> unsupported "conditional over function values"
+
+        let gpuMath name args =
+            let scalar f = Lanes(F32, [ f ])
+            match name, args with
+            | "dot", [ Lanes(F32, a); Lanes(F32, b) ] when a.Length = b.Length -> scalar (dot a b)
+            | "length", [ Lanes(F32, a) ] -> scalar (un F32 UnOp.Sqrt (dot a a))
+            | "mixV4", [ Lanes(F32, a); Lanes(F32, b); t ] when a.Length = b.Length ->
+                let t = scalarF32 t
+                Lanes(F32, List.map2 (fun x y -> mix x y t) a b)
+            | _ ->
+                match name, List.map scalarF32 args with
+                | "mix", [ a; b; t ] -> scalar (mix a b t)
+                | "clamp", [ x; lo; hi ] -> scalar (clamp x lo hi)
+                | "atan2'", [ y; x ] -> scalar (bin F32 BinOp.Atan2 y x)
+                | "sin'", [ x ] -> scalar (un F32 UnOp.Sin x)
+                | "cos'", [ x ] -> scalar (un F32 UnOp.Cos x)
+                | "floor'", [ x ] -> scalar (floor x)
+                | "sqrt'", [ x ] -> scalar (un F32 UnOp.Sqrt x)
+                | "abs'", [ x ] -> scalar (un F32 UnOp.Abs x)
+                | "step", [ edge; x ] ->
+                    scalar (select F32 (bin Bool BinOp.Lt x edge) (num 0.0f) (num 1.0f))
+                | "fract", [ x ] -> scalar (sub x (floor x))
+                | "mod'", [ a; b ] -> scalar (floorMod a b)
+                | "smoothstep", [ e0; e1; x ] -> scalar (smoothstep e0 e1 x)
+                | "pow'", [ a; b ] -> scalar (pow a b)
+                | "min'", [ a; b ] -> scalar (least a b)
+                | "max'", [ a; b ] -> scalar (most a b)
+                | _ -> unsupported (sprintf "GpuMath.%s" name)
+
+        // F# core operators, and the +, -, * members of the vector types.
+        let operator name args =
+            let compare op =
+                match args with
+                | [ Lanes(s, [ a ]); Lanes(t, [ b ]) ] when s = t && s <> Bool -> Lanes(Bool, [ bin Bool op a b ])
+                | _ -> unsupported (sprintf "operands of %s" name)
+            match name, args with
+            | ("op_Addition" | "op_Subtraction" | "op_Multiply"), [ Lanes(s, xs); Lanes(t, ys) ] when s = t && s <> Bool ->
+                let op =
+                    match name with
+                    | "op_Addition" -> BinOp.Add
+                    | "op_Subtraction" -> BinOp.Sub
+                    | _ -> BinOp.Mul
+                match xs, ys with
+                | [ x ], [ y ] -> Lanes(s, [ bin s op x y ])
+                | _, [ y ] when op = BinOp.Mul -> Lanes(s, xs |> List.map (fun x -> bin s op x y))
+                | _ when op <> BinOp.Mul && xs.Length = ys.Length -> Lanes(s, List.map2 (bin s op) xs ys)
+                | _ -> unsupported (sprintf "operands of %s" name)
+            | "op_LessThan", _ -> compare BinOp.Lt
+            | "op_LessThanOrEqual", _ -> compare BinOp.Le
+            | "op_GreaterThan", _ -> compare BinOp.Gt
+            | "op_GreaterThanOrEqual", _ -> compare BinOp.Ge
+            | "op_Equality", _ -> compare BinOp.Eq
+            | "op_Inequality", _ -> compare BinOp.Ne
+            | "Not", [ x ] -> Lanes(Bool, [ un Bool UnOp.Not (condition x) ])
+            | "op_UnaryNegation", [ Lanes(s, [ x ]) ] when s <> Bool -> Lanes(s, [ un s UnOp.Neg x ])
+            | "ToSingle", [ Lanes(I32, [ x ]) ] -> Lanes(F32, [ un F32 UnOp.IToF x ])
+            | "ToSingle", [ Lanes(F32, [ _ ]) as x ] -> x
+            | _ ->
+                let result =
+                    match name, List.map scalarF32 args with
+                    | "op_Division", [ a; b ] -> div a b
+                    // F# % truncates toward zero.
+                    | "op_Modulus", [ a; b ] -> sub a (mul b (un F32 UnOp.Trunc (div a b)))
+                    | "op_Exponentiation", [ a; b ] -> pow a b
+                    | "Min", [ a; b ] -> least a b
+                    | "Max", [ a; b ] -> most a b
+                    | "Abs", [ x ] -> un F32 UnOp.Abs x
+                    | "Sqrt", [ x ] -> un F32 UnOp.Sqrt x
+                    | "Floor", [ x ] -> floor x
+                    | "Ceiling", [ x ] -> un F32 UnOp.Ceil x
+                    | "Truncate", [ x ] -> un F32 UnOp.Trunc x
+                    | "Sin", [ x ] -> un F32 UnOp.Sin x
+                    | "Cos", [ x ] -> un F32 UnOp.Cos x
+                    | "Atan2", [ y; x ] -> bin F32 BinOp.Atan2 y x
+                    | _ -> unsupported (sprintf "operator %s" name)
+                Lanes(F32, [ result ])
+
+        // Expressions are pure, so both arms of a conditional are evaluated and
+        // one is selected. `env` is keyed by Var identity, not by name.
+        let rec eval (env: Map<Var, Operand>) (e: Expr) : Operand =
+            match e with
+            | Var v ->
+                match env.TryFind v with
+                | Some x -> x
+                | None -> unsupported (sprintf "unbound variable %s" v.Name)
+            | ValueWithName(o, t, name) -> capture o t name
+            | Value(o, t) -> literal o t
+            | Let(v, value, body) -> eval (env.Add(v, eval env value)) body
+            | Lambda(v, body) -> Closure(v, body, env)
+            | Application(f, x) -> apply (eval env f) (eval env x)
+            | DerivedPatterns.AndAlso(a, b) ->
+                let a = condition (eval env a)
+                Lanes(Bool, [ bin Bool BinOp.And a (condition (eval env b)) ])
+            | DerivedPatterns.OrElse(a, b) ->
+                let a = condition (eval env a)
+                Lanes(Bool, [ bin Bool BinOp.Or a (condition (eval env b)) ])
+            | IfThenElse(cond, a, b) ->
+                let cond = condition (eval env cond)
+                let a = eval env a
+                choose cond a (eval env b)
+            | NewTuple items -> Items(List.map (eval env) items)
+            | TupleGet(tuple, i) ->
+                match eval env tuple with
+                | Items xs when i < xs.Length -> xs.[i]
+                | _ -> unsupported "tuple access"
+            | NewRecord(t, args) when (vecWidth t).IsSome ->
+                Lanes(F32, args |> List.map (eval env >> scalarF32))
+            | PropertyGet(Some target, pi, []) when (vecWidth target.Type).IsSome ->
+                match eval env target, List.tryFindIndex ((=) pi.Name) laneNames with
+                | Lanes(s, xs), Some i when i < xs.Length -> Lanes(s, [ xs.[i] ])
+                | _ -> unsupported (sprintf "vector member %s" pi.Name)
+            | Call(None, mi, args) ->
+                let owner = mi.DeclaringType
+                let args = List.map (eval env) args
+                match owner.Name, mi.Name, args with
+                | "Gpu", "mkVec3s", [ x ] -> Lanes(F32, List.replicate 3 (scalarF32 x))
+                | "Gpu", "mkVec2", [ _; _ ]
+                | "Gpu", "mkVec3", [ _; _; _ ]
+                | "Gpu", "mkVec4", [ _; _; _; _ ] -> Lanes(F32, List.map scalarF32 args)
+                | "GpuMath", name, _ -> gpuMath name args
+                | _, "op_PipeRight", [ x; f ] when owner.FullName = "Microsoft.FSharp.Core.Operators" -> apply f x
+                | _, name, _ when owner.FullName = "Microsoft.FSharp.Core.Operators" || (vecWidth owner).IsSome ->
+                    operator name args
+                | _ -> unsupported (sprintf "call to %s.%s" owner.Name mi.Name)
+            | _ -> unsupported (sprintf "expression %A" e)
+
+        and apply f x =
+            match f with
+            | Closure(v, body, env) -> eval (env.Add(v, x)) body
+            | _ -> unsupported "application of a non-function"
+
+        match eval Map.empty expr with
+        | Closure(v, _, _) as shader when vecWidth v.Type = Some 2 ->
+            let input = bld.Fresh()
+            bld.Emit(Instr.LoadInput(input, Vec(F32, 4), 0))
+            let x = extract input 0
+            let y = extract input 1
+            match apply shader (Lanes(F32, [ x; y ])) with
+            | Lanes(F32, ([ _; _; _; _ ] as rgba)) ->
+                let color = bld.Fresh()
+                bld.Emit(Instr.Compose(color, Vec(F32, 4), rgba))
+                bld.Emit(Instr.StoreOutput(0, color))
+                bld.Emit(Instr.Return)
+            | _ -> unsupported "the shader must return Gpu.vec4"
+        | _ -> unsupported "expected fun (vPos: Gpu.vec2) -> Gpu.vec4"
+
+        { Name     = "shader_fill"
+          Stage    = Fragment
+          Inputs   = [ { Index = 0; Ty = Vec(F32, 4); Name = "vPos" } ]
+          Outputs  = [ { Index = 0; Ty = Vec(F32, 4); Name = "color" } ]
+          Uniforms =
+            [ for decl, _, _ in uniforms.Values -> decl ]
+            |> List.sortBy (fun u -> u.Set, u.Binding)
+          Buffers  = []
+          Textures = []
+          SharedBytes = 0
+          Body     = bld.Take()
+          NextId   = bld.NextId }
+
+    /// `fragmentWith` with every capture baked in as a constant.
+    let fragment (expr: Expr) : Kernel = fragmentWith (fun _ -> None) expr
+
+    /// Canonical RGIR bytes for a ShaderFill quotation, or None when it uses
+    /// something `fragment` does not support.
+    let compile (expr: Expr) : byte[] option =
+        try Some(Gpu.IrBinary.encode (fragment expr))
+        with UnsupportedQuotation _ -> None

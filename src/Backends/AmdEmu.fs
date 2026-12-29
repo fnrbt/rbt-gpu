@@ -2,9 +2,7 @@ module Gpu.AmdEmu
 
 // AMD GFX8 / GFX9 wavefront emulator.
 //
-// First-slice scope: wave64, EXEC = all ones, no divergence, flat memory
-// only. Just enough to run the canonical LLVM-emitted vector-add kernel
-// from `tests/vadd_gfx803.o`.
+// One wave per invocation, explicit EXEC/VCC masks and synchronous memory.
 
 open Gpu.AmdGcn3
 
@@ -153,6 +151,32 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
         for lane in 0 .. waveSize - 1 do
             if (w.Exec >>> lane) &&& 1uL = 1uL then
                 w.Vgpr.[lane, d] <- readOperand w lane src
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VCndMaskB32(d, s0, v1) ->
+        for lane = 0 to waveSize - 1 do
+            if w.Exec >>> lane &&& 1UL <> 0UL then
+                w.Vgpr[lane,d] <- if w.Vcc >>> lane &&& 1UL <> 0UL then w.Vgpr[lane,v1] else readOperand w lane s0
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VMulU32U24(d, s0, v1) ->
+        for lane = 0 to waveSize - 1 do
+            if w.Exec >>> lane &&& 1UL <> 0UL then
+                w.Vgpr[lane,d] <- (readOperand w lane s0 &&& 0xffffffu) * (w.Vgpr[lane,v1] &&& 0xffffffu)
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VLshlOrB32(d, a, b, c) ->
+        for lane = 0 to waveSize - 1 do
+            if w.Exec >>> lane &&& 1UL <> 0UL then
+                w.Vgpr[lane,d] <- (readOperand w lane a <<< int (readOperand w lane b &&& 31u)) ||| readOperand w lane c
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VCmpGtU32(a, v) ->
+        let mutable mask = 0UL
+        for lane = 0 to waveSize - 1 do
+            if w.Exec >>> lane &&& 1UL <> 0UL && readOperand w lane a > w.Vgpr[lane,v] then
+                mask <- mask ||| (1UL <<< lane)
+        w.Vcc <- mask
         w.Pc <- w.Pc + 1; true
 
     | Instr.VLshlRevB32(d, s0, v1) ->

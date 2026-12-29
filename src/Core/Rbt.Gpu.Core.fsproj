@@ -13,5 +13,7 @@
     <Compile Include="Ir.fs" />
     <Compile Include="IrBinary.fs" />
     <Compile Include="Device.fs" />
+    <Compile Include="ColorPass.fs" />
+    <Compile Include="BlockCompression.fs" />
   </ItemGroup>
 </Project>

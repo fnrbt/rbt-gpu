@@ -1,7 +1,7 @@
 module Rbt.Gpu.Hardware
 
-// Shared user-space buffer compute device. Compilation and argument
-// packing happen here; transports own submission and resource lifetimes.
+// Shared user-space compute and programmable raster device. Render passes
+// lower to ordered compute dispatches on the same BOs as compute and copies.
 
 open System
 open System.Collections.Generic
@@ -10,6 +10,7 @@ open Gpu.Ir
 open Gpu.Intel
 open Gpu.Intel.Gen12Emu
 open Rbt.Gpu.Device
+open Rbt.Gpu.HardwareRender
 
 // --- Intel raw BO / submit transport ----------------------------------------
 
@@ -34,8 +35,10 @@ type IntelDispatchDesc = {
     PushData: byte[]
 }
 
+/// Dispatches execute in order, with writes visible to subsequent dispatches.
 /// SubmitDispatch retains all referenced BOs and launch data until its
-/// fence signals. FreeBo drops the client reference only.
+/// fence signals. FreeBo drops the client reference only. The device owns
+/// the transport and disposes it after draining if it implements IDisposable.
 type IComputeTransport<'Dispatch> =
     abstract DeviceName : string
     abstract AllocBo : sizeBytes: uint64 * alignment: uint64 -> ComputeBo
@@ -225,175 +228,491 @@ let private normalizeAmdKernel (k: Kernel) : Kernel =
             | _ -> true)
     { k1 with Body = { Instrs = live } }
 
-type private ComputeCommand =
-    | Dispatch of uint64 * Dictionary<uint32, uint64> * (uint32 * uint32 * uint32)
-    | Copy of ComputeBo * uint64 * ComputeBo * uint64 * int
-
 type private BindingMap = Dictionary<struct (int * int), struct (uint64 * uint64)>
+type private Allocation = { Bo: ComputeBo; Size: uint64 }
+type private Image = { Memory: Allocation; Desc: TextureDescriptor }
+type private Commands = { Dependencies: HashSet<uint64>; Steps: ResizeArray<unit -> unit> }
+type private Group = { Layout: GpuBindGroupLayout; Entries: BindGroupEntry[] }
+type private Pipeline<'K> = {
+    Desc: RenderPipelineDescriptor
+    VS: Kernel
+    PS: Kernel option
+    Layouts: BindGroupLayoutEntry[][]
+    Variants: Dictionary<ShaderRaster.Draw,'K>
+}
+
+let mutable private deviceId = 0L
+
+let private cache (variants: Dictionary<'Key,'K>) key build =
+    match variants.TryGetValue key with
+    | true, value -> value
+    | _ ->
+        let value = build key
+        // Draw state is specialized into IR; bound retention for animated state.
+        if variants.Count >= 32 then variants.Clear()
+        variants.Add(key,value)
+        value
+
+let private result f =
+    try Ok (f ()) with :? InvalidOperationException as e -> Error e.Message
 
 [<AbstractClass>]
 type BufferComputeDevice<'Kernel,'Dispatch> internal
     (transport: IComputeTransport<'Dispatch>, name: string, compile: Kernel -> Result<'Kernel, string>,
-     pack: 'Kernel -> int * int * int -> BindingMap -> 'Dispatch) =
-    let unsupported () = raise (NotSupportedException(name + " supports buffer compute only"))
-    let mutable nextId = 1UL
-    let allocId () = let id = nextId in nextId <- nextId + 1UL; id
+     pack: 'Kernel -> int * int * int -> BindingMap -> 'Dispatch, render: bool) =
+    let prefix = uint64 (Threading.Interlocked.Increment(&deviceId)) <<< 32
+    let mutable nextId = 0u
+    let mutable disposed = false
+    let check () = if disposed then raise (ObjectDisposedException name)
+    let graphics () =
+        check ()
+        if not render then invalidOp (name + " supports buffer compute only")
+    let add (table: Dictionary<uint64,'T>) value =
+        check ()
+        require (nextId <> UInt32.MaxValue) "GPU handle space exhausted"
+        nextId <- nextId + 1u
+        let id = prefix ||| uint64 nextId
+        table.Add(id,value)
+        id
+    let get (table: Dictionary<uint64,'T>) id =
+        check ()
+        match table.TryGetValue id with
+        | true,v -> v
+        | _ -> invalidOp "Missing, destroyed or foreign GPU handle"
 
-    let buffers = Dictionary<uint64, ComputeBo>()
-    let shaders = Dictionary<uint64, Kernel>()
-    let bgls = Dictionary<uint64, BindGroupLayoutEntry[]>()
-    let bgs = Dictionary<uint64, Map<uint32, BindGroupResource>>()
-    let pipes = Dictionary<uint64, 'Kernel>()
-    let cmdBufs = Dictionary<uint64, List<ComputeCommand>>()
+    let buffers = Dictionary<uint64,BufferUsage * Allocation>()
+    let images = Dictionary<uint64,Image>()
+    let views = Dictionary<uint64,GpuTexture>()
+    let samplers = Dictionary<uint64,SamplerDescriptor>()
+    let shaders = Dictionary<uint64,Kernel>()
+    let bgls = Dictionary<uint64,BindGroupLayoutEntry[]>()
+    let bgs = Dictionary<uint64,Group>()
+    let pipes = Dictionary<uint64,'Kernel * GpuBindGroupLayout[] * BindGroupLayoutEntry[][]>()
+    let renders = Dictionary<uint64,Pipeline<'Kernel>>()
+    let cmdBufs = Dictionary<uint64,Commands>()
+    let clears = Dictionary<struct (int * uint32),'Kernel>()
+    let copies = Dictionary<struct (int * int * int * int),'Kernel>()
     let mutable lastFence = 0UL
+    let mutable pending = false
     let wait () =
-        if lastFence <> 0UL && not (transport.WaitFence(lastFence, UInt64.MaxValue)) then
-            raise (TimeoutException(name + " fence wait failed"))
+        check ()
+        if pending then
+            if not (transport.WaitFence(lastFence, UInt64.MaxValue)) then
+                raise (TimeoutException(name + " fence wait failed"))
+            pending <- false
+
+    let allocate size =
+        check ()
+        require (size > 0UL && size <= UInt64.MaxValue-4095UL) "Invalid BO size"
+        // Uint16 index fetches use aligned dword loads, including the final halfword.
+        { Bo = transport.AllocBo((size+3UL) &&& ~~~3UL,4096UL); Size = size }
+    let buffer (b: GpuBuffer) usage =
+        let flags,memory = get buffers b.Id
+        require (flags &&& usage = usage) "Incorrect buffer usage"
+        memory
+    let texture (t: GpuTexture) usage =
+        let image = get images t.Id
+        require (image.Desc.Usage &&& usage = usage) "Incorrect texture usage"
+        image
+    let range (memory: Allocation) offset size =
+        require (offset <= memory.Size && size <= memory.Size-offset) "Buffer range out of bounds"
+    let layouts (handles: GpuBindGroupLayout[]) = handles |> Array.map (fun h -> get bgls h.Id)
+    let validateResource kind resource =
+        let sampled (v: GpuTextureView) =
+            let image = texture (get views v.Id) TextureUsage.TextureBinding
+            require (colorFormat image.Desc.Format) "Expected color sample texture"
+        match kind,resource with
+        | (UniformBuffer | StorageBuffer _),BufferBinding(b,off,size) ->
+            let memory = buffer b (if kind = UniformBuffer then BufferUsage.Uniform else BufferUsage.Storage)
+            require (off < memory.Size && off % 4UL = 0UL) "Invalid buffer binding offset"
+            range memory off size
+        | Sampler,SamplerBinding s -> get samplers s.Id |> ignore
+        | SampledTexture,TextureViewBinding v -> sampled v
+        | CombinedImageSampler,CombinedImageSamplerBinding(v,s) -> sampled v; get samplers s.Id |> ignore
+        | _ -> invalidOp "Resource does not match bind group layout"
+    let compileKernel k = match compile k with Ok g -> g | Error message -> invalidOp message
+
+    let encoder () =
+        check ()
+        let cmd = { Dependencies = HashSet(); Steps = ResizeArray() }
+        let mutable finished = false
+        let mutable inPass = false
+        let idle () =
+            check ()
+            require (not finished && not inPass) "Encoder finished or pass active"
+        let track id = cmd.Dependencies.Add id |> ignore
+        let useBuffer (b: GpuBuffer) usage =
+            let memory = buffer b usage
+            track b.Id
+            memory
+        let useTexture (t: GpuTexture) usage =
+            let image = texture t usage
+            track t.Id
+            image
+        let view (v: GpuTextureView) usage = useTexture (get views v.Id) usage
+        let start () =
+            idle ()
+            inPass <- true
+            let mutable ended = false
+            let active () = check (); require (not ended) "Pass has ended"
+            let finish () = active (); ended <- true; inPass <- false
+            let bound = Dictionary<uint32,Group>()
+            let bind (index,g: GpuBindGroup) = active (); bound[index] <- get bgs g.Id
+            let resources (expected: GpuBindGroupLayout[]) (entries: BindGroupLayoutEntry[][]) visit =
+                for set = 0 to expected.Length-1 do
+                    if entries[set].Length <> 0 then
+                        match bound.TryGetValue(uint32 set) with
+                        | true,group when group.Layout = expected[set] ->
+                            for e in group.Entries do visit set (int e.Binding) e.Resource
+                        | _ -> invalidOp "Missing or incompatible bind group"
+            active,finish,bind,resources
+        let dispatch kernel groups bindings =
+            let desc = pack kernel groups bindings
+            cmd.Steps.Add(fun () ->
+                lastFence <- transport.SubmitDispatch desc
+                pending <- lastFence <> 0UL)
+        let pixels kernel count bindings =
+            dispatch kernel ((count+63)/64,1,1) bindings
+        let bindMemory (bindings: BindingMap) binding (memory: Allocation) offset length =
+            bindings.Add(struct (0,binding),struct (memory.Bo.GpuVa+offset,length))
+        let clear (image: Image) value =
+            let count = int (image.Memory.Size/4UL)
+            let kernel = cache clears (struct (count,value)) (fun struct (n,v) -> ShaderRaster.clearKernel n v |> compileKernel)
+            let bindings = BindingMap()
+            bindMemory bindings 0 image.Memory 0UL image.Memory.Size
+            pixels kernel count bindings
+        let copy (src: Allocation) so sp (dst: Allocation) dest dp bytes rows =
+            let srcPitch = transferRange src.Size so sp bytes rows
+            let dstPitch = transferRange dst.Size dest dp bytes rows
+            if bytes <> 0UL && rows <> 0u then
+                let extent pitch = uint64 (rows-1u)*pitch+bytes
+                let sl,dl = extent srcPitch,extent dstPitch
+                if render && (so ||| dest ||| bytes ||| srcPitch ||| dstPitch) % 4UL = 0UL && max sl dl <= uint64 Int32.MaxValue then
+                    let bindings = BindingMap()
+                    bindMemory bindings 0 src so sl
+                    bindMemory bindings 1 dst dest dl
+                    let key = struct (int bytes,int rows,int srcPitch,int dstPitch)
+                    let kernel = cache copies key (fun struct (w,h,s,d) -> copyKernel w h s d |> compileKernel)
+                    pixels kernel (int (bytes/4UL)*int rows) bindings
+                else
+                    // Byte-granular copies and pointwise-only devices use BO transfers.
+                    require (bytes <= uint64 Array.MaxLength) "Transfer row too large"
+                    cmd.Steps.Add(fun () ->
+                        wait ()
+                        let row = Array.zeroCreate<byte> (int bytes)
+                        for y = 0 to int rows-1 do
+                            transport.ReadBo(src.Bo,so+uint64 y*srcPitch,row)
+                            transport.WriteBo(dst.Bo,dest+uint64 y*dstPitch,row))
+        { new IGpuCommandEncoder with
+            member _.BeginComputePass _ =
+                let active,finish,bind,resources = start ()
+                let mutable current = Option.None
+                { new IGpuComputePass with
+                    member _.SetPipeline p = active (); current <- Some (get pipes p.Id)
+                    member _.SetBindGroup(i,g) = bind (i,g)
+                    member _.DispatchWorkgroups(x,y,z) =
+                        active ()
+                        let kernel,expected,entries = match current with Some p -> p | _ -> invalidOp "Missing compute pipeline"
+                        require (max x (max y z) <= uint32 Int32.MaxValue) "Workgroup count overflow"
+                        let bindings = BindingMap()
+                        resources expected entries (fun set binding resource ->
+                            match resource with
+                            | BufferBinding(b,off,size) ->
+                                let memory = useBuffer b BufferUsage.None
+                                let length = if size = 0UL then memory.Size-off else size
+                                bindings.Add(struct (set,binding),struct (memory.Bo.GpuVa+off,length))
+                            | _ -> invalidOp "Compute requires buffer bindings")
+                        if x <> 0u && y <> 0u && z <> 0u then dispatch kernel (int x,int y,int z) bindings
+                    member _.End() = finish () }
+            member _.BeginRenderPass desc =
+                graphics ()
+                idle ()
+                require (desc.ColorAttachments.Length <= 1) "Multiple color attachments are unsupported"
+                let color =
+                    if desc.ColorAttachments.Length = 0 then Option.None else
+                    let a = desc.ColorAttachments[0]
+                    let image = view a.View TextureUsage.RenderAttachment
+                    require (colorFormat image.Desc.Format) "Expected color attachment"
+                    Some image
+                let depth = desc.DepthStencilAttachment |> Option.map (fun a ->
+                    let image = view a.View TextureUsage.RenderAttachment
+                    require (image.Desc.Format = Depth32Float) "Expected Depth32Float attachment"
+                    if a.DepthLoadOp = LoadOp.Clear then require (a.DepthClearValue >= 0.f && a.DepthClearValue <= 1.f) "Invalid depth clear"
+                    image)
+                let target = match color,depth with Some image,_ | _,Some image -> image.Desc | _ -> invalidOp "Empty render pass"
+                require (depth |> Option.forall (fun image -> image.Desc.Width = target.Width && image.Desc.Height = target.Height)) "Mismatched attachment dimensions"
+                let width,height = int target.Width,int target.Height
+                let active,finish,bind,resources = start ()
+                match color with
+                | Some image ->
+                    let a = desc.ColorAttachments[0]
+                    if a.LoadOp = LoadOp.Clear then clear image (packedColor image.Desc.Format a.ClearValue)
+                | _ -> ()
+                match depth,desc.DepthStencilAttachment with
+                | Some image,Some a when a.DepthLoadOp = LoadOp.Clear -> clear image (BitConverter.SingleToUInt32Bits a.DepthClearValue)
+                | _ -> ()
+                let mutable current = Option.None
+                let mutable viewport = 0.f,0.f,single width,single height,0.f,1.f
+                let mutable scissor = 0,0,width,height
+                let mutable blend = Unchecked.defaultof<Color4>
+                let vertices = Dictionary<uint32,Allocation * uint64>()
+                let mutable indices = Option.None
+                let slice b offset usage =
+                    let memory = useBuffer b usage
+                    require (memory.Size <= uint64 Int32.MaxValue && offset <= memory.Size) "Invalid draw buffer range"
+                    memory,offset
+                let indexSize fmt = if fmt = IndexFormat.Uint16 then 2UL else 4UL
+                let draw indexed count instances first baseVertex firstInstance =
+                    active ()
+                    let pipeline: Pipeline<'Kernel> = match current with Some p -> p | _ -> invalidOp "Missing render pipeline"
+                    let d = pipeline.Desc
+                    require (uint64 first + uint64 count <= uint64 Int32.MaxValue && uint64 firstInstance + uint64 instances <= uint64 Int32.MaxValue) "Draw range overflow"
+                    let bindings = BindingMap()
+                    color |> Option.iter (fun t -> bindMemory bindings 0 t.Memory 0UL t.Memory.Size)
+                    if d.DepthStencil.IsSome then depth |> Option.iter (fun t -> bindMemory bindings 1 t.Memory 0UL t.Memory.Size)
+                    let mutable next = 2
+                    let assign memory length =
+                        require (next < 253) "Too many draw bindings"
+                        let slot = next
+                        next <- next+1
+                        bindMemory bindings slot memory 0UL ((length+3UL) &&& ~~~3UL)
+                        slot
+                    let vb = Array.init d.VertexBuffers.Length (fun i ->
+                        match vertices.TryGetValue(uint32 i) with
+                        | true,(memory,off) -> assign memory memory.Size,int off,int (memory.Size-off)
+                        | _ -> invalidOp "Missing vertex buffer")
+                    let ib =
+                        if not indexed then Option.None else
+                        match indices with
+                        | Some (fmt,(memory,off)) ->
+                            range memory off ((uint64 first+uint64 count)*indexSize fmt)
+                            Some (assign memory memory.Size,int off,fmt)
+                        | _ -> invalidOp "Missing index buffer"
+                    let mutable uniforms = Map.empty
+                    let mutable textures = Map.empty
+                    let mutable filters = Map.empty
+                    let sample set binding v =
+                        require (set = 0) "Texture bindings require group zero"
+                        let image = view v TextureUsage.TextureBinding
+                        let distinct (t: Image) = t.Memory.Bo.Id <> image.Memory.Bo.Id
+                        require (Option.forall distinct color && Option.forall distinct depth) "Render attachment feedback loop"
+                        let sampled: ShaderRaster.Sampled =
+                            { Binding = assign image.Memory image.Memory.Size; Offset = 0; Width = int image.Desc.Width
+                              Height = int image.Desc.Height; Format = image.Desc.Format }
+                        textures <- Map.add binding sampled textures
+                    let sampler set binding (s: GpuSampler) =
+                        require (set = 0) "Sampler bindings require group zero"
+                        filters <- Map.add binding (get samplers s.Id) filters
+                    resources d.BindGroupLayouts pipeline.Layouts (fun set binding resource ->
+                        match resource with
+                        | BufferBinding(b,off,size) ->
+                            let memory = useBuffer b BufferUsage.Uniform
+                            let length = if size = 0UL then memory.Size-off else size
+                            require (off+length <= uint64 Int32.MaxValue) "Uniform range overflow"
+                            uniforms <- Map.add (set,binding) (assign memory (off+length),int off,int length) uniforms
+                        | TextureViewBinding v -> sample set binding v
+                        | SamplerBinding s -> sampler set binding s
+                        | CombinedImageSamplerBinding(v,s) -> sample set binding v; sampler set binding s)
+                    if count >= 3u && instances > 0u then
+                        let state: ShaderRaster.Draw =
+                            { Pipeline = d; VS = pipeline.VS; PS = pipeline.PS; Width = width; Height = height
+                              Viewport = viewport; Scissor = scissor; BlendConstant = blend; Vertices = vb; Index = ib
+                              Uniforms = uniforms; Textures = textures; Samplers = filters; Count = int count; Instances = int instances
+                              First = int first; BaseVertex = baseVertex; FirstInstance = int firstInstance }
+                        let kernel = cache pipeline.Variants state (ShaderRaster.drawKernel >> compileKernel)
+                        pixels kernel (width*height) bindings
+                { new IGpuRenderPass with
+                    member _.SetPipeline p =
+                        active ()
+                        let pipeline = get renders p.Id
+                        let d = pipeline.Desc
+                        require (d.Targets.Length = Option.count color && Option.forall (fun (t: Image) -> d.Targets[0].Format = t.Desc.Format) color) "Mismatched color attachment"
+                        require (d.DepthStencil.IsNone || depth.IsSome) "Missing depth attachment"
+                        current <- Some pipeline
+                    member _.SetBindGroup(i,g) = bind (i,g)
+                    member _.SetVertexBuffer(i,b,off) =
+                        active ()
+                        require (off % 4UL = 0UL) "Misaligned vertex offset"
+                        vertices[i] <- slice b off BufferUsage.Vertex
+                    member _.SetIndexBuffer(b,fmt,off) =
+                        active ()
+                        require (off % indexSize fmt = 0UL) "Misaligned index offset"
+                        indices <- Some(fmt,slice b off BufferUsage.Index)
+                    member _.SetViewport(x,y,w,h,n,f) =
+                        active ()
+                        require (Single.IsFinite x && Single.IsFinite y && Single.IsFinite w && Single.IsFinite h && w > 0.f && h > 0.f && n >= 0.f && n <= 1.f && f >= 0.f && f <= 1.f) "Invalid viewport"
+                        viewport <- x,y,w,h,n,f
+                    member _.SetScissorRect(x,y,w,h) =
+                        active ()
+                        region target x y w h |> ignore
+                        scissor <- int x,int y,int w,int h
+                    member _.SetBlendConstant c = active (); blend <- c
+                    // No stencil format or stencil test is enabled by these pipelines.
+                    member _.SetStencilReference _ = active ()
+                    member _.Draw(n,m,v,i) = draw false n m v 0 i
+                    member _.DrawIndexed(n,m,v,b,i) = draw true n m v b i
+                    member _.End() = finish () }
+            member _.PrepareSampledTexture t =
+                // Linear BOs require no image-layout transition on this ordered queue.
+                idle ()
+                useTexture t TextureUsage.TextureBinding |> ignore
+            member _.CopyBufferToBuffer(src,so,dst,dest,size) =
+                idle ()
+                let s,d = useBuffer src BufferUsage.CopySrc,useBuffer dst BufferUsage.CopyDst
+                range s so size
+                range d dest size
+                require (src <> dst || so+size <= dest || dest+size <= so) "Overlapping buffer copy"
+                copy s so size d dest size size 1u
+            member _.CopyBufferToTexture(src,off,pitch,dst,x,y,w,h) =
+                idle ()
+                let s,d = useBuffer src BufferUsage.CopySrc,useTexture dst TextureUsage.CopyDst
+                let dest,dp = region d.Desc x y w h
+                copy s off (uint64 pitch) d.Memory dest dp (uint64 w*4UL) h
+            member _.CopyTextureToBuffer(src,x,y,w,h,dst,off,pitch) =
+                idle ()
+                let s,d = useTexture src TextureUsage.CopySrc,useBuffer dst BufferUsage.CopyDst
+                let so,sp = region s.Desc x y w h
+                copy s.Memory so sp d off (uint64 pitch) (uint64 w*4UL) h
+            member _.CopyTextureToTexture(src,dst,w,h) =
+                idle ()
+                let s,d = useTexture src TextureUsage.CopySrc,useTexture dst TextureUsage.CopyDst
+                require (src <> dst && s.Desc.Format = d.Desc.Format) "Incompatible texture copy"
+                let so,sp = region s.Desc 0u 0u w h
+                let dest,dp = region d.Desc 0u 0u w h
+                copy s.Memory so sp d.Memory dest dp (uint64 w*4UL) h
+            member _.Finish() =
+                idle ()
+                finished <- true
+                { Id = add cmdBufs cmd } }
 
     interface IGpuDevice with
         member _.DeviceName = sprintf "%s (%s)" name transport.DeviceName
-
-        member _.CreateBuffer(desc) =
-            let id = allocId ()
-            let bo = transport.AllocBo(desc.Size, 4096UL)
-            buffers.[id] <- { bo with Size = desc.Size }
-            { Id = id }
-
-        member _.DestroyBuffer(buf) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo ->
-                buffers.Remove buf.Id |> ignore
-                transport.FreeBo bo
-            | _ -> ()
-
-        member _.WriteBuffer(buf, offset, data) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo when offset <= bo.Size && uint64 data.Length <= bo.Size - offset ->
-                if data.Length > 0 then transport.WriteBo(bo, offset, data)
-            | _ -> invalidArg "buf" "invalid buffer or write range"
-
-        member _.ReadBuffer(buf, offset, dst) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo when offset <= bo.Size && uint64 dst.Length <= bo.Size - offset ->
-                if dst.Length > 0 then transport.ReadBo(bo, offset, dst)
-            | _ -> invalidArg "buf" "invalid buffer or read range"
-
-        member _.CreateTexture(_) = unsupported ()
-        member _.DestroyTexture(_) = unsupported ()
-        member _.WriteTexture(_, _, _, _, _) = unsupported ()
-        member _.CreateTextureView(_, _) = unsupported ()
-        member _.DestroyTextureView(_) = unsupported ()
-        member _.CreateSampler(_) = unsupported ()
-        member _.DestroySampler(_) = unsupported ()
-
-        member _.CreateShaderModule(desc) =
-            let res =
-                match desc.Source with
-                | IrKernel k -> Ok k
-                | IrBytes bs -> IrBinary.decode bs
-            match res with
-            | Error e -> Error e
-            | Ok k ->
-                let id = allocId ()
-                shaders.[id] <- k
-                Ok { Id = id }
-
-        member _.DestroyShaderModule(sm) = shaders.Remove sm.Id |> ignore
-
-        member _.CreateBindGroupLayout(desc) =
-            let id = allocId ()
-            bgls.[id] <- desc.Entries
-            { Id = id }
-
-        member _.DestroyBindGroupLayout(bgl) = bgls.Remove bgl.Id |> ignore
-
-        member _.CreateBindGroup(desc) =
-            let id = allocId ()
-            bgs.[id] <- desc.Entries |> Array.map (fun e -> e.Binding, e.Resource) |> Map.ofArray
-            { Id = id }
-
-        member _.DestroyBindGroup(bg) = bgs.Remove bg.Id |> ignore
-
-        member _.CreateRenderPipeline(_) = Error (name + " supports buffer compute only")
-        member _.DestroyRenderPipeline(_) = ()
-
-        member _.CreateComputePipeline(desc) =
-            match shaders.TryGetValue desc.Shader.Id with
-            | false, _ -> Error "missing shader module"
-            | true, k ->
-                match compile k with
-                | Error e -> Error e
-                | Ok g ->
-                    let id = allocId ()
-                    pipes.[id] <- g
-                    Ok { Id = id }
-
-        member _.DestroyComputePipeline(cp) = pipes.Remove cp.Id |> ignore
-
-        member _.CreateCommandEncoder() =
-            let commands = List<ComputeCommand>()
-            { new IGpuCommandEncoder with
-                member _.BeginRenderPass(_) = unsupported ()
-                member _.BeginComputePass(_label) =
-                    let mutable curPipe = 0UL
-                    let curBgs = Dictionary<uint32, uint64>()
-                    { new IGpuComputePass with
-                        member _.SetPipeline(p) = curPipe <- p.Id
-                        member _.SetBindGroup(s, bg) = curBgs.[s] <- bg.Id
-                        member _.DispatchWorkgroups(x, y, z) =
-                            commands.Add(Dispatch(curPipe, Dictionary(curBgs), (x, y, z)))
-                        member _.End() = () }
-                member _.PrepareSampledTexture(_) = unsupported ()
-                member _.CopyBufferToBuffer(src, sOff, dst, dOff, size) =
-                    let s, d = buffers.[src.Id], buffers.[dst.Id]
-                    if size > uint64 Int32.MaxValue || sOff > s.Size || size > s.Size - sOff ||
-                       dOff > d.Size || size > d.Size - dOff then invalidArg "size" "buffer copy out of range"
-                    commands.Add(Copy(s, sOff, d, dOff, int size))
-                member _.CopyBufferToTexture(_, _, _, _, _, _, _, _) = unsupported ()
-                member _.CopyTextureToBuffer(_, _, _, _, _, _, _, _) = unsupported ()
-                member _.CopyTextureToTexture(_, _, _, _) = unsupported ()
-                member _.Finish() =
-                    let id = allocId ()
-                    cmdBufs.[id] <- commands
-                    { Id = id } }
-
-        member _.Submit(cbs) =
-            for c in cbs do
-                let commands = cmdBufs.[c.Id]
+        member _.CreateBuffer d =
+            require (d.Usage <> BufferUsage.None && uint32 d.Usage <= 127u) "Invalid buffer usage"
+            { Id = add buffers (d.Usage,allocate d.Size) }
+        member _.DestroyBuffer b =
+            let mutable removed = Unchecked.defaultof<BufferUsage * Allocation>
+            if buffers.Remove(b.Id,&removed) then transport.FreeBo (snd removed).Bo
+        member _.WriteBuffer(b,off,data) =
+            let memory = buffer b BufferUsage.CopyDst
+            range memory off (uint64 data.Length)
+            if data.Length > 0 then
+                wait ()
+                transport.WriteBo(memory.Bo,off,data)
+        member _.ReadBuffer(b,off,data) =
+            let memory = buffer b BufferUsage.None
+            range memory off (uint64 data.Length)
+            if data.Length > 0 then
+                wait ()
+                transport.ReadBo(memory.Bo,off,data)
+        member _.CreateTexture d =
+            graphics ()
+            require (d.Dimension = D2 && d.DepthOrArrayLayers = 1u && d.MipLevelCount = 1u && d.Width > 0u && d.Height > 0u && uint64 d.Width*uint64 d.Height <= uint64 Int32.MaxValue/4UL) "Expected single-level 2D texture"
+            require (colorFormat d.Format || d.Format = Depth32Float) "Unsupported texture format"
+            require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u && d.Usage &&& TextureUsage.StorageBinding = TextureUsage.None) "Invalid texture usage"
+            { Id = add images { Memory = allocate (uint64 d.Width*uint64 d.Height*4UL); Desc = d } }
+        member _.DestroyTexture t =
+            let mutable image = Unchecked.defaultof<Image>
+            if images.Remove(t.Id,&image) then transport.FreeBo image.Memory.Bo
+        member _.WriteTexture(t,data,pitch,w,h) =
+            let image = texture t TextureUsage.CopyDst
+            let _,dp = region image.Desc 0u 0u w h
+            let bytes = uint64 w*4UL
+            let sp = transferRange (uint64 data.Length) 0UL (uint64 pitch) bytes h
+            if w > 0u && h > 0u then
+                wait ()
+                if sp = bytes && dp = bytes && uint64 data.Length = bytes*uint64 h then transport.WriteBo(image.Memory.Bo,0UL,data)
+                else
+                    let row = Array.zeroCreate<byte> (int bytes)
+                    for y = 0 to int h-1 do
+                        Array.blit data (int (uint64 y*sp)) row 0 row.Length
+                        transport.WriteBo(image.Memory.Bo,uint64 y*dp,row)
+        member _.CreateTextureView(t,d) =
+            let image = texture t TextureUsage.None
+            require (d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && Option.forall ((=) image.Desc.Format) d.Format) "Unsupported view range or format"
+            { Id = add views t }
+        member _.DestroyTextureView v = views.Remove v.Id |> ignore
+        member _.CreateSampler s =
+            graphics ()
+            require (s.MaxAnisotropy >= 0.f && s.MaxAnisotropy <= 1.f && s.Compare.IsNone) "Comparison and anisotropic samplers are unsupported"
+            { Id = add samplers s }
+        member _.DestroySampler s = samplers.Remove s.Id |> ignore
+        member _.CreateShaderModule d =
+            let decoded = match d.Source with IrKernel k -> Ok k | IrBytes bytes -> IrBinary.decode bytes
+            decoded |> Result.map (fun k -> { Id = add shaders k } : GpuShaderModule)
+        member _.DestroyShaderModule s = shaders.Remove s.Id |> ignore
+        member _.CreateBindGroupLayout d =
+            let seen = HashSet<uint32>()
+            for e in d.Entries do
+                require (e.Binding <= uint32 Int32.MaxValue && seen.Add e.Binding && e.Visibility <> ShaderStage.None && uint32 e.Visibility <= 7u) "Invalid layout entry"
+            { Id = add bgls (Array.copy d.Entries) }
+        member _.DestroyBindGroupLayout l = bgls.Remove l.Id |> ignore
+        member _.CreateBindGroup d =
+            let layout = get bgls d.Layout.Id
+            require (layout.Length = d.Entries.Length) "Incorrect binding count"
+            let entries = layout |> Array.map (fun e ->
+                match d.Entries |> Array.tryFind (fun a -> e.Binding = a.Binding) with
+                | Some a -> validateResource e.Type a.Resource; a
+                | _ -> invalidOp "Missing binding")
+            { Id = add bgs { Layout = d.Layout; Entries = entries } }
+        member _.DestroyBindGroup g = bgs.Remove g.Id |> ignore
+        member _.CreateRenderPipeline d =
+            result (fun () ->
+                graphics ()
+                let vs = get shaders d.VertexShader.Id
+                let ps = d.FragmentShader |> Option.map (fun s -> get shaders s.Id)
+                let entries = layouts d.BindGroupLayouts
+                let descriptor = renderDescriptor d entries vs ps
+                let p = { Desc = descriptor; Layouts = entries; VS = vs; PS = ps; Variants = Dictionary() }
+                { Id = add renders p } : GpuRenderPipeline)
+        member _.DestroyRenderPipeline p = renders.Remove p.Id |> ignore
+        member _.CreateComputePipeline d =
+            result (fun () ->
+                let k = get shaders d.Shader.Id
+                match k.Stage with Compute _ -> () | _ -> invalidOp "Expected compute shader"
+                let entries = layouts d.BindGroupLayouts
+                validateLayout entries d.EntryPoint k
+                { Id = add pipes (compileKernel k,Array.copy d.BindGroupLayouts,entries) } : GpuComputePipeline)
+        member _.DestroyComputePipeline p = pipes.Remove p.Id |> ignore
+        member _.CreateCommandEncoder() = encoder ()
+        member _.Submit batch =
+            check ()
+            let seen = HashSet<uint64>()
+            for c in batch do
+                let cmd = get cmdBufs c.Id
+                require (seen.Add c.Id) "Repeated command buffer"
+                for id in cmd.Dependencies do
+                    require (buffers.ContainsKey id || images.ContainsKey id) "Destroyed command buffer dependency"
+            for c in batch do
+                let cmd = cmdBufs[c.Id]
                 cmdBufs.Remove c.Id |> ignore
-                for cmd in commands do
-                    match cmd with
-                    | Copy(s, sOff, d, dOff, size) ->
-                        wait ()
-                        let tmp = Array.zeroCreate<byte> size
-                        transport.ReadBo(s, sOff, tmp)
-                        transport.WriteBo(d, dOff, tmp)
-                    | Dispatch(pipeId, bgMap, (gx, gy, gz)) ->
-                        let g = pipes.[pipeId]
-                        let bufs = BindingMap()
-                        for kv in bgMap do
-                            for ekv in bgs.[kv.Value] do
-                                match ekv.Value with
-                                | BufferBinding(gb, off, sz) ->
-                                    let bo = buffers.[gb.Id]
-                                    if off >= bo.Size || sz > bo.Size - off then invalidArg "binding" "buffer range"
-                                    let len = if sz > 0UL then sz else bo.Size - off
-                                    bufs.Add(struct (int kv.Key, int ekv.Key), struct (bo.GpuVa + off, len))
-                                | _ -> unsupported ()
-                        if gx <> 0u && gy <> 0u && gz <> 0u then
-                            if max gx (max gy gz) > uint32 Int32.MaxValue then invalidArg "groups" "workgroup count overflow"
-                            lastFence <- transport.SubmitDispatch(pack g (int gx, int gy, int gz) bufs)
+                for step in cmd.Steps do step ()
             { Id = lastFence }
-
-        member _.WaitFence(fence, timeoutNs) =
-            if fence.Id = 0UL then true else transport.WaitFence(fence.Id, timeoutNs)
-
+        member _.WaitFence(fence,timeoutNs) =
+            check ()
+            let completed = fence.Id = 0UL || transport.WaitFence(fence.Id,timeoutNs)
+            if completed && fence.Id = lastFence then pending <- false
+            completed
         member _.WaitIdle() = wait ()
-
         member _.Dispose() =
-            wait ()
-            for bo in buffers.Values do transport.FreeBo bo
-            buffers.Clear()
+            if not disposed then
+                wait ()
+                disposed <- true
+                for _,memory in buffers.Values do transport.FreeBo memory.Bo
+                for image in images.Values do transport.FreeBo image.Memory.Bo
+                buffers.Clear()
+                images.Clear()
+                views.Clear()
+                samplers.Clear()
+                shaders.Clear()
+                bgls.Clear()
+                bgs.Clear()
+                pipes.Clear()
+                renders.Clear()
+                cmdBufs.Clear()
+                clears.Clear()
+                copies.Clear()
+                match transport with :? IDisposable as owner -> owner.Dispose() | _ -> ()
 
 let private groupZero (buffers: BindingMap) =
     [| for kv in buffers do
@@ -404,6 +723,8 @@ let private groupZero (buffers: BindingMap) =
 
 let private intelDispatch (g: IntelBackend.Gen12Kernel) groups buffers =
     let bindings = groupZero buffers
+    for binding,_,size in bindings do
+        if binding < 0 || binding >= 253 || size > 0x100000000UL then invalidArg "buffers" "Invalid Intel RAW surface"
     for binding in g.Bindings do
         if binding < 253 && not (buffers.ContainsKey(struct (0, binding))) then invalidArg "buffers" "missing Intel binding"
     { GfxVersion = g.GfxVersion; KernelIsa = g.Code; Simd = g.Simd; LocalSize = g.LocalSize
@@ -414,7 +735,7 @@ let private intelDispatch (g: IntelBackend.Gen12Kernel) groups buffers =
 
 [<AbstractClass>]
 type IntelComputeDevice internal (transport, name, compile) =
-    inherit BufferComputeDevice<IntelBackend.Gen12Kernel,IntelDispatchDesc>(transport, name, lowerUniformsToBuffers >> compile, intelDispatch)
+    inherit BufferComputeDevice<IntelBackend.Gen12Kernel,IntelDispatchDesc>(transport, name, lowerUniformsToBuffers >> compile, intelDispatch, true)
 
 type IntelGen8Device(transport: IComputeTransport<IntelDispatchDesc>) =
     inherit IntelComputeDevice(transport, "IntelGen8", IntelBackend.compileGen8Kernel)
@@ -444,7 +765,7 @@ let private amdDispatch (g: AmdBackend.CompiledKernel) groups buffers =
 
 type AmdGcnDevice(target, transport) =
     inherit BufferComputeDevice<AmdBackend.CompiledKernel,AmdDispatchDesc>(
-        transport, sprintf "AMD %A" target, normalizeAmdKernel >> AmdBackend.compile target, amdDispatch)
+        transport, sprintf "AMD %A" target, normalizeAmdKernel >> AmdBackend.compile target, amdDispatch, false)
 
 let private rdnaDispatch (program: Rdna.Program) groups (buffers: BindingMap) =
     let resolve resource =
@@ -454,7 +775,7 @@ let private rdnaDispatch (program: Rdna.Program) groups (buffers: BindingMap) =
     { Program = program; Workgroups = groups; Kernargs = Rdna.packKernargs program groups resolve }
 
 type AmdRdnaDevice(target, transport) =
-    inherit BufferComputeDevice<Rdna.Program,RdnaDispatchDesc>(transport, Rdna.targetName target, Rdna.compile target, rdnaDispatch)
+    inherit BufferComputeDevice<Rdna.Program,RdnaDispatchDesc>(transport, Rdna.targetName target, Rdna.compile target, rdnaDispatch, true)
 
 let private nvidiaDispatch (program: Nvidia.CompiledKernel) groups (buffers: BindingMap) =
     let args = Array.zeroCreate<uint64> (program.Resources.Length * 2)
@@ -466,7 +787,7 @@ let private nvidiaDispatch (program: Nvidia.CompiledKernel) groups (buffers: Bin
     { Program = program; Workgroups = groups; Parameters = args }
 
 type NvidiaDevice(target, transport) =
-    inherit BufferComputeDevice<Nvidia.CompiledKernel,NvidiaDispatchDesc>(transport, Nvidia.architecture target, Nvidia.compile target, nvidiaDispatch)
+    inherit BufferComputeDevice<Nvidia.CompiledKernel,NvidiaDispatchDesc>(transport, Nvidia.architecture target, Nvidia.compile target, nvidiaDispatch, false)
 
 // --- In-process emulator transports (Gen12Emu + AmdEmu) ---------------------
 
@@ -541,7 +862,10 @@ type IntelEmuTransport internal (gfxVersion: int, strict: bool) =
             let id = nextBoId in nextBoId <- nextBoId + 1UL
             { Id = id; GpuVa = va; Size = uint64 len }
 
-        member _.FreeBo(_bo) = ()
+        member _.FreeBo(bo) =
+            let first = bo.GpuVa >>> 12
+            let last = (bo.GpuVa + bo.Size - 1UL) >>> 12
+            for page in first .. last do pages.Remove page |> ignore
 
         member _.WriteBo(bo, offset, data) =
             if not (memWrite (bo.GpuVa + offset) data 0 data.Length) then

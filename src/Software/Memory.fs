@@ -49,7 +49,11 @@ let pixelBytes = function
     | RGBA16Float -> 8
     | RGBA32Float -> 16
     | _ -> 4
-let private srgb = function RGBA8UnormSrgb | BGRA8UnormSrgb -> true | _ -> false
+let srgb = function RGBA8UnormSrgb | BGRA8UnormSrgb -> true | _ -> false
+let unorm8 = function R8Unorm | RG8Unorm | RGBA8Unorm | BGRA8Unorm -> true | _ -> false
+// Like sampler hardware, normalize integer UNORM8 channels by multiplying by the rounded reciprocal.
+// Dividing by 255 can differ in the last bit.
+let unorm8Scale = 1f/255f
 let private bgra = function BGRA8Unorm | BGRA8UnormSrgb -> true | _ -> false
 let private decode x = if x <= 0.04045f then x/12.92f else MathF.Pow((x+0.055f)/1.055f,2.4f)
 let private encode x = if x <= 0.0031308f then x*12.92f else 1.055f*MathF.Pow(x,1f/2.4f)-0.055f
@@ -72,9 +76,19 @@ type Image =
         | RGBA16Float -> for i = 0 to 3 do c[i] <- float32 (BitConverter.UInt16BitsToHalf(read16 t.Data (off+2*i)))
         | f ->
             for i = 0 to pixelBytes f-1 do
-                let v = float32 t.Data[off+channel f i]/255f
+                let v = float32 t.Data[off+channel f i]*unorm8Scale
                 c[i] <- if srgb f && i < 3 then decode v else v
         c
+    /// Linear UNORM8 texel as exact integers in 0..255; absent channels read as (0,0,0,255).
+    member t.ReadUnorm8(x,y) =
+        let off = t.Offset(x,y)
+        let d = t.Data
+        match t.Format with
+        | RGBA8Unorm -> Vector4(float32 d[off],float32 d[off+1],float32 d[off+2],float32 d[off+3])
+        | BGRA8Unorm -> Vector4(float32 d[off+2],float32 d[off+1],float32 d[off],float32 d[off+3])
+        | RG8Unorm -> Vector4(float32 d[off],float32 d[off+1],0f,255f)
+        | R8Unorm -> Vector4(float32 d[off],0f,0f,255f)
+        | _ -> invalidOp "Expected a linear UNORM8 image"
     member t.Write(x,y,c:Vector4,mask:ColorWriteMask) =
         let off = t.Offset(x,y)
         match t.Format with
@@ -131,12 +145,29 @@ let private wrap mode size n =
         let r = (int64 n % p + p) % p
         int (min r (p-r-1L))
 
+// Inputs are integers in 0..255 and weight is in 1/256ths, so every step is exact in float32.
+// Nonnegative values make truncation after adding one half round to nearest, ties up.
+let private lerpUnorm8 (a:Vector4) (b:Vector4) (weight:float32) =
+    Vector4.Truncate((a*(256f-weight)+b*weight+Vector4(128f))/256f)
+
+// Fixed-point bilinear filter: 8 fractional coordinate bits, rounding to UNORM8 after each axis.
+let private linearUnorm8 (t:Image) (s:SamplerDescriptor) (u:float32) (v:float32) =
+    let fu,fv = MathF.Round(u*256f)-128f, MathF.Round(v*256f)-128f
+    let x,y = floor (fu/256f), floor (fv/256f)
+    let wu,wv = fu-x*256f, fv-y*256f
+    let x0,x1 = wrap s.AddressModeU t.Width (int x), wrap s.AddressModeU t.Width (int x+1)
+    let y0,y1 = wrap s.AddressModeV t.Height (int y), wrap s.AddressModeV t.Height (int y+1)
+    let top = lerpUnorm8 (t.ReadUnorm8(x0,y0)) (t.ReadUnorm8(x1,y0)) wu
+    let bottom = lerpUnorm8 (t.ReadUnorm8(x0,y1)) (t.ReadUnorm8(x1,y1)) wu
+    lerpUnorm8 top bottom wv * unorm8Scale
+
 let sample (t:Image) (s:SamplerDescriptor) (uv:Vector4) lod =
     let u,v = uv.X * float32 t.Width, uv.Y * float32 t.Height
-    let fetch x y = t.Read(wrap s.AddressModeU t.Width x,wrap s.AddressModeV t.Height y)
     match if lod > 0f then s.MinFilter else s.MagFilter with
-    | Nearest -> fetch (int (floor u)) (int (floor v))
+    | Nearest -> t.Read(wrap s.AddressModeU t.Width (int (floor u)),wrap s.AddressModeV t.Height (int (floor v)))
+    | Linear when unorm8 t.Format -> linearUnorm8 t s u v
     | Linear ->
+        let fetch x y = t.Read(wrap s.AddressModeU t.Width x,wrap s.AddressModeV t.Height y)
         let x,y = floor (u-0.5f), floor (v-0.5f)
         let row j = Vector4.Lerp(fetch (int x) j,fetch (int x+1) j,u-0.5f-x)
         Vector4.Lerp(row (int y),row (int y+1),v-0.5f-y)

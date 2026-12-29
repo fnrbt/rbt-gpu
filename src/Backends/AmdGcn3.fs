@@ -52,6 +52,10 @@ type Instr =
     /// VOP2 v_add_u32 e32 (op=0x19). Implicit VCC dest.
     | VAddU32 of vdst:int * src0:Operand * vsrc1:int
     | VAddNoCarryU32 of vdst:int * src0:Operand * vsrc1:int
+    | VCndMaskB32 of vdst:int * src0:Operand * vsrc1:int
+    | VMulU32U24 of vdst:int * src0:Operand * vsrc1:int
+    | VLshlOrB32 of vdst:int * src0:Operand * src1:Operand * src2:Operand
+    | VCmpGtU32 of src0:Operand * vsrc1:int
     /// GLOBAL with scalar base (low SGPR index) and per-lane byte offset.
     | GlobalLoadDword of vdst:int * offsetV:int * baseS:int
     | GlobalStoreDword of offsetV:int * data:int * baseS:int
@@ -277,6 +281,7 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
         | 0xC2 -> Instr.VCmpEqI32(src0, vsrc1), consumed
         | 0xC4 -> Instr.VCmpGtI32(src0, vsrc1), consumed
         | 0xCA -> Instr.VCmpEqU32(src0, vsrc1), consumed
+        | 0xCC -> Instr.VCmpGtU32(src0, vsrc1), consumed
         | _    -> failwithf "VOPC op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x30 then
         // SMEM (gfx8): sbase[5:0], sdata[12:6], glc=16, imm=17, op[25:18]
@@ -312,6 +317,8 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
         let s0 = decodeSrc9 s0f lit
         let s1 = decodeSrc9 s1f lit
         match op with
+        | 0x200 when target = Target.Gcn5 && bits w0 15 8 = 0 && bits w1 31 27 = 0 ->
+            Instr.VLshlOrB32(vdst, s0, s1, decodeSrc9 (bits w1 26 18) lit), 2
         | 0x285 -> Instr.VMulLoU32(vdst, s0, s1), 2
         | _     -> failwithf "VOP3 op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x36 then
@@ -370,6 +377,8 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
         // gfx8 VOP2 opcodes; see LLVM lib/Target/AMDGPU/VOP2Instructions.td
         // (v_lshlrev_b32 is 0x12 on gfx8/9, but renumbered on gfx10+; v_add_u32
         // is 0x19 on gfx8, renumbered on gfx9+).
+        | 0x00 -> Instr.VCndMaskB32(vdst, src0, vsrc1), consumed
+        | 0x08 -> Instr.VMulU32U24(vdst, src0, vsrc1), consumed
         | 0x01 -> Instr.VAddF32(vdst, src0, vsrc1), consumed
         | 0x05 -> Instr.VMulF32(vdst, src0, vsrc1), consumed
         | 0x0A -> Instr.VMinF32(vdst, src0, vsrc1), consumed
@@ -476,6 +485,10 @@ let printInstrFor target (i: Instr) : string =
             off
             (if glc then " glc" else "")
     | Instr.VMovB32(d, s) -> sprintf "v_mov_b32_e32 v%d, %s" d (opStr s)
+    | Instr.VCndMaskB32(d, s, v) -> sprintf "v_cndmask_b32_e32 v%d, %s, v%d, vcc" d (opStr s) v
+    | Instr.VMulU32U24(d, s, v) -> sprintf "v_mul_u32_u24_e32 v%d, %s, v%d" d (opStr s) v
+    | Instr.VLshlOrB32(d, a, b, c) -> sprintf "v_lshl_or_b32 v%d, %s, %s, %s" d (opStr a) (opStr b) (opStr c)
+    | Instr.VCmpGtU32(s, v) -> sprintf "v_cmp_gt_u32_e32 vcc, %s, v%d" (opStr s) v
     | Instr.SLshlB32(d, s0, s1) -> sprintf "s_lshl_b32 s%d, %s, %s" d (opStr s0) (opStr s1)
     | Instr.GlobalLoadDword(d, v, s) -> sprintf "global_load_dword v%d, v%d, %s" d v (srange s 2)
     | Instr.GlobalStoreDword(v, d, s) -> sprintf "global_store_dword v%d, v%d, %s" v d (srange s 2)
@@ -616,13 +629,14 @@ let private encodeInstrFor target (instr: Instr) : uint32 list =
                 ||| (uint32 (ssrc1 &&& 0xFF) <<< 8)
                 ||| uint32 (ssrc0 &&& 0xFF)
         [w]
-    let mkVop3_2src (op: uint32) (vdst: int) (s0: Operand) (s1: Operand) =
+    let mkVop3 (op: uint32) (vdst: int) (s0: Operand) (s1: Operand) (s2: Operand) =
         let sf0, lit0 = encodeOperand s0
         let sf1, lit1 = encodeOperand s1
-        if lit0.IsSome || lit1.IsSome then
+        let sf2, lit2 = encodeOperand s2
+        if lit0.IsSome || lit1.IsSome || lit2.IsSome then
             failwith "VOP3 literal sources not supported"
         let w0 = (0x34u <<< 26) ||| (op <<< 16) ||| uint32 (vdst &&& 0xFF)
-        let w1 = uint32 sf0 ||| (uint32 sf1 <<< 9)
+        let w1 = uint32 sf0 ||| (uint32 sf1 <<< 9) ||| (uint32 sf2 <<< 18)
         [w0; w1]
 
     match instr with
@@ -650,7 +664,13 @@ let private encodeInstrFor target (instr: Instr) : uint32 list =
     | Instr.FlatStoreDword(a, data)      -> mkFlat 0x1Cu 0 a data None
     | Instr.GlobalLoadDword(d, a, s)     -> mkFlat 0x14u d a 0 (Some s)
     | Instr.GlobalStoreDword(a, data, s) -> mkFlat 0x1Cu 0 a data (Some s)
-    | Instr.VMulLoU32(d, s0, s1)         -> mkVop3_2src 0x285u d s0 s1
+    | Instr.VMulLoU32(d, s0, s1)         -> mkVop3 0x285u d s0 s1 (OpSgpr 0)
+    | Instr.VCndMaskB32(d, s, v)         -> mkVop2 0u d v s
+    | Instr.VMulU32U24(d, s, v)          -> mkVop2 8u d v s
+    | Instr.VCmpGtU32(s, v)              -> mkVopc 0xccu s v
+    | Instr.VLshlOrB32(d, a, b, c) ->
+        if target <> Target.Gcn5 then invalidArg "instr" "Fused shift-or requires GCN5"
+        mkVop3 0x200u d a b c
     | Instr.VAddF32(d, s0, v1)           -> mkVop2 0x01u d v1 s0
     | Instr.VMulF32(d, s0, v1)           -> mkVop2 0x05u d v1 s0
     | Instr.VMaxI32(d, s0, v1)           -> mkVop2 0x0Du d v1 s0

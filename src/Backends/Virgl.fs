@@ -158,7 +158,9 @@ module Pipe =
     let FmtB8G8R8A8Unorm   = 1u
     let FmtZ16Unorm        = 16u
     let FmtZ32Float        = 18u
-    let FmtZ24UnormS8Uint  = 19u
+    // Stencil in the low 8 bits (GL_UNSIGNED_INT_24_8). virglrenderer does not
+    // support the opposite packing, Z24_UNORM_S8_UINT (19).
+    let FmtS8UintZ24Unorm  = 20u
     let FmtZ24X8Unorm      = 21u
     let FmtR32Float        = 28u
     let FmtR32G32Float     = 29u
@@ -200,7 +202,7 @@ let textureFormatToVirgl (fmt: TextureFormat) : uint32 =
     | Depth16Unorm        -> Pipe.FmtZ16Unorm
     | Depth24Plus         -> Pipe.FmtZ24X8Unorm
     | Depth32Float        -> Pipe.FmtZ32Float
-    | Depth24PlusStencil8 -> Pipe.FmtZ24UnormS8Uint
+    | Depth24PlusStencil8 -> Pipe.FmtS8UintZ24Unorm
 
 let isDepthFormat (fmt: TextureFormat) : bool =
     match fmt with
@@ -291,12 +293,6 @@ let private packBytesToWords (data: byte[]) : uint32[] =
         i <- i + 1
     words
 
-let private packStringNul (s: string) : byte[] * uint32[] =
-    let raw = Encoding.ASCII.GetBytes(s)
-    let withNul = Array.zeroCreate<byte> (raw.Length + 1)
-    Buffer.BlockCopy(raw, 0, withNul, 0, raw.Length)
-    withNul, packBytesToWords withNul
-
 type VirglCommandBuffer() =
     let buf = List<uint32>()
 
@@ -341,6 +337,7 @@ type VirglCommandBuffer() =
         let s0 =
             (1u <<< 1) // depth_clip
             ||| (if clipHalfZ then 1u <<< 2 else 0u)
+            ||| (1u <<< 4) // flatshade_first: first vertex provokes; flatshade stays off
             ||| ((cullBits &&& 0x3u) <<< 8)
             ||| (Pipe.PolygonFill <<< 10)
             ||| (Pipe.PolygonFill <<< 12)
@@ -374,30 +371,31 @@ type VirglCommandBuffer() =
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SHADER (size = 5 + textWords, chunked if large)
     member this.CreateShader(handle: uint32, pipeShaderType: uint32, tgsiText: string, reqLocalMem: uint32) =
-        let bytesWithNul, _ = packStringNul tgsiText
-        let totalLen = bytesWithNul.Length
+        let totalLen = tgsiText.Length + 1
+        let words = Array.zeroCreate<uint32> ((totalLen + 3) / 4)
+        Encoding.ASCII.GetBytes(tgsiText.AsSpan(), Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())) |> ignore
         let maxChunkBytes = (Pipe.Cmd0MaxDwords - 6) * 4
         let lineCount =
             let mutable c = 1
             for ch in tgsiText do if ch = '\n' then c <- c + 1
             c
-        let numTokens = uint32 (max 300 (lineCount * 4))
+        // Instructions can carry a destination, three sources, indirect
+        // addresses, dimensions and a texture token in addition to the opcode.
+        let numTokens = uint32 (max 300 (lineCount * 12))
         let mutable off = 0
         while off < totalLen do
             let chunkLen = min maxChunkBytes (totalLen - off)
-            let chunk = Array.zeroCreate<byte> chunkLen
-            Buffer.BlockCopy(bytesWithNul, off, chunk, 0, chunkLen)
-            let words = packBytesToWords chunk
+            let chunkWords = (chunkLen + 3) / 4
             let offsetField =
                 if off = 0 then uint32 totalLen
                 else (uint32 off) ||| 0x80000000u // VIRGL_OBJ_SHADER_OFFSET_CONT
-            this.Cmd0(ContextCmd.CreateObject, ObjectType.Shader, 5 + words.Length)
+            this.Cmd0(ContextCmd.CreateObject, ObjectType.Shader, 5 + chunkWords)
             buf.Add handle
             buf.Add pipeShaderType
             buf.Add offsetField
             buf.Add numTokens
             buf.Add(if pipeShaderType = Pipe.ShaderCompute then reqLocalMem else 0u)
-            buf.AddRange words
+            for i = off / 4 to off / 4 + chunkWords - 1 do buf.Add words.[i]
             off <- off + chunkLen
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_VERTEX_ELEMENTS (size = 1 + 4 * n)
@@ -516,6 +514,16 @@ type VirglCommandBuffer() =
         buf.Add shaderType
         buf.Add index
         buf.AddRange words
+
+    /// Upload the inline vertex constant read by emitTgsiForDevice shaders.
+    member internal this.SetViewportCorrection(scaleX: float32, scaleY: float32, offsetX: float32, offsetY: float32) =
+        this.Cmd0(ContextCmd.SetConstantBuffer, 0, 6)
+        buf.Add Pipe.ShaderVertex
+        buf.Add 0u
+        buf.Add(f32Bits scaleX)
+        buf.Add(f32Bits scaleY)
+        buf.Add(f32Bits offsetX)
+        buf.Add(f32Bits offsetY)
 
     /// VIRGL_CCMD_SET_UNIFORM_BUFFER (size = 5)
     member this.SetUniformBuffer(shaderType: uint32, index: uint32, offset: uint32, length: uint32, resHandle: uint32) =
@@ -668,20 +676,20 @@ let decodeAndValidateStream (words: uint32[]) : Result<DecodedCommand list, stri
         let objType = int ((hdr >>> 8) &&& 0xFFu)
         let len = int ((hdr >>> 16) &&& 0xFFFFu)
         if cmd >= ContextCmd.MaxCommands then
-            err <- Some (sprintf "offset %d: invalid cmd %d" off cmd)
+            err <- Some ("offset " + string off + ": invalid cmd " + string cmd)
         elif off + 1 + len > words.Length then
-            err <- Some (sprintf "offset %d: cmd %d payload length %d overruns stream length %d" off cmd len words.Length)
+            err <- Some ("offset " + string off + ": cmd " + string cmd + " payload length " + string len + " overruns stream length " + string words.Length)
         else
             let checkExact expected name =
                 if len <> expected then
-                    err <- Some (sprintf "offset %d: %s expected len %d, got %d" off name expected len)
+                    err <- Some ("offset " + string off + ": " + name + " expected len " + string expected + ", got " + string len)
             match cmd with
             | c when c = ContextCmd.CreateObject ->
-                if len < 1 then err <- Some (sprintf "offset %d: CREATE_OBJECT len < 1" off)
+                if len < 1 then err <- Some ("offset " + string off + ": CREATE_OBJECT len < 1")
                 elif objType = ObjectType.Null || objType >= ObjectType.MaxObjects then
-                    err <- Some (sprintf "offset %d: CREATE_OBJECT invalid objType %d" off objType)
+                    err <- Some ("offset " + string off + ": CREATE_OBJECT invalid objType " + string objType)
                 elif words.[off + 1] = 0u then
-                    err <- Some (sprintf "offset %d: CREATE_OBJECT handle 0" off)
+                    err <- Some ("offset " + string off + ": CREATE_OBJECT handle 0")
                 elif objType = ObjectType.Blend then checkExact 11 "CREATE_BLEND"
                 elif objType = ObjectType.Rasterizer then checkExact 9 "CREATE_RASTERIZER"
                 elif objType = ObjectType.Dsa then checkExact 5 "CREATE_DSA"
@@ -689,48 +697,48 @@ let decodeAndValidateStream (words: uint32[]) : Result<DecodedCommand list, stri
                 elif objType = ObjectType.SamplerView then checkExact 6 "CREATE_SAMPLER_VIEW"
                 elif objType = ObjectType.SamplerState then checkExact 9 "CREATE_SAMPLER_STATE"
                 elif objType = ObjectType.Shader && len < 5 then
-                    err <- Some (sprintf "offset %d: CREATE_SHADER len %d < 5" off len)
+                    err <- Some ("offset " + string off + ": CREATE_SHADER len " + string len + " < 5")
                 elif objType = ObjectType.VertexElements && (len < 1 || (len - 1) % 4 <> 0) then
-                    err <- Some (sprintf "offset %d: CREATE_VERTEX_ELEMENTS bad len %d" off len)
+                    err <- Some ("offset " + string off + ": CREATE_VERTEX_ELEMENTS bad len " + string len)
             | c when c = ContextCmd.BindObject -> checkExact 1 "BIND_OBJECT"
             | c when c = ContextCmd.DestroyObject -> checkExact 1 "DESTROY_OBJECT"
             | c when c = ContextCmd.SetViewportState ->
                 if len < 1 || (len - 1) % 6 <> 0 then
-                    err <- Some (sprintf "offset %d: SET_VIEWPORT_STATE bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_VIEWPORT_STATE bad len " + string len)
             | c when c = ContextCmd.SetFramebufferState ->
                 if len < 2 || len <> 2 + int words.[off + 1] then
-                    err <- Some (sprintf "offset %d: SET_FRAMEBUFFER_STATE bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_FRAMEBUFFER_STATE bad len " + string len)
             | c when c = ContextCmd.SetVertexBuffers ->
                 if len % 3 <> 0 then
-                    err <- Some (sprintf "offset %d: SET_VERTEX_BUFFERS bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_VERTEX_BUFFERS bad len " + string len)
             | c when c = ContextCmd.Clear -> checkExact 8 "CLEAR"
             | c when c = ContextCmd.DrawVbo ->
                 if len <> 12 && len <> 14 && len <> 20 then
-                    err <- Some (sprintf "offset %d: DRAW_VBO bad len %d" off len)
+                    err <- Some ("offset " + string off + ": DRAW_VBO bad len " + string len)
             | c when c = ContextCmd.ResourceInlineWrite ->
                 if len < 11 then
-                    err <- Some (sprintf "offset %d: RESOURCE_INLINE_WRITE len %d < 11" off len)
+                    err <- Some ("offset " + string off + ": RESOURCE_INLINE_WRITE len " + string len + " < 11")
             | c when c = ContextCmd.SetSamplerViews ->
-                if len < 2 then err <- Some (sprintf "offset %d: SET_SAMPLER_VIEWS len %d < 2" off len)
+                if len < 2 then err <- Some ("offset " + string off + ": SET_SAMPLER_VIEWS len " + string len + " < 2")
             | c when c = ContextCmd.SetIndexBuffer ->
                 if len <> 1 && len <> 3 then
-                    err <- Some (sprintf "offset %d: SET_INDEX_BUFFER bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_INDEX_BUFFER bad len " + string len)
             | c when c = ContextCmd.SetConstantBuffer ->
-                if len < 2 then err <- Some (sprintf "offset %d: SET_CONSTANT_BUFFER len %d < 2" off len)
+                if len < 2 then err <- Some ("offset " + string off + ": SET_CONSTANT_BUFFER len " + string len + " < 2")
             | c when c = ContextCmd.SetStencilRef -> checkExact 1 "SET_STENCIL_REF"
             | c when c = ContextCmd.SetBlendColor -> checkExact 4 "SET_BLEND_COLOR"
             | c when c = ContextCmd.SetScissorState ->
                 if len < 1 || (len - 1) % 2 <> 0 then
-                    err <- Some (sprintf "offset %d: SET_SCISSOR_STATE bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_SCISSOR_STATE bad len " + string len)
             | c when c = ContextCmd.Blit -> checkExact 21 "BLIT"
             | c when c = ContextCmd.ResourceCopyRegion -> checkExact 13 "RESOURCE_COPY_REGION"
             | c when c = ContextCmd.BindSamplerStates ->
-                if len < 2 then err <- Some (sprintf "offset %d: BIND_SAMPLER_STATES len %d < 2" off len)
+                if len < 2 then err <- Some ("offset " + string off + ": BIND_SAMPLER_STATES len " + string len + " < 2")
             | c when c = ContextCmd.SetUniformBuffer -> checkExact 5 "SET_UNIFORM_BUFFER"
             | c when c = ContextCmd.BindShader -> checkExact 2 "BIND_SHADER"
             | c when c = ContextCmd.SetShaderBuffers ->
                 if len < 2 || (len - 2) % 3 <> 0 then
-                    err <- Some (sprintf "offset %d: SET_SHADER_BUFFERS bad len %d" off len)
+                    err <- Some ("offset " + string off + ": SET_SHADER_BUFFERS bad len " + string len)
             | c when c = ContextCmd.LaunchGrid -> checkExact 8 "LAUNCH_GRID"
             | _ -> ()
             cmds.Add { Offset = off; Cmd = cmd; ObjType = objType; PayloadLen = len }
@@ -747,8 +755,8 @@ type TgsiShader = {
     PipeShaderType: uint32
     /// Maps (set, irBinding) -> TGSI CONST[slot] index.
     UniformMap: Map<int * int, int>
-    /// Maps irTextureBinding -> TGSI SVIEW/SAMP[slot] index.
-    TextureMap: Map<int, int>
+    /// TGSI combines a texture and sampler into one hardware slot.
+    TextureMap: Map<int * int, int>
     /// Maps irBufferBinding -> TGSI BUFFER[slot] index.
     BufferMap: Map<int, int>
     /// Maps input location -> TGSI IN[slot] index.
@@ -766,8 +774,7 @@ let private writeMask (n: int) : string =
     | 3 -> ".xyz"
     | _ -> ""
 
-let private readSwz (n: int) (c: int) : string =
-    sprintf ".%s" (compChar c)
+let private splat c = String.replicate 4 (compChar c)
 
 let private tyWidth = function
     | Scalar _ -> 1
@@ -790,17 +797,25 @@ let private fmtF32 (f: float32) : string =
 
 type private ImmKind = ImmF32 | ImmI32 | ImmU32
 
-/// Lower a validated Gpu.Ir.Kernel into Gallium TGSI text plus binding maps.
-let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
+/// Largest uniform range a shader can address: 256 vec4s.
+let private maxUniformBytes = 4096
+
+/// `correctViewport` makes a vertex shader apply the clip-space scale (xy) and
+/// offset (zw) in inline constant CONST[0][0] to every position it writes.
+///
+/// Also returns the bytes each CONST slot must have bound, a multiple of 16.
+/// It is zero for the inline slot and for uniforms the shader never loads.
+/// The final mask has bit N set if CONST slot N has a runtime-indexed load.
+let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (TgsiShader * int[] * uint64), string> =
     match Validate.kernel k with
-    | Error e -> Error (sprintf "ir validation: %s" e)
+    | Error e -> Error ("ir validation: " + e)
     | Ok () ->
     try
         let decls = List<string>()
         let body = List<string>()
         let mutable instrNo = 0
         let emit (s: string) =
-            body.Add(sprintf "%d: %s" instrNo s)
+            body.Add(string instrNo + ": " + s)
             instrNo <- instrNo + 1
 
         let pipeStage =
@@ -819,23 +834,21 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
         let usedBuiltins = HashSet<Builtin>()
         let mutable usesPosOut = false
         let mutable usesDepthOut = false
-        let mutable usesDynUbo = false
-        let usedSamplers = HashSet<int>()
+        let usedSamplers = SortedSet<int * int>()
         let rec scan (blk: Block) =
             for i in blk.Instrs do
                 match i with
                 | Instr.LoadBuiltin(_, _, b) -> usedBuiltins.Add b |> ignore
                 | Instr.StoreBuiltin(Builtin.Position, _) -> usesPosOut <- true
                 | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesDepthOut <- true
-                | Instr.LoadUniformOffset(_, _, _, _, _) -> usesDynUbo <- true
                 | Instr.SampleTexture(_, _, tb, _)
                 | Instr.SampleTextureLod(_, _, tb, _, _)
                 | Instr.TexelFetch(_, _, tb, _, _)
-                | Instr.TextureSize(_, _, tb, _) -> usedSamplers.Add tb |> ignore
+                | Instr.TextureSize(_, _, tb, _)
+                | Instr.LoadImage(_, _, tb, _) -> usedSamplers.Add(tb, tb) |> ignore
                 | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
                 | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _) ->
-                    usedSamplers.Add tb |> ignore
-                    usedSamplers.Add sb |> ignore
+                    usedSamplers.Add(tb, sb) |> ignore
                 | Instr.If(_, t, e) -> scan t; scan e
                 | Instr.Loop bd -> scan bd
                 | _ -> ()
@@ -844,11 +857,11 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
         // Properties
         match k.Stage with
         | Stage.Compute (lx, ly, lz) ->
-            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_WIDTH %d" lx)
-            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_HEIGHT %d" ly)
-            decls.Add(sprintf "PROPERTY CS_FIXED_BLOCK_DEPTH %d" lz)
+            decls.Add("PROPERTY CS_FIXED_BLOCK_WIDTH " + string lx)
+            decls.Add("PROPERTY CS_FIXED_BLOCK_HEIGHT " + string ly)
+            decls.Add("PROPERTY CS_FIXED_BLOCK_DEPTH " + string lz)
         | Stage.Fragment when usesDepthOut ->
-            decls.Add("PROPERTY FS_DEPTH_LAYOUT ANY")
+            decls.Add("PROPERTY FS_DEPTH_LAYOUT 1") // TGSI_FS_DEPTH_LAYOUT_ANY
         | _ -> ()
 
         // Input declarations
@@ -861,21 +874,27 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             inputMap.[inp.Index] <- slot
             match k.Stage with
             | Stage.Vertex ->
-                decls.Add(sprintf "DCL IN[%d]" slot)
+                decls.Add("DCL IN[" + string slot + "]")
             | Stage.Fragment ->
                 let interp =
                     match tyScalar inp.Ty with
                     | I32 | U32 | Bool -> "CONSTANT"
-                    | F32 -> "LINEAR"
-                decls.Add(sprintf "DCL IN[%d], GENERIC[%d], %s" slot inp.Index interp)
+                    | F32 -> "PERSPECTIVE"
+                decls.Add("DCL IN[" + string slot + "], GENERIC[" + string inp.Index + "], " + interp)
             | Stage.Compute _ -> ()
 
         let fragCoordIn =
             if k.Stage = Stage.Fragment && usedBuiltins.Contains Builtin.FragCoord then
                 let s = nextIn
                 nextIn <- nextIn + 1
-                decls.Add(sprintf "DCL IN[%d], POSITION" s)
+                decls.Add("DCL IN[" + string s + "], POSITION")
                 s
+            else -1
+
+        let faceIn =
+            if usedBuiltins.Contains Builtin.FrontFacing then
+                decls.Add("DCL IN[" + string nextIn + "], FACE, CONSTANT")
+                nextIn
             else -1
 
         // System values
@@ -887,7 +906,7 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             | _ ->
                 let idx = nextSv
                 nextSv <- nextSv + 1
-                decls.Add(sprintf "DCL SV[%d], %s" idx semantic)
+                decls.Add("DCL SV[" + string idx + "], " + semantic)
                 svMap.[semantic] <- idx
                 idx
 
@@ -895,7 +914,6 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             match b with
             | Builtin.VertexIndex   -> ensureSv "VERTEXID" |> ignore
             | Builtin.InstanceIndex -> ensureSv "INSTANCEID" |> ignore
-            | Builtin.FrontFacing   -> ensureSv "FACE" |> ignore
             | Builtin.WorkitemIdX | Builtin.WorkitemIdY | Builtin.WorkitemIdZ ->
                 ensureSv "THREAD_ID" |> ignore
             | Builtin.WorkgroupIdX | Builtin.WorkgroupIdY | Builtin.WorkgroupIdZ ->
@@ -914,14 +932,14 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             if usesPosOut then
                 let s = nextOut
                 nextOut <- nextOut + 1
-                decls.Add(sprintf "DCL OUT[%d], POSITION" s)
+                decls.Add("DCL OUT[" + string s + "], POSITION")
                 s
             else -1
         let depthOutSlot =
             if usesDepthOut then
                 let s = nextOut
                 nextOut <- nextOut + 1
-                decls.Add(sprintf "DCL OUT[%d], DEPTH" s)
+                decls.Add("DCL OUT[" + string s + "].z, POSITION")
                 s
             else -1
         let sortedOutputs = k.Outputs |> List.sortBy (fun d -> d.Index)
@@ -931,22 +949,25 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             outputSlotMap.[outp.Index] <- s
             match k.Stage with
             | Stage.Vertex ->
-                decls.Add(sprintf "DCL OUT[%d], GENERIC[%d]" s outp.Index)
+                decls.Add("DCL OUT[" + string s + "], GENERIC[" + string outp.Index + "]")
             | Stage.Fragment ->
-                if outp.Index = 0 then decls.Add(sprintf "DCL OUT[%d], COLOR" s)
-                else decls.Add(sprintf "DCL OUT[%d], COLOR[%d]" s outp.Index)
+                if outp.Index = 0 then decls.Add("DCL OUT[" + string s + "], COLOR")
+                else decls.Add("DCL OUT[" + string s + "], COLOR[" + string outp.Index + "]")
             | Stage.Compute _ -> ()
 
         // Uniform buffers (dense remapping so GLSL binding 16+ fits TGSI slots)
         let uniMap = Dictionary<int * int, int>()
-        let mutable nextUni = 0
+        // Slot zero is the inline constant file, not a GPU buffer binding.
+        if correctViewport && usesPosOut then decls.Add("DCL CONST[0][0]")
+        // Emitting the loads finds each slot's extent; its declaration is then
+        // inserted here.
+        let uniDeclIndex = decls.Count
+        let uniBytes = List<int>([ 0 ])
         for u in k.Uniforms |> List.sortBy (fun u -> u.Set, u.Binding) do
             let key = (u.Set, u.Binding)
             if not (uniMap.ContainsKey key) then
-                let slot = nextUni
-                nextUni <- nextUni + 1
-                uniMap.[key] <- slot
-                decls.Add(sprintf "DCL CONST[%d][0..255]" slot)
+                uniMap.[key] <- uniBytes.Count
+                uniBytes.Add 0
 
         // Storage buffers (compute)
         let bufMap = Dictionary<int, int>()
@@ -956,29 +977,22 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                 let slot = nextBuf
                 nextBuf <- nextBuf + 1
                 bufMap.[bf.Binding] <- slot
-                decls.Add(sprintf "DCL BUFFER[%d]" slot)
+                decls.Add("DCL BUFFER[" + string slot + "]")
 
         // Textures & samplers (dense remapping)
-        let texMap = Dictionary<int, int>()
-        let mutable nextTex = 0
-        for t in k.Textures |> List.sortBy (fun t -> t.Binding) do
-            if not (texMap.ContainsKey t.Binding) then
-                let slot = nextTex
-                nextTex <- nextTex + 1
-                texMap.[t.Binding] <- slot
-                decls.Add(sprintf "DCL SAMP[%d]" slot)
-                decls.Add(sprintf "DCL SVIEW[%d], 2D, FLOAT" slot)
-
-        // Address register for dynamic uniform offsets
-        if usesDynUbo then
-            decls.Add("DCL ADDR[0]")
+        let texMap = Dictionary<int * int, int>()
+        for pair in usedSamplers do
+            let slot = texMap.Count
+            texMap.[pair] <- slot
+            decls.Add("DCL SAMP[" + string slot + "]")
+            decls.Add("DCL SVIEW[" + string slot + "], 2D, FLOAT")
 
         // Temporaries & immediates
         let mutable nextTemp = 0
         let allocTemp () =
             let t = nextTemp
             nextTemp <- nextTemp + 1
-            sprintf "TEMP[%d]" t
+            "TEMP[" + string t + "]"
 
         let immList = List<string>()
         let immCache = Dictionary<string, string>()
@@ -991,82 +1005,100 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                 | a :: b :: c :: d :: _ -> [ a; b; c; d ]
                 | [] -> [ "0"; "0"; "0"; "0" ]
             let kindStr = match kind with ImmF32 -> "FLT32" | ImmI32 -> "INT32" | ImmU32 -> "UINT32"
-            let key = sprintf "%s { %s }" kindStr (String.concat ", " padded)
+            let key = kindStr + " { " + (String.concat ", " padded) + " }"
             match immCache.TryGetValue key with
             | true, name -> name
             | _ ->
                 let idx = immList.Count
-                let name = sprintf "IMM[%d]" idx
-                immList.Add(sprintf "DCL %s %s" name key)
+                let name = "IMM[" + string idx + "]"
+                immList.Add(name + " " + key)
                 immCache.[key] <- name
                 name
 
         let immF (f: float32) = getImm ImmF32 [ fmtF32 f ]
         let immI (i: int32) = getImm ImmI32 [ string i ]
         let immU (u: uint32) = getImm ImmU32 [ string u ]
-        let immFVec (fs: float32 list) = getImm ImmF32 (List.map fmtF32 fs)
 
         // SSA value tracking: ValueId -> (register string, Ty)
         let valReg = Dictionary<ValueId, string * Ty>()
         let getVal (id: ValueId) =
             match valReg.TryGetValue id with
             | true, r -> r
-            | _ -> failwithf "Virgl.TGSI: undefined value %%%d" id
+            | _ -> failwith ("Virgl.TGSI: undefined value %" + string id)
         let setVal (id: ValueId) (reg: string) (ty: Ty) =
             valReg.[id] <- (reg, ty)
 
-        // Track constant i32/u32 values for constant UBO offset folding.
+        // Track constant i32/u32 values, including sums and products of them, for
+        // constant UBO offset folding. Frontends add member offsets separately.
         let constInt = Dictionary<ValueId, int>()
 
-        let emitLoadUniform (dst: string) (ty: Ty) (set: int) (binding: int) (offBytesOpt: int option) (offRegOpt: string option) =
+        let uniformWidth = function
+            | Scalar _ -> 1
+            | Vec (_, n) when n >= 1 && n <= 4 -> n
+            | ty -> failwith ("Virgl.TGSI: cannot load " + Print.ty ty + " from a uniform buffer")
+
+        let emitLoadUniform (dst: string) (ty: Ty) (set: int) (binding: int) (offBytes: int) =
             let slot = uniMap.[(set, binding)]
-            let w = tyWidth ty
-            match offBytesOpt with
-            | Some offBytes ->
-                let baseWord = offBytes / 4
-                let vecIdx = baseWord / 4
-                let lane = baseWord % 4
-                if lane = 0 && w <= 4 then
-                    let swz = match w with 1 -> ".xxxx" | 2 -> ".xyyy" | 3 -> ".xyzz" | _ -> ""
-                    emit (sprintf "MOV %s%s, CONST[%d][%d]%s" dst (writeMask w) slot vecIdx swz)
-                elif lane + w <= 4 then
-                    let swz = [ for c in 0 .. w - 1 -> compChar (lane + c) ] |> String.concat ""
-                    let pad = if w < 4 then String.replicate (4 - w) (compChar (lane + w - 1)) else ""
-                    emit (sprintf "MOV %s%s, CONST[%d][%d].%s%s" dst (writeMask w) slot vecIdx swz pad)
-                else
-                    // Straddles a vec4 boundary; emit component-by-component.
-                    for c in 0 .. w - 1 do
-                        let wi = baseWord + c
-                        let vi = wi / 4
-                        let li = wi % 4
-                        emit (sprintf "MOV %s.%s, CONST[%d][%d].%s" dst (compChar c) slot vi (compChar li))
-            | Option.None ->
-                let offR = offRegOpt.Value
-                let tShift = allocTemp ()
-                let tMask = allocTemp ()
-                let tVec = allocTemp ()
-                emit (sprintf "USHR %s.x, %s.x, %s.x" tShift offR (immU 4u))
-                emit (sprintf "UARL ADDR[0].x, %s.x" tShift)
-                if w = 1 then
-                    let tWord = allocTemp ()
-                    let tCmp1 = allocTemp ()
-                    let tCmp2 = allocTemp ()
-                    let tCmp3 = allocTemp ()
-                    let tLow = allocTemp ()
-                    let tHigh = allocTemp ()
-                    emit (sprintf "USHR %s.x, %s.x, %s.x" tWord offR (immU 2u))
-                    emit (sprintf "AND %s.x, %s.x, %s.x" tMask tWord (immU 3u))
-                    emit (sprintf "MOV %s, CONST[%d][ADDR[0].x]" tVec slot)
-                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp1 tMask (immU 1u))
-                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp2 tMask (immU 2u))
-                    emit (sprintf "USEQ %s.x, %s.x, %s.x" tCmp3 tMask (immU 3u))
-                    emit (sprintf "UCMP %s.x, %s.x, %s.y, %s.x" tLow tCmp1 tVec tVec)
-                    emit (sprintf "UCMP %s.x, %s.x, %s.w, %s.z" tHigh tCmp3 tVec tVec)
-                    let tOr = allocTemp ()
-                    emit (sprintf "OR %s.x, %s.x, %s.x" tOr tCmp2 tCmp3)
-                    emit (sprintf "UCMP %s.x, %s.x, %s.x, %s.x" dst tOr tHigh tLow)
-                else
-                    emit (sprintf "MOV %s%s, CONST[%d][ADDR[0].x]" dst (writeMask w) slot)
+            let w = uniformWidth ty
+            if offBytes < 0 || offBytes % 4 <> 0 || offBytes > maxUniformBytes - 4 * w then
+                failwith ("Virgl.TGSI: invalid uniform offset " + string offBytes + " for " + Print.ty ty)
+            uniBytes.[slot] <- max uniBytes.[slot] ((offBytes + 4 * w + 15) &&& ~~~15)
+            let baseWord = offBytes / 4
+            let vecIdx = baseWord / 4
+            let lane = baseWord % 4
+            if lane = 0 then
+                let swz = match w with 1 -> ".xxxx" | 2 -> ".xyyy" | 3 -> ".xyzz" | _ -> ""
+                emit ("MOV " + dst + (writeMask w) + ", CONST[" + string slot + "][" + string vecIdx + "]" + swz)
+            elif lane + w <= 4 then
+                let swz = [ for c in 0 .. w - 1 -> compChar (lane + c) ] |> String.concat ""
+                let pad = String.replicate (4 - w) (compChar (lane + w - 1))
+                emit ("MOV " + dst + (writeMask w) + ", CONST[" + string slot + "][" + string vecIdx + "]." + swz + pad)
+            else
+                // Straddles a vec4 boundary; emit component-by-component.
+                for c in 0 .. w - 1 do
+                    let wi = baseWord + c
+                    let vi = wi / 4
+                    let li = wi % 4
+                    emit ("MOV " + dst + "." + (compChar c) + ", CONST[" + string slot + "][" + string vi + "]." + (splat li))
+
+        let mutable dynamicSlots = 0UL
+
+        // An offset that is negative, unaligned or too large reads as zero. Every
+        // fetch uses a checked address, so none is ever outside the declaration.
+        let emitLoadUniformDynamic (dst: string) (ty: Ty) (set: int) (binding: int) (offR: string) =
+            let slot = uniMap.[(set, binding)]
+            let w = uniformWidth ty
+            if slot >= 64 then failwith ("Virgl.TGSI: too many uniform buffers for a dynamic load from slot " + string slot)
+            uniBytes.[slot] <- maxUniformBytes
+            dynamicSlots <- dynamicSlots ||| (1UL <<< slot)
+            let ctl = allocTemp ()
+            let fetch (reg: string) (byteAddress: string) =
+                emit ("USHR " + ctl + ".z, " + byteAddress + ", " + (immU 4u) + ".xxxx")
+                emit ("UARL ADDR[0].x, " + ctl + ".zzzz")
+                emit ("MOV " + reg + ", CONST[" + string slot + "][ADDR[0].x]")
+            // ctl.x: offset is valid (the unsigned compare rejects negatives).
+            // ctl.y: the offset if valid, otherwise 0.
+            emit ("AND " + ctl + ".x, " + offR + ".xxxx, " + (immU 3u) + ".xxxx")
+            emit ("USEQ " + ctl + ".x, " + ctl + ".xxxx, " + (immU 0u) + ".xxxx")
+            emit ("USLT " + ctl + ".y, " + offR + ".xxxx, " + (immU (uint32 (maxUniformBytes - 4 * w + 1))) + ".xxxx")
+            emit ("AND " + ctl + ".x, " + ctl + ".xxxx, " + ctl + ".yyyy")
+            emit ("UCMP " + ctl + ".y, " + ctl + ".xxxx, " + offR + ".xxxx, " + (immU 0u) + ".xxxx")
+            fetch dst (ctl + ".yyyy")
+            if w > 1 then
+                // Fetch the vec4 holding the last component, which may be the same
+                // one. Lanes before the first component can only come from there.
+                let tail = allocTemp ()
+                let before = allocTemp ()
+                emit ("UADD " + ctl + ".z, " + ctl + ".yyyy, " + (immU (uint32 (4 * (w - 1)))) + ".xxxx")
+                fetch tail (ctl + ".zzzz")
+                emit ("AND " + ctl + ".z, " + ctl + ".yyyy, " + (immU 15u) + ".xxxx")
+                emit ("USLT " + before + ", " + (getImm ImmU32 [ "0"; "4"; "8"; "12" ]) + ", " + ctl + ".zzzz")
+                emit ("UCMP " + dst + ", " + before + ", " + tail + ", " + dst)
+            // Rotate the first component into lane x: by two lanes, then by one.
+            emit ("AND " + ctl + ".zw, " + ctl + ".yyyy, " + (getImm ImmU32 [ "8"; "8"; "8"; "4" ]))
+            emit ("UCMP " + dst + ", " + ctl + ".zzzz, " + dst + ".zwxy, " + dst)
+            emit ("UCMP " + dst + ", " + ctl + ".wwww, " + dst + ".yzwx, " + dst)
+            emit ("UCMP " + dst + (writeMask w) + ", " + ctl + ".xxxx, " + dst + ", " + (immU 0u))
 
         let rec emitBlock (blk: Block) =
             for ins in blk.Instrs do
@@ -1091,7 +1123,7 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                             | CBool b -> if b then "4294967295" else "0"
                             | CVec _ -> "0")
                     let kind = match sty with F32 -> ImmF32 | I32 -> ImmI32 | U32 | Bool -> ImmU32
-                    emit (sprintf "MOV %s, %s" dst (getImm kind parts))
+                    emit ("MOV " + dst + ", " + (getImm kind parts))
                     setVal v dst t
 
             | Instr.AllocLocal(v, t) ->
@@ -1101,56 +1133,64 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             | Instr.LoadLocal(v, t, slot) ->
                 let sr, _ = getVal slot
                 let dst = allocTemp ()
-                emit (sprintf "MOV %s%s, %s" dst (writeMask (tyWidth t)) sr)
+                emit ("MOV " + dst + (writeMask (tyWidth t)) + ", " + sr)
                 setVal v dst t
 
             | Instr.StoreLocal(slot, value) ->
                 let sr, st = getVal slot
                 let vr, _ = getVal value
-                emit (sprintf "MOV %s%s, %s" sr (writeMask (tyWidth st)) vr)
+                emit ("MOV " + sr + (writeMask (tyWidth st)) + ", " + vr)
 
             | Instr.LoadInput(v, t, idx) ->
                 let slot = inputMap.[idx]
-                setVal v (sprintf "IN[%d]" slot) t
+                setVal v ("IN[" + string slot + "]") t
 
             | Instr.StoreOutput(idx, value) ->
                 let vr, vt = getVal value
                 let slot = outputSlotMap.[idx]
                 let w = tyWidth vt
-                emit (sprintf "MOV OUT[%d]%s, %s" slot (writeMask w) vr)
+                emit ("MOV OUT[" + string slot + "]" + (writeMask w) + ", " + vr)
 
             | Instr.StoreBuiltin(Builtin.Position, value) ->
                 let vr, _ = getVal value
-                emit (sprintf "MOV OUT[%d], %s" posOutSlot vr)
+                let out = "OUT[" + string posOutSlot + "]"
+                if correctViewport then
+                    // The offset is scaled by w, so it survives the perspective
+                    // divide and is applied before clipping.
+                    let scaled = allocTemp ()
+                    emit ("MUL " + scaled + ".xy, " + vr + ", CONST[0][0]")
+                    emit ("MAD " + out + ".xy, " + vr + ".wwww, CONST[0][0].zwww, " + scaled)
+                    emit ("MOV " + out + ".zw, " + vr)
+                else
+                    emit ("MOV " + out + ", " + vr)
 
             | Instr.StoreBuiltin(Builtin.FragDepth, value) ->
                 let vr, _ = getVal value
-                emit (sprintf "MOV OUT[%d].z, %s.x" depthOutSlot vr)
+                emit ("MOV OUT[" + string depthOutSlot + "].z, " + vr + ".xxxx")
 
             | Instr.StoreBuiltin(b, _) ->
-                failwithf "Virgl.TGSI: unsupported StoreBuiltin %A" b
+                failwith ("Virgl.TGSI: unsupported StoreBuiltin " + string b)
 
             | Instr.LoadBuiltin(v, t, btn) ->
                 let dst = allocTemp ()
                 match btn with
                 | Builtin.VertexIndex ->
-                    emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "VERTEXID"))
+                    emit ("MOV " + dst + ".x, SV[" + string (ensureSv "VERTEXID") + "].xxxx")
                 | Builtin.InstanceIndex ->
-                    emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "INSTANCEID"))
+                    emit ("MOV " + dst + ".x, SV[" + string (ensureSv "INSTANCEID") + "].xxxx")
                 | Builtin.FragCoord ->
-                    emit (sprintf "MOV %s, IN[%d]" dst fragCoordIn)
+                    emit ("MOV " + dst + ", IN[" + string fragCoordIn + "]")
                 | Builtin.FrontFacing ->
-                    let sv = ensureSv "FACE"
-                    emit (sprintf "FSNE %s.x, SV[%d].x, %s.x" dst sv (immF 0.0f))
-                | Builtin.WorkitemIdX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "THREAD_ID"))
-                | Builtin.WorkitemIdY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "THREAD_ID"))
-                | Builtin.WorkitemIdZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "THREAD_ID"))
-                | Builtin.WorkgroupIdX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "BLOCK_ID"))
-                | Builtin.WorkgroupIdY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "BLOCK_ID"))
-                | Builtin.WorkgroupIdZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "BLOCK_ID"))
-                | Builtin.NumWorkgroupsX -> emit (sprintf "MOV %s.x, SV[%d].x" dst (ensureSv "GRID_SIZE"))
-                | Builtin.NumWorkgroupsY -> emit (sprintf "MOV %s.x, SV[%d].y" dst (ensureSv "GRID_SIZE"))
-                | Builtin.NumWorkgroupsZ -> emit (sprintf "MOV %s.x, SV[%d].z" dst (ensureSv "GRID_SIZE"))
+                    emit ("FSLT " + dst + ".x, " + (immF 0.0f) + ".xxxx, IN[" + string faceIn + "].xxxx")
+                | Builtin.WorkitemIdX -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "THREAD_ID") + "].xxxx")
+                | Builtin.WorkitemIdY -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "THREAD_ID") + "].yyyy")
+                | Builtin.WorkitemIdZ -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "THREAD_ID") + "].zzzz")
+                | Builtin.WorkgroupIdX -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "BLOCK_ID") + "].xxxx")
+                | Builtin.WorkgroupIdY -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "BLOCK_ID") + "].yyyy")
+                | Builtin.WorkgroupIdZ -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "BLOCK_ID") + "].zzzz")
+                | Builtin.NumWorkgroupsX -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "GRID_SIZE") + "].xxxx")
+                | Builtin.NumWorkgroupsY -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "GRID_SIZE") + "].yyyy")
+                | Builtin.NumWorkgroupsZ -> emit ("MOV " + dst + ".x, SV[" + string (ensureSv "GRID_SIZE") + "].zzzz")
                 | Builtin.GlobalInvocationIdX | Builtin.GlobalInvocationIdY | Builtin.GlobalInvocationIdZ ->
                     let (lx, ly, lz) = match k.Stage with Stage.Compute s -> s | _ -> (1, 1, 1)
                     let comp, sz =
@@ -1160,48 +1200,50 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                         | _ -> "z", lz
                     let bid = ensureSv "BLOCK_ID"
                     let tid = ensureSv "THREAD_ID"
-                    emit (sprintf "UMAD %s.x, SV[%d].%s, %s.x, SV[%d].%s" dst bid comp (immU (uint32 sz)) tid comp)
-                | other -> failwithf "Virgl.TGSI: unsupported LoadBuiltin %A" other
+                    let lane = String.replicate 4 comp
+                    emit ("UMAD " + dst + ".x, SV[" + string bid + "]." + lane + ", " + (immU (uint32 sz)) + ".xxxx, SV[" + string tid + "]." + lane)
+                | other -> failwith ("Virgl.TGSI: unsupported LoadBuiltin " + string other)
                 setVal v dst t
 
             | Instr.LoadUniform(v, t, set, binding) ->
                 let dst = allocTemp ()
-                emitLoadUniform dst t set binding (Some 0) Option.None
+                emitLoadUniform dst t set binding 0
                 setVal v dst t
 
             | Instr.LoadUniformOffset(v, t, set, binding, offV) ->
+                let offR, offTy = getVal offV
+                match offTy with
+                | Scalar (I32 | U32) -> ()
+                | _ -> failwith ("Virgl.TGSI: uniform offset must be i32 or u32, not " + Print.ty offTy)
                 let dst = allocTemp ()
                 match constInt.TryGetValue offV with
-                | true, offBytes ->
-                    emitLoadUniform dst t set binding (Some offBytes) Option.None
-                | _ ->
-                    let offR, _ = getVal offV
-                    emitLoadUniform dst t set binding Option.None (Some offR)
+                | true, offBytes -> emitLoadUniform dst t set binding offBytes
+                | _ -> emitLoadUniformDynamic dst t set binding offR
                 setVal v dst t
 
             | Instr.LoadBuffer(v, t, binding, offV) ->
                 let dst = allocTemp ()
                 let offR, _ = getVal offV
                 let slot = bufMap.[binding]
-                emit (sprintf "LOAD %s%s, BUFFER[%d], %s.x" dst (writeMask (tyWidth t)) slot offR)
+                emit ("LOAD " + dst + (writeMask (tyWidth t)) + ", BUFFER[" + string slot + "], " + offR + ".xxxx")
                 setVal v dst t
 
             | Instr.StoreBuffer(binding, offV, valV) ->
                 let offR, _ = getVal offV
                 let vr, vt = getVal valV
                 let slot = bufMap.[binding]
-                emit (sprintf "STORE BUFFER[%d]%s, %s.x, %s" slot (writeMask (tyWidth vt)) offR vr)
+                emit ("STORE BUFFER[" + string slot + "]" + (writeMask (tyWidth vt)) + ", " + offR + ".xxxx, " + vr)
 
             | Instr.LoadShared(v, t, offV) ->
                 let dst = allocTemp ()
                 let offR, _ = getVal offV
-                emit (sprintf "LOAD %s%s, MEMORY[0], %s.x" dst (writeMask (tyWidth t)) offR)
+                emit ("LOAD " + dst + (writeMask (tyWidth t)) + ", MEMORY[0], " + offR + ".xxxx")
                 setVal v dst t
 
             | Instr.StoreShared(offV, valV) ->
                 let offR, _ = getVal offV
                 let vr, vt = getVal valV
-                emit (sprintf "STORE MEMORY[0]%s, %s.x, %s" (writeMask (tyWidth vt)) offR vr)
+                emit ("STORE MEMORY[0]" + (writeMask (tyWidth vt)) + ", " + offR + ".xxxx, " + vr)
 
             | Instr.AtomicBuffer(v, t, op, binding, offV, valV) ->
                 let dst = allocTemp ()
@@ -1214,7 +1256,7 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                     | AMin, I32 -> "ATOMIMIN" | AMin, _ -> "ATOMUMIN"
                     | AMax, I32 -> "ATOMIMAX" | AMax, _ -> "ATOMUMAX"
                     | AAnd, _ -> "ATOMAND" | AOr, _ -> "ATOMOR" | AXor, _ -> "ATOMXOR" | AXchg, _ -> "ATOMXCHG"
-                emit (sprintf "%s %s.x, BUFFER[%d], %s.x, %s.x" mnem dst slot offR vr)
+                emit (mnem + " " + dst + ".x, BUFFER[" + string slot + "], " + offR + ".xxxx, " + vr + ".xxxx")
                 setVal v dst t
 
             | Instr.AtomicShared(v, t, op, offV, valV) ->
@@ -1227,7 +1269,7 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                     | AMin, I32 -> "ATOMIMIN" | AMin, _ -> "ATOMUMIN"
                     | AMax, I32 -> "ATOMIMAX" | AMax, _ -> "ATOMUMAX"
                     | AAnd, _ -> "ATOMAND" | AOr, _ -> "ATOMOR" | AXor, _ -> "ATOMXOR" | AXchg, _ -> "ATOMXCHG"
-                emit (sprintf "%s %s.x, MEMORY[0], %s.x, %s.x" mnem dst offR vr)
+                emit (mnem + " " + dst + ".x, MEMORY[0], " + offR + ".xxxx, " + vr + ".xxxx")
                 setVal v dst t
 
             | Instr.Barrier ->
@@ -1237,23 +1279,22 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             | Instr.Extract(v, t, srcV, idx) ->
                 let sr, _ = getVal srcV
                 let dst = allocTemp ()
-                let c = compChar idx
-                emit (sprintf "MOV %s.x, %s.%s" dst sr c)
+                emit ("MOV " + dst + ".x, " + sr + "." + (splat idx))
                 setVal v dst t
 
             | Instr.Insert(v, t, vecV, idx, elemV) ->
                 let vr, _ = getVal vecV
                 let er, _ = getVal elemV
                 let dst = allocTemp ()
-                emit (sprintf "MOV %s%s, %s" dst (writeMask (tyWidth t)) vr)
-                emit (sprintf "MOV %s.%s, %s.x" dst (compChar idx) er)
+                emit ("MOV " + dst + (writeMask (tyWidth t)) + ", " + vr)
+                emit ("MOV " + dst + "." + (compChar idx) + ", " + er + ".xxxx")
                 setVal v dst t
 
             | Instr.Compose(v, t, parts) ->
                 let dst = allocTemp ()
                 parts |> List.iteri (fun i pv ->
                     let pr, _ = getVal pv
-                    emit (sprintf "MOV %s.%s, %s.x" dst (compChar i) pr))
+                    emit ("MOV " + dst + "." + (compChar i) + ", " + pr + ".xxxx"))
                 setVal v dst t
 
             | Instr.Select(v, t, cndV, aV, bV) ->
@@ -1261,88 +1302,72 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                 let ar, _ = getVal aV
                 let br, _ = getVal bV
                 let dst = allocTemp ()
-                emit (sprintf "UCMP %s%s, %s.xxxx, %s, %s" dst (writeMask (tyWidth t)) cr ar br)
+                emit ("UCMP " + dst + (writeMask (tyWidth t)) + ", " + cr + ".xxxx, " + ar + ", " + br)
                 setVal v dst t
 
             | Instr.SampleTexture(v, t, tb, uvV) ->
-                let uvr, _ = getVal uvV
-                let dst = allocTemp ()
-                let slot = texMap.[tb]
-                emit (sprintf "TEX %s, %s, SAMP[%d], 2D" dst uvr slot)
-                setVal v dst t
+                emitInstr (Instr.SampleTextureWithSampler(v, t, tb, tb, uvV))
 
             | Instr.SampleTextureLod(v, t, tb, uvV, lodV) ->
+                emitInstr (Instr.SampleTextureLodWithSampler(v, t, tb, tb, uvV, lodV))
+
+            | Instr.SampleTextureWithSampler(v, t, tb, sb, uvV) ->
+                let uvr, _ = getVal uvV
+                let dst = allocTemp ()
+                let slot = texMap.[(tb, sb)]
+                emit ("TEX " + dst + ", " + uvr + ", SAMP[" + string slot + "], 2D")
+                setVal v dst t
+
+            | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uvV, lodV) ->
                 let uvr, _ = getVal uvV
                 let lodr, _ = getVal lodV
                 let dst = allocTemp ()
-                let slot = texMap.[tb]
+                let slot = texMap.[(tb, sb)]
                 let coord = allocTemp ()
-                emit (sprintf "MOV %s.xy, %s.xyyy" coord uvr)
-                emit (sprintf "MOV %s.z, %s.x" coord (immF 0.0f))
-                emit (sprintf "MOV %s.w, %s.x" coord lodr)
-                emit (sprintf "TXL %s, %s, SAMP[%d], 2D" dst coord slot)
-                setVal v dst t
-
-            | Instr.SampleTextureWithSampler(v, t, tb, _sb, uvV) ->
-                let uvr, _ = getVal uvV
-                let dst = allocTemp ()
-                let slot = texMap.[tb]
-                emit (sprintf "TEX %s, %s, SAMP[%d], 2D" dst uvr slot)
-                setVal v dst t
-
-            | Instr.SampleTextureLodWithSampler(v, t, tb, _sb, uvV, lodV) ->
-                let uvr, _ = getVal uvV
-                let lodr, _ = getVal lodV
-                let dst = allocTemp ()
-                let slot = texMap.[tb]
-                let coord = allocTemp ()
-                emit (sprintf "MOV %s.xy, %s.xyyy" coord uvr)
-                emit (sprintf "MOV %s.z, %s.x" coord (immF 0.0f))
-                emit (sprintf "MOV %s.w, %s.x" coord lodr)
-                emit (sprintf "TXL %s, %s, SAMP[%d], 2D" dst coord slot)
+                emit ("MOV " + coord + ".xy, " + uvr + ".xyyy")
+                emit ("MOV " + coord + ".z, " + (immF 0.0f) + ".xxxx")
+                emit ("MOV " + coord + ".w, " + lodr + ".xxxx")
+                emit ("TXL " + dst + ", " + coord + ", SAMP[" + string slot + "], 2D")
                 setVal v dst t
 
             | Instr.TexelFetch(v, t, tb, coordV, lodV) ->
                 let cr, _ = getVal coordV
                 let lr, _ = getVal lodV
                 let dst = allocTemp ()
-                let slot = texMap.[tb]
+                let slot = texMap.[(tb, tb)]
                 let tmp = allocTemp ()
-                emit (sprintf "MOV %s.xy, %s.xyyy" tmp cr)
-                emit (sprintf "MOV %s.w, %s.x" tmp lr)
-                emit (sprintf "TXF %s, %s, SAMP[%d], 2D" dst tmp slot)
+                emit ("MOV " + tmp + ".xy, " + cr + ".xyyy")
+                emit ("MOV " + tmp + ".w, " + lr + ".xxxx")
+                emit ("TXF " + dst + ", " + tmp + ", SAMP[" + string slot + "], 2D")
                 setVal v dst t
 
             | Instr.TextureSize(v, t, tb, lodV) ->
                 let lr, _ = getVal lodV
                 let dst = allocTemp ()
-                let slot = texMap.[tb]
-                emit (sprintf "TXQ %s%s, %s.x, SAMP[%d], 2D" dst (writeMask (tyWidth t)) lr slot)
+                let slot = texMap.[(tb, tb)]
+                emit ("TXQ " + dst + (writeMask (tyWidth t)) + ", " + lr + ".xxxx, SAMP[" + string slot + "], 2D")
                 setVal v dst t
 
             | Instr.LoadImage(v, t, tb, coordV) ->
                 let cr, _ = getVal coordV
                 let dst = allocTemp ()
-                let slot = texMap.[tb]
-                emit (sprintf "TXF %s, %s, SAMP[%d], 2D" dst cr slot)
+                let slot = texMap.[(tb, tb)]
+                emit ("TXF " + dst + ", " + cr + ", SAMP[" + string slot + "], 2D")
                 setVal v dst t
 
-            | Instr.StoreImage(tb, coordV, valV) ->
-                let cr, _ = getVal coordV
-                let vr, _ = getVal valV
-                let slot = texMap.[tb]
-                emit (sprintf "STORE IMAGE[%d], %s, %s" slot cr vr)
+            | Instr.StoreImage _ ->
+                failwith "VirGL storage images require an image format and writable image binding"
 
             | Instr.Dfdx(v, t, xV) ->
                 let xr, _ = getVal xV
                 let dst = allocTemp ()
-                emit (sprintf "DDX %s%s, %s" dst (writeMask (tyWidth t)) xr)
+                emit ("DDX " + dst + (writeMask (tyWidth t)) + ", " + xr)
                 setVal v dst t
 
             | Instr.Dfdy(v, t, xV) ->
                 let xr, _ = getVal xV
                 let dst = allocTemp ()
-                emit (sprintf "DDY %s%s, %s" dst (writeMask (tyWidth t)) xr)
+                emit ("DDY " + dst + (writeMask (tyWidth t)) + ", " + xr)
                 setVal v dst t
 
             | Instr.Discard ->
@@ -1350,91 +1375,100 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
 
             | Instr.Bin(v, t, op, aV, bV) ->
                 let ar, at = getVal aV
-                let br, _ = getVal bV
+                let br, bt = getVal bV
                 let dst = allocTemp ()
                 let sty = tyScalar at
                 let isF = sty = F32
                 let isU = sty = U32
                 let wm = writeMask (tyWidth t)
-                let broadcast (r: string) =
-                    if tyWidth at = 1 && tyWidth t > 1 then sprintf "%s.xxxx" r else r
-                let aSrc = broadcast ar
-                let bSrc = broadcast br
+                let broadcast ty (r: string) =
+                    if tyWidth ty = 1 && tyWidth t > 1 then r + ".xxxx" else r
+                let aSrc = broadcast at ar
+                let bSrc = broadcast bt br
                 match op with
                 | BinOp.Add ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "ADD" else "UADD") dst wm aSrc bSrc)
+                    emit ((if isF then "ADD" else "UADD") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Sub ->
-                    emit (sprintf "%s %s%s, %s, -%s" (if isF then "ADD" else "UADD") dst wm aSrc bSrc)
+                    emit ((if isF then "ADD" else "UADD") + " " + dst + wm + ", " + aSrc + ", -" + bSrc)
                 | BinOp.Mul ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MUL" else "UMUL") dst wm aSrc bSrc)
+                    emit ((if isF then "MUL" else "UMUL") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Div ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "DIV" elif isU then "UDIV" else "IDIV") dst wm aSrc bSrc)
+                    emit ((if isF then "DIV" elif isU then "UDIV" else "IDIV") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Rem ->
                     if isF then
                         let q = allocTemp ()
-                        emit (sprintf "DIV %s%s, %s, %s" q wm aSrc bSrc)
-                        emit (sprintf "TRUNC %s%s, %s" q wm q)
-                        emit (sprintf "MAD %s%s, -%s, %s, %s" dst wm q bSrc aSrc)
+                        emit ("DIV " + q + wm + ", " + aSrc + ", " + bSrc)
+                        emit ("TRUNC " + q + wm + ", " + q)
+                        emit ("MAD " + dst + wm + ", -" + q + ", " + bSrc + ", " + aSrc)
                     else
-                        emit (sprintf "%s %s%s, %s, %s" (if isU then "UMOD" else "MOD") dst wm aSrc bSrc)
-                | BinOp.And -> emit (sprintf "AND %s%s, %s, %s" dst wm aSrc bSrc)
-                | BinOp.Or  -> emit (sprintf "OR %s%s, %s, %s" dst wm aSrc bSrc)
-                | BinOp.Xor -> emit (sprintf "XOR %s%s, %s, %s" dst wm aSrc bSrc)
-                | BinOp.Shl -> emit (sprintf "SHL %s%s, %s, %s" dst wm aSrc bSrc)
-                | BinOp.LShr -> emit (sprintf "USHR %s%s, %s, %s" dst wm aSrc bSrc)
-                | BinOp.AShr -> emit (sprintf "ISHR %s%s, %s, %s" dst wm aSrc bSrc)
+                        emit ((if isU then "UMOD" else "MOD") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.And -> emit ("AND " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.Or  -> emit ("OR " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.Xor -> emit ("XOR " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.Shl -> emit ("SHL " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.LShr -> emit ("USHR " + dst + wm + ", " + aSrc + ", " + bSrc)
+                | BinOp.AShr -> emit ("ISHR " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Min ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MIN" elif isU then "UMIN" else "IMIN") dst wm aSrc bSrc)
+                    emit ((if isF then "MIN" elif isU then "UMIN" else "IMIN") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Max ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "MAX" elif isU then "UMAX" else "IMAX") dst wm aSrc bSrc)
+                    emit ((if isF then "MAX" elif isU then "UMAX" else "IMAX") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Eq ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSEQ" else "USEQ") dst wm aSrc bSrc)
+                    emit ((if isF then "FSEQ" else "USEQ") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Ne ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSNE" else "USNE") dst wm aSrc bSrc)
+                    emit ((if isF then "FSNE" else "USNE") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Lt ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSLT" elif isU then "USLT" else "ISLT") dst wm aSrc bSrc)
+                    emit ((if isF then "FSLT" elif isU then "USLT" else "ISLT") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Ge ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSGE" elif isU then "USGE" else "ISGE") dst wm aSrc bSrc)
+                    emit ((if isF then "FSGE" elif isU then "USGE" else "ISGE") + " " + dst + wm + ", " + aSrc + ", " + bSrc)
                 | BinOp.Gt ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSLT" elif isU then "USLT" else "ISLT") dst wm bSrc aSrc)
+                    emit ((if isF then "FSLT" elif isU then "USLT" else "ISLT") + " " + dst + wm + ", " + bSrc + ", " + aSrc)
                 | BinOp.Le ->
-                    emit (sprintf "%s %s%s, %s, %s" (if isF then "FSGE" elif isU then "USGE" else "ISGE") dst wm bSrc aSrc)
+                    emit ((if isF then "FSGE" elif isU then "USGE" else "ISGE") + " " + dst + wm + ", " + bSrc + ", " + aSrc)
                 | BinOp.Dot ->
                     let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
-                    emit (sprintf "%s %s.x, %s, %s" dp dst ar br)
+                    emit (dp + " " + dst + ".x, " + ar + ", " + br)
                 | BinOp.Pow ->
-                    emit (sprintf "POW %s.x, %s.x, %s.x" dst ar br)
+                    emit ("POW " + dst + ".x, " + ar + ".xxxx, " + br + ".xxxx")
                 | BinOp.Step ->
-                    emit (sprintf "SGE %s%s, %s, %s" dst wm bSrc aSrc)
+                    emit ("SGE " + dst + wm + ", " + bSrc + ", " + aSrc)
                 | BinOp.Cross ->
                     let t1 = allocTemp ()
                     let t2 = allocTemp ()
-                    emit (sprintf "MUL %s.xyz, %s.yzx, %s.zxy" t1 ar br)
-                    emit (sprintf "MUL %s.xyz, %s.zxy, %s.yzx" t2 ar br)
-                    emit (sprintf "ADD %s.xyz, %s, -%s" dst t1 t2)
+                    emit ("MUL " + t1 + ".xyz, " + ar + ".yzxx, " + br + ".zxyy")
+                    emit ("MUL " + t2 + ".xyz, " + ar + ".zxyy, " + br + ".yzxx")
+                    emit ("ADD " + dst + ".xyz, " + t1 + ", -" + t2)
                 | BinOp.Reflect ->
                     let d = allocTemp ()
                     let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
-                    emit (sprintf "%s %s.x, %s, %s" dp d br ar)
-                    emit (sprintf "MUL %s.x, %s.x, %s.x" d d (immF 2.0f))
-                    emit (sprintf "MAD %s%s, -%s.xxxx, %s, %s" dst wm d br ar)
+                    emit (dp + " " + d + ".x, " + br + ", " + ar)
+                    emit ("MUL " + d + ".x, " + d + ".xxxx, " + (immF 2.0f) + ".xxxx")
+                    emit ("MAD " + dst + wm + ", -" + d + ".xxxx, " + br + ", " + ar)
                 | BinOp.Distance ->
                     let diff = allocTemp ()
                     let sq = allocTemp ()
                     let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
-                    emit (sprintf "ADD %s%s, %s, -%s" diff (writeMask (tyWidth at)) ar br)
-                    emit (sprintf "%s %s.x, %s, %s" dp sq diff diff)
-                    emit (sprintf "SQRT %s.x, %s.x" dst sq)
+                    emit ("ADD " + diff + (writeMask (tyWidth at)) + ", " + ar + ", -" + br)
+                    emit (dp + " " + sq + ".x, " + diff + ", " + diff)
+                    emit ("SQRT " + dst + ".x, " + sq + ".xxxx")
                 | BinOp.Atan2 ->
                     // Approximation via atan(y/x) quadrant adjust (safe in TGSI without libm).
                     let q = allocTemp ()
-                    emit (sprintf "DIV %s.x, %s.x, %s.x" q ar br)
+                    emit ("DIV " + q + ".x, " + ar + ".xxxx, " + br + ".xxxx")
                     let q2 = allocTemp ()
-                    emit (sprintf "MUL %s.x, %s.x, %s.x" q2 q q)
+                    emit ("MUL " + q2 + ".x, " + q + ".xxxx, " + q + ".xxxx")
                     let den = allocTemp ()
-                    emit (sprintf "ADD %s.x, %s.x, %s.x" den q2 (immF 1.0f))
-                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst q den)
+                    emit ("ADD " + den + ".x, " + q2 + ".xxxx, " + (immF 1.0f) + ".xxxx")
+                    emit ("DIV " + dst + ".x, " + q + ".xxxx, " + den + ".xxxx")
                 setVal v dst t
+                match t, constInt.TryGetValue aV, constInt.TryGetValue bV with
+                | Scalar (I32 | U32), (true, a), (true, b) ->
+                    // Wraps like the emitted instruction.
+                    match op with
+                    | BinOp.Add -> constInt.[v] <- a + b
+                    | BinOp.Sub -> constInt.[v] <- a - b
+                    | BinOp.Mul -> constInt.[v] <- a * b
+                    | _ -> ()
+                | _ -> ()
 
             | Instr.Un(v, t, op, xV) ->
                 let xr, xt = getVal xV
@@ -1443,87 +1477,87 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
                 let wm = writeMask (tyWidth t)
                 match op with
                 | UnOp.Neg ->
-                    emit (sprintf "%s %s%s, -%s" (if isF then "MOV" else "INEG") dst wm xr)
+                    emit ((if isF then "MOV" else "INEG") + " " + dst + wm + ", " + (if isF then "-" else "") + xr)
                 | UnOp.Not ->
-                    emit (sprintf "NOT %s%s, %s" dst wm xr)
+                    emit ("NOT " + dst + wm + ", " + xr)
                 | UnOp.BitNot ->
-                    emit (sprintf "NOT %s%s, %s" dst wm xr)
+                    emit ("NOT " + dst + wm + ", " + xr)
                 | UnOp.Abs ->
-                    emit (sprintf "%s %s%s, %s" (if isF then "MOV" else "IABS") dst wm (if isF then sprintf "|%s|" xr else xr))
+                    emit ((if isF then "MOV" else "IABS") + " " + dst + wm + ", " + (if isF then "|" + xr + "|" else xr))
                 | UnOp.Sqrt ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "SQRT %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("SQRT " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Rsqrt ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "RSQ %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("RSQ " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Rcp ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "RCP %s.%s, %s.%s" dst (compChar c) xr (compChar c))
-                | UnOp.Floor -> emit (sprintf "FLR %s%s, %s" dst wm xr)
-                | UnOp.Ceil  -> emit (sprintf "CEIL %s%s, %s" dst wm xr)
-                | UnOp.Trunc -> emit (sprintf "TRUNC %s%s, %s" dst wm xr)
-                | UnOp.Round -> emit (sprintf "ROUND %s%s, %s" dst wm xr)
-                | UnOp.Fract -> emit (sprintf "FRC %s%s, %s" dst wm xr)
-                | UnOp.Sign  -> emit (sprintf "SSG %s%s, %s" dst wm xr)
+                        emit ("RCP " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
+                | UnOp.Floor -> emit ("FLR " + dst + wm + ", " + xr)
+                | UnOp.Ceil  -> emit ("CEIL " + dst + wm + ", " + xr)
+                | UnOp.Trunc -> emit ("TRUNC " + dst + wm + ", " + xr)
+                | UnOp.Round -> emit ("ROUND " + dst + wm + ", " + xr)
+                | UnOp.Fract -> emit ("FRC " + dst + wm + ", " + xr)
+                | UnOp.Sign  -> emit ("SSG " + dst + wm + ", " + xr)
                 | UnOp.Sin ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "SIN %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("SIN " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Cos ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "COS %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("COS " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Tan ->
                     let s = allocTemp ()
                     let co = allocTemp ()
                     for c in 0 .. tyWidth t - 1 do
                         let cc = compChar c
-                        emit (sprintf "SIN %s.%s, %s.%s" s cc xr cc)
-                        emit (sprintf "COS %s.%s, %s.%s" co cc xr cc)
-                        emit (sprintf "DIV %s.%s, %s.%s, %s.%s" dst cc s cc co cc)
+                        emit ("SIN " + s + "." + cc + ", " + xr + "." + (splat c))
+                        emit ("COS " + co + "." + cc + ", " + xr + "." + (splat c))
+                        emit ("DIV " + dst + "." + cc + ", " + s + "." + (splat c) + ", " + co + "." + (splat c))
                 | UnOp.Exp2 ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "EX2 %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("EX2 " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Log2 ->
                     for c in 0 .. tyWidth t - 1 do
-                        emit (sprintf "LG2 %s.%s, %s.%s" dst (compChar c) xr (compChar c))
+                        emit ("LG2 " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Asin ->
                     let s = allocTemp ()
                     let r = allocTemp ()
-                    emit (sprintf "MAD %s.x, -%s.x, %s.x, %s.x" s xr xr (immF 1.0f))
-                    emit (sprintf "SQRT %s.x, %s.x" r s)
-                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst xr r)
+                    emit ("MAD " + s + ".x, -" + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
+                    emit ("SQRT " + r + ".x, " + s + ".xxxx")
+                    emit ("DIV " + dst + ".x, " + xr + ".xxxx, " + r + ".xxxx")
                 | UnOp.Acos ->
                     let s = allocTemp ()
                     let r = allocTemp ()
-                    emit (sprintf "MAD %s.x, -%s.x, %s.x, %s.x" s xr xr (immF 1.0f))
-                    emit (sprintf "SQRT %s.x, %s.x" r s)
-                    emit (sprintf "ADD %s.x, %s.x, -%s.x" dst (immF 1.5707964f) r)
+                    emit ("MAD " + s + ".x, -" + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
+                    emit ("SQRT " + r + ".x, " + s + ".xxxx")
+                    emit ("ADD " + dst + ".x, " + (immF 1.5707964f) + ".xxxx, -" + r + ".xxxx")
                 | UnOp.Atan ->
                     let s = allocTemp ()
-                    emit (sprintf "MAD %s.x, %s.x, %s.x, %s.x" s xr xr (immF 1.0f))
-                    emit (sprintf "DIV %s.x, %s.x, %s.x" dst xr s)
-                | UnOp.FToI -> emit (sprintf "F2I %s%s, %s" dst wm xr)
-                | UnOp.FToU -> emit (sprintf "F2U %s%s, %s" dst wm xr)
-                | UnOp.IToF -> emit (sprintf "I2F %s%s, %s" dst wm xr)
-                | UnOp.UToF -> emit (sprintf "U2F %s%s, %s" dst wm xr)
+                    emit ("MAD " + s + ".x, " + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
+                    emit ("DIV " + dst + ".x, " + xr + ".xxxx, " + s + ".xxxx")
+                | UnOp.FToI -> emit ("F2I " + dst + wm + ", " + xr)
+                | UnOp.FToU -> emit ("F2U " + dst + wm + ", " + xr)
+                | UnOp.IToF -> emit ("I2F " + dst + wm + ", " + xr)
+                | UnOp.UToF -> emit ("U2F " + dst + wm + ", " + xr)
                 | UnOp.BitcastFToI | UnOp.BitcastIToF | UnOp.BitcastFToU | UnOp.BitcastUToF ->
-                    emit (sprintf "MOV %s%s, %s" dst wm xr)
+                    emit ("MOV " + dst + wm + ", " + xr)
                 | UnOp.Length ->
                     let sq = allocTemp ()
                     let dp = match tyWidth xt with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
-                    emit (sprintf "%s %s.x, %s, %s" dp sq xr xr)
-                    emit (sprintf "SQRT %s.x, %s.x" dst sq)
+                    emit (dp + " " + sq + ".x, " + xr + ", " + xr)
+                    emit ("SQRT " + dst + ".x, " + sq + ".xxxx")
                 | UnOp.Normalize ->
                     let sq = allocTemp ()
                     let inv = allocTemp ()
                     let dp = match tyWidth xt with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
-                    emit (sprintf "%s %s.x, %s, %s" dp sq xr xr)
-                    emit (sprintf "RSQ %s.x, %s.x" inv sq)
-                    emit (sprintf "MUL %s%s, %s, %s.xxxx" dst wm xr inv)
+                    emit (dp + " " + sq + ".x, " + xr + ", " + xr)
+                    emit ("RSQ " + inv + ".x, " + sq + ".xxxx")
+                    emit ("MUL " + dst + wm + ", " + xr + ", " + inv + ".xxxx")
                 setVal v dst t
 
             | Instr.If(cndV, thenBlk, elseBlk) ->
                 let cr, _ = getVal cndV
-                emit (sprintf "UIF %s.x" cr)
+                emit ("UIF " + cr + ".xxxx")
                 emitBlock thenBlk
                 if not elseBlk.Instrs.IsEmpty then
                     emit "ELSE"
@@ -1537,24 +1571,31 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
 
             | Instr.Break -> emit "BRK"
             | Instr.Continue -> emit "CONT"
-            | Instr.Return -> ()
+            | Instr.Return -> emit "RET"
 
         emitBlock k.Body
         emit "END"
+
+        if dynamicSlots <> 0UL then decls.Add("DCL ADDR[0]")
+        decls.InsertRange(uniDeclIndex, [|
+            for slot in 1 .. uniBytes.Count - 1 do
+                let last = uniBytes.[slot] / 16 - 1
+                if last >= 0 then
+                    "DCL CONST[" + string slot + "][" + (if last = 0 then "0" else "0.." + string last) + "]" |])
 
         let sb = StringBuilder()
         sb.Append(stageHeader).Append('\n') |> ignore
         for d in decls do sb.Append(d).Append('\n') |> ignore
         if nextTemp > 0 then
             if nextTemp = 1 then sb.Append("DCL TEMP[0]\n") |> ignore
-            else sb.Append(sprintf "DCL TEMP[0..%d]\n" (nextTemp - 1)) |> ignore
+            else sb.Append("DCL TEMP[0.." + string (nextTemp - 1) + "]\n") |> ignore
         for im in immList do sb.Append(im).Append('\n') |> ignore
         for line in body do sb.Append(line).Append('\n') |> ignore
 
         let toMap (d: Dictionary<'k, int>) =
             d |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
 
-        Ok {
+        let shader = {
             Text = sb.ToString()
             Stage = k.Stage
             PipeShaderType = pipeStage
@@ -1564,9 +1605,19 @@ let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
             InputMap = toMap inputMap
             SharedBytes = k.SharedBytes
         }
+        Ok (struct (shader, uniBytes.ToArray(), dynamicSlots))
     with ex ->
-        Error (sprintf "tgsi emit failed: %s" ex.Message)
+        Error ("tgsi emit failed: " + ex.Message)
+
+/// Lower a validated Gpu.Ir.Kernel into Gallium TGSI text plus binding maps.
+let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
+    emitTgsiCore false k |> Result.map (fun (struct (shader, _, _)) -> shader)
+
+/// As emitTgsiWithInfo, but vertex shaders need SetViewportCorrection before drawing.
+/// Also returns the bytes to bind for each CONST slot (slots with zero are unused)
+/// and the mask of slots with runtime-indexed loads.
+let internal emitTgsiForDevice (k: Kernel) : Result<struct (TgsiShader * int[] * uint64), string> = emitTgsiCore true k
 
 /// Emit Gallium TGSI text for a Gpu.Ir.Kernel.
-let emitTgsi (k: Kernel) : Result<string, string> =
+let emitTgsi(k: Kernel) : Result<string, string> =
     emitTgsiWithInfo k |> Result.map (fun s -> s.Text)

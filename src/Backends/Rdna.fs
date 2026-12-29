@@ -8,11 +8,16 @@ open Gpu.Ir
 
 /// LLVM processors, not PCI IDs. Select the actual processor reported by the driver.
 type Processor =
+    | Gfx802 | Gfx803 | Gfx900 | Gfx902 | Gfx906 | Gfx90c
     | Gfx1010 | Gfx1011 | Gfx1012 | Gfx1013
     | Gfx1030 | Gfx1031 | Gfx1032 | Gfx1033 | Gfx1034 | Gfx1035 | Gfx1036
     | Gfx1100 | Gfx1101 | Gfx1102 | Gfx1103
 
 let targetName (processor: Processor) = processor.ToString().ToLowerInvariant()
+
+let waveSize = function
+    | Gfx802 | Gfx803 | Gfx900 | Gfx902 | Gfx906 | Gfx90c -> 64
+    | _ -> 32
 
 type Argument = Storage of binding:int | Uniform of set:int * binding:int
 
@@ -33,6 +38,11 @@ type Program = {
 } with
     /// Index in COMPUTE_USER_DATA, not the total number of user SGPRs in RSRC2.
     member p.KernargSgpr = if p.KernelCodeProperties &&& 1us <> 0us then 4 else 0
+    /// The HSA loader normally patches LDS_SIZE in units of 128 dwords.
+    member p.DispatchRsrc2 =
+        (p.ComputePgmRsrc2 &&& ~~~(0x1ffu <<< 15)) ||| (uint32 ((p.GroupSegmentBytes + 511) / 512) <<< 15)
+    /// COMPUTE_SHADER_EN | FORCE_START_AT_000 | COMPUTE_W32_EN (RDNA).
+    member p.DispatchInitiator = if waveSize p.Target = 32 then 0x8041u else 0x41u
 
 let packKernargs (program: Program) (gx, gy, gz) (gpuVa: Argument -> uint64) =
     if min gx (min gy gz) <= 0 then invalidArg "groups" "expected positive workgroup counts"
@@ -99,7 +109,8 @@ module private LLVM =
             if msg <> 0n then LLVMDisposeMessage msg; msg <- 0n
         let mutable target = 0n
         LLVMGetTargetFromTriple(triple, &target, &msg) |> check
-        let machine = LLVMCreateTargetMachine(target, triple, cpu, "+wavefrontsize32,-wavefrontsize64", 2, 0, 0)
+        let features = if waveSize cpu = 32 then "+wavefrontsize32,-wavefrontsize64" else "+wavefrontsize64"
+        let machine = LLVMCreateTargetMachine(target, triple, targetName cpu, features, 2, 0, 0)
         if machine = 0n then reject "cannot create AMDGPU target machine"
         let context = LLVMContextCreate()
         let mutable program = 0n
@@ -153,9 +164,10 @@ let private unpack target size (args: Argument[]) (elf: nativeint) =
     if kd = 0 || code.Length = 0 then reject "missing AMDHSA code or kernel descriptor"
     if u32 (kd+4) <> 0u then reject "kernel requires private scratch memory"
     let props = u16 (kd+56)
-    // Wave32 + kernarg pointer, optionally preceded by the four reserved
-    // private-segment SGPRs. No scratch allocation or other AQL state.
-    if (props <> 0x408us && props <> 0x409us) || u16 (kd+58) <> 0us then
+    // Kernarg pointer, optionally preceded by four private-segment SGPRs.
+    // Require the exact wave mode; no scratch allocation or other AQL state.
+    let expected = if waveSize target = 32 then 0x408us else 0x8us
+    if (props &&& 0xfffeus) <> expected || u16 (kd+58) <> 0us then
         reject "unsupported AMDHSA user register layout"
     let kernargSize = int (u32 (kd+8))
     if kernargSize < args.Length * 8 + 12 then reject "invalid AMDHSA kernarg size"
@@ -290,7 +302,8 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
             | UnOp.Abs, I32 -> intrinsic "abs.i32" "i32" "i32, i1" $"i32 {x}, i1 false"
             | UnOp.Abs, U32 -> x
             | UnOp.Abs, F32 -> math "fabs" x
-            | (UnOp.Sqrt | UnOp.Floor | UnOp.Ceil | UnOp.Trunc), F32 -> math (Print.unOp op) x
+            | (UnOp.Sqrt | UnOp.Floor | UnOp.Ceil | UnOp.Trunc | UnOp.Exp2 | UnOp.Log2), F32 -> math (Print.unOp op) x
+            | UnOp.Round, F32 -> math "roundeven" x
             | UnOp.Rcp, F32 -> emit $"fdiv float 1.0, {x}"
             | UnOp.Rsqrt, F32 ->
                 let root = math "sqrt" x
@@ -503,7 +516,7 @@ let compile (processor: Processor) (k: Kernel) : Result<Program, string> =
             if duplicate then Error "duplicate kernarg binding"
             else
                 try
-                    lower k size args |> LLVM.emit (targetName processor) (unpack processor size args) |> Ok
+                    lower k size args |> LLVM.emit processor (unpack processor size args) |> Ok
                 with
                 | CompilerError e -> Error e
                 | :? DllNotFoundException as e -> Error e.Message

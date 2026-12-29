@@ -1,0 +1,458 @@
+module Gpu.D3D9Reader
+
+open System
+open System.Collections.Generic
+open Gpu.Ir
+open Gpu.DxbcFormat
+open Gpu.DxbcAlu
+open Gpu.D3D9Format
+open Gpu.D3D9Alu
+
+// Bindings in set 0. Pixel textures and samplers use the DXBC reader's windows;
+// the float constant file is one packed float4 array per stage. Vertex samplers
+// have their own windows, because vertex s0 and pixel s0 are independent.
+let textureBinding sampler = 8 + sampler
+let samplerBinding sampler = 136 + sampler
+let vertexConstantBinding = 152
+let pixelConstantBinding = 153
+let vertexTextureBinding sampler = 24 + sampler
+let vertexSamplerBinding sampler = 154 + sampler
+
+// Slots connecting vertex outputs to pixel inputs. Vertex shader inputs use
+// the v# number and pixel shader outputs the oC# number instead.
+let texcoordSlot index = index
+let colorSlot index = 8 + index
+
+let private positionSlot = -1
+let private depthSlot = -2
+let private float4 = Vec(F32,4)
+
+let private usageNames =
+    [|"POSITION";"BLENDWEIGHT";"BLENDINDICES";"NORMAL";"PSIZE";"TEXCOORD";"TANGENT"
+      "BINORMAL";"TESSFACTOR";"POSITIONT";"COLOR";"FOG";"DEPTH";"SAMPLE"|]
+
+let private varyingSlot usage index =
+    match usage with
+    | 5 when index < 8 -> texcoordSlot index
+    | 10 when index < 2 -> colorSlot index
+    | _ -> reject "unsupported varying semantic (expected TEXCOORD0-7 or COLOR0-1)"
+
+let private varyingName slot = if slot < 8 then "TEXCOORD" + string slot else "COLOR" + string (slot-8)
+
+// None means the edge is unreachable. A register component is readable after a
+// join only if every edge that can reach it has written the component.
+let private join (a:Set<int> option) (b:Set<int> option) =
+    match a,b with
+    | Some x,Some y -> Some (Set.intersect x y)
+    | None,x | x,None -> x
+
+let private lower (bytes:byte[]) : Kernel =
+    check (not (isNull bytes) && bytes.Length >= 8 && bytes.Length%4 = 0) "truncated or misaligned shader"
+    let pixel,major =
+        match word bytes 0 with
+        | 0xfffe0200u -> false,2
+        | 0xfffe0300u -> false,3
+        | 0xffff0200u -> true,2
+        | 0xffff0300u -> true,3
+        | _ -> reject "expected vs_2_0, ps_2_0, vs_3_0 or ps_3_0"
+    let sm3 = (major = 3)
+    let cursor = Cursor(bytes,pixel,major)
+    let e = Emitter()
+    let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
+    let floats,ints,bools = Dictionary<int,float32[]>(),Dictionary<int,int[]>(),Dictionary<int,bool>()
+    let samplers,inputSlots,outputSlots = HashSet<int>(),HashSet<int>(),HashSet<int>()
+    let vertexSemantics,declared = HashSet<struct(int*int)>(),HashSet<struct(Reg*int)>()
+    /// Output register to its slot and the components which have to be written.
+    let outputs = Dictionary<struct(Reg*int),struct(int*int)>()
+    let written = HashSet<struct(Reg*int*int)>()
+    let mutable usesConstants = false
+    let mutable executing = false
+
+    // Straight-line code and immutable inputs stay in SSA. The first branch or
+    // loop spills the written components to function locals, allocated up front.
+    let registers = Dictionary<struct(Reg*int*int),Value>()
+    let locals = Dictionary<struct(Reg*int*int),int>()
+    let prologue = ResizeArray<Instr>()
+    let mutable promoted = false
+    let mutable defined : Set<int> option = Some Set.empty
+    let readOnly file = (file = Reg.Input || file = Reg.Texture || file = Reg.Misc)
+    let store key (x:Value) =
+        let id =
+            match locals.TryGetValue key with
+            | true,id -> id
+            | _ ->
+                let id = e.Fresh()
+                locals.Add(key,id)
+                prologue.Add(Instr.AllocLocal(id,Scalar F32))
+                id
+        e.Add(Instr.StoreLocal(id,x.Id))
+        defined <- defined |> Option.map (Set.add id)
+    let promote () =
+        if not promoted then
+            promoted <- true
+            for KeyValue(key,x) in registers do
+                let struct(file,_,_) = key
+                if not (readOnly file) then store key x
+    let write (d:Dest) lane (x:Value) =
+        let key = struct(d.File,d.Index,lane)
+        written.Add key |> ignore
+        if promoted then store key x else registers[key] <- x
+    let get file index lane : Value =
+        let key = struct(file,index,lane)
+        if promoted && not (readOnly file) then
+            match locals.TryGetValue key with
+            | true,id when Set.contains id defined.Value -> e.Value(F32,fun v -> Instr.LoadLocal(v,Scalar F32,id))
+            | _ -> reject "register component not written on all paths"
+        else
+            match registers.TryGetValue key with
+            | true,x -> x
+            | _ -> reject "undeclared or unwritten register component"
+
+    // --- constants ---
+    let constantBinding = if pixel then pixelConstantBinding else vertexConstantBinding
+    let load (offset:Value) =
+        usesConstants <- true
+        e.Value(F32,fun v -> Instr.LoadUniformOffset(v,Scalar F32,0,constantBinding,offset.Id))
+    let mutable loopCounter : Value voption = ValueNone // aL
+    // Per relative operand: row validity, byte offset, and whether each DEF
+    // constant (which shadows the bound file) is selected. Shared by its lanes,
+    // but only within one instruction, so that the values dominate their uses.
+    let addresses = Dictionary<struct(int*struct(Reg*int)),struct(Value*Value*struct(Value*float32[]) list)>()
+    let relativeRow index (relative:struct(Reg*int)) =
+        let key = struct(index,relative)
+        match addresses.TryGetValue key with
+        | true,x -> x
+        | _ ->
+            let struct(file,lane) = relative
+            let register =
+                if file <> Reg.Loop then get file 0 lane else
+                match loopCounter with
+                | ValueSome x -> x
+                | ValueNone -> reject "aL used outside a loop"
+            // Test the range in floating point: NaN and huge addresses are then
+            // invalid too, and only an in-range row is ever converted.
+            let row = if index = 0 then register else e.Add(register,e.Float(float32 index))
+            let zero,count = e.Float 0f,e.Float 256f
+            let valid = e.Lt(e.Select(e.Ge(row,zero),row,count),count)
+            let safe = e.Convert(U32,UnOp.FToU,e.Select(valid,row,zero))
+            let offset = e.Mul(safe,e.Uint 16u)
+            let shadows = [for KeyValue(i,values) in floats -> struct(e.Eq(row,e.Float(float32 i)),values)]
+            let address = struct(valid,offset,shadows)
+            addresses.Add(key,address)
+            address
+    let constant (s:Source) channel =
+        match s.Relative with
+        | ValueNone ->
+            match floats.TryGetValue s.Index with
+            | true,values -> e.Float(values[channel])
+            | _ -> load (e.Uint(uint32 (16*s.Index + 4*channel)))
+        | ValueSome relative ->
+            let struct(valid,offset,shadows) = relativeRow s.Index relative
+            let data = load (if channel = 0 then offset else e.Add(offset,e.Uint(uint32 (4*channel))))
+            let mutable x = e.Select(valid,data,e.Float 0f)
+            for struct(hit,values) in shadows do x <- e.Select(hit,e.Float(values[channel]),x)
+            x
+    let read (s:Source) lane : Value =
+        let channel = s.Channel lane
+        let x =
+            match s.File with
+            | Reg.Temp | Reg.Input | Reg.Texture | Reg.Misc -> get s.File s.Index channel
+            | Reg.Const -> constant s channel
+            | _ -> reject "register file is not readable here"
+        let x = if s.Modifier = Modifier.Abs || s.Modifier = Modifier.AbsNeg then e.Un(UnOp.Abs,x) else x
+        if s.Modifier = Modifier.Neg || s.Modifier = Modifier.AbsNeg then e.Un(UnOp.Neg,x) else x
+
+    // --- destinations ---
+    let dest () : Dest =
+        let d = cursor.Dest()
+        let key = struct(d.File,d.Index)
+        let implicit slot required = outputs.TryAdd(key,struct(slot,required)) |> ignore
+        match d.File with
+        | Reg.Temp | Reg.Address -> ()
+        | Reg.RastOut when d.Index = 0 -> implicit positionSlot 15
+        | Reg.RastOut -> reject "oFog and oPts are not supported"
+        | Reg.AttrOut -> implicit (colorSlot d.Index) 0
+        | Reg.TexOut when not sm3 -> implicit (texcoordSlot d.Index) 0
+        | Reg.TexOut ->
+            match outputs.TryGetValue key with
+            | true,struct(_,mask) when d.Mask &&& mask = d.Mask -> ()
+            | _ -> reject "undeclared output component"
+        | Reg.ColorOut -> implicit d.Index 15
+        | Reg.DepthOut -> implicit depthSlot 1
+        | _ -> reject "register file is not writable"
+        d
+    let source () : Source = cursor.Source()
+    let alu = lowerAlu e pixel major source dest read write
+
+    let textureOf index = if pixel then textureBinding index else vertexTextureBinding index
+    let samplerOf index = if pixel then samplerBinding index else vertexSamplerBinding index
+
+    // --- declarations ---
+    let declareInput (d:Dest) slot name =
+        check (declared.Add(struct(d.File,d.Index)) && inputSlots.Add slot) "duplicate or packed input declaration"
+        inputs.Add { Index=slot; Ty=float4; Name=name }
+        let v = e.Value(F32,fun v -> Instr.LoadInput(v,float4,slot))
+        for i in lanes d.Mask do registers[struct(d.File,d.Index,i)] <- e.Extract(v.Id,i)
+    let declare () =
+        let token = cursor.Read()
+        let d = cursor.Dest()
+        check (token >= 0x80000000u && not d.Saturate) "invalid declaration"
+        if d.File = Reg.Sampler then
+            check (token = 0x90000000u && d.Mask = 15) "only 2D samplers are supported"
+            check (samplers.Add d.Index) "duplicate sampler declaration"
+            textures.Add { Binding=textureOf d.Index; Name="s" + string d.Index }
+        else
+            check (token &&& 0x7ff0ffe0u = 0u) "invalid declaration usage"
+            let usage,index = bits 0 31 token,bits 16 15 token
+            // Registers with a fixed meaning carry no usage.
+            let plain () = check (token = 0x80000000u) "unexpected usage in declaration"
+            match d.File with
+            | Reg.Input when not pixel ->
+                check (usage < usageNames.Length && usage <> 9 && usage <> 13) "unsupported vertex input usage"
+                check (vertexSemantics.Add(struct(usage,index))) "duplicate vertex input semantic"
+                declareInput d d.Index (usageNames[usage] + string index)
+            | Reg.Input when sm3 ->
+                let slot = varyingSlot usage index
+                declareInput d slot (varyingName slot)
+            | Reg.Input | Reg.Texture ->
+                plain()
+                let slot = if d.File = Reg.Input then colorSlot d.Index else texcoordSlot d.Index
+                declareInput d slot (varyingName slot)
+            | Reg.TexOut when sm3 ->
+                let slot = if usage = 0 && index = 0 then positionSlot else varyingSlot usage index
+                check (slot <> positionSlot || d.Mask = 15) "position output requires four components"
+                check (outputSlots.Add slot && outputs.TryAdd(struct(d.File,d.Index),struct(slot,d.Mask))) "duplicate or packed output declaration"
+            | Reg.Misc ->
+                plain()
+                check (declared.Add(struct(d.File,d.Index))) "duplicate declaration"
+                if d.Index = 0 then
+                    // vPos is the integer pixel position, without the half-pixel center.
+                    check (d.Mask &&& 12 = 0) "vPos has only x and y"
+                    let position = e.Value(F32,fun v -> Instr.LoadBuiltin(v,float4,Builtin.FragCoord))
+                    for i in lanes d.Mask do
+                        registers[struct(d.File,0,i)] <- e.Un(UnOp.Floor,e.Extract(position.Id,i))
+                else
+                    let front = e.Value(Bool,fun v -> Instr.LoadBuiltin(v,Scalar Bool,Builtin.FrontFacing))
+                    let face = e.Select(front,e.Float(1f),e.Float(-1f))
+                    for i in 0..3 do registers[struct(d.File,1,i)] <- face
+            | _ -> reject "invalid register in declaration"
+    let define opcode =
+        let d = cursor.Dest()
+        let file =
+            match opcode with
+            | 81 -> Reg.Const
+            | 48 -> Reg.ConstInt
+            | _ -> Reg.ConstBool
+        check (d.File = file && d.Mask = 15 && not d.Saturate) "invalid constant definition"
+        let added =
+            match opcode with
+            | 81 -> floats.TryAdd(d.Index,Array.init 4 (fun _ -> BitConverter.UInt32BitsToSingle(cursor.Read())))
+            | 48 -> ints.TryAdd(d.Index,Array.init 4 (fun _ -> int (cursor.Read())))
+            | _ ->
+                let value = cursor.Read()
+                check (value <= 1u) "invalid boolean constant"
+                bools.TryAdd(d.Index,(value = 1u))
+        check added "duplicate constant definition"
+
+    // --- textures ---
+    let sample opcode control =
+        check (control = 0 || (control = 1 && opcode = 66)) "texture LOD bias is not expressible in the IR"
+        let d = dest()
+        check (d.File <> Reg.Address) "invalid texture destination"
+        let coord,sampler = source(),source()
+        check (sampler.File = Reg.Sampler && sampler.Modifier = Modifier.Plain && samplers.Contains sampler.Index) "expected declared sampler"
+        let x,y = read coord 0,read coord 1
+        let uv =
+            if control = 0 then e.Compose [x;y] else
+            let w = read coord 3
+            e.Compose [e.Bin(BinOp.Div,x,w);e.Bin(BinOp.Div,y,w)]
+        let texture,state = textureOf sampler.Index,samplerOf sampler.Index
+        let texel =
+            if opcode = 66 then e.Value(F32,fun v -> Instr.SampleTextureWithSampler(v,float4,texture,state,uv.Id))
+            else
+                let lod = read coord 3
+                e.Value(F32,fun v -> Instr.SampleTextureLodWithSampler(v,float4,texture,state,uv.Id,lod.Id))
+        assign e write d (fun i -> e.Extract(texel.Id,sampler.Channel i))
+
+    // A killed pixel keeps running so that its quad can still take derivatives
+    // (including those of texld). IR Discard ends the invocation, so postpone it.
+    let mutable killed : int voption = ValueNone
+    let texkill () =
+        let d = cursor.Dest()
+        check ((d.File = Reg.Temp || readOnly d.File) && not d.Saturate) "invalid texkill operand"
+        let zero = e.Float 0f
+        let kill =
+            lanes d.Mask
+            |> List.map (fun i -> e.Lt(get d.File d.Index i,zero))
+            |> List.reduce (fun a b -> e.Bin(BinOp.Or,a,b))
+        let slot =
+            match killed with
+            | ValueSome slot -> slot
+            | ValueNone ->
+                let slot,no = e.Fresh(),e.Fresh()
+                prologue.Add(Instr.AllocLocal(slot,Scalar Bool))
+                prologue.Add(Instr.Const(no,Scalar Bool,CBool false))
+                prologue.Add(Instr.StoreLocal(slot,no))
+                killed <- ValueSome slot
+                slot
+        let body,() = e.Capture(fun () -> e.Add(Instr.StoreLocal(slot,(e.Bool true).Id)))
+        e.Add(Instr.If(kill.Id,body,{ Instrs=[] }))
+
+    // --- control flow ---
+    let empty : Block = { Instrs=[] }
+    let compare control =
+        let a,b = source(),source()
+        let x,y = scalar read a,scalar read b
+        match control with
+        | 1 -> e.Lt(y,x)
+        | 2 -> e.Eq(x,y)
+        | 3 -> e.Ge(x,y)
+        | 4 -> e.Lt(x,y)
+        | 5 -> e.Bin(BinOp.Ne,x,y)
+        | 6 -> e.Ge(y,x)
+        | _ -> reject "invalid comparison"
+    let boolean () =
+        let s = source()
+        check (s.File = Reg.ConstBool) "expected boolean constant"
+        match bools.TryGetValue s.Index with
+        | true,value -> e.Bool(value <> (s.Modifier = Modifier.Not))
+        | _ -> reject "boolean constant without DEFB"
+    let mutable instructions = 0
+    // Parse nested regions in one pass, returning the opcode which closed the
+    // region. Each loop owns a join of its break edges.
+    let rec block depth loops (exits:Set<int> option ref option) : int =
+        check (depth <= 64) "control flow nesting limit exceeded"
+        let mutable stop = -1
+        while stop < 0 do
+            let token = cursor.Opcode()
+            instructions <- instructions+1
+            check (instructions <= 32768) "too many instructions"
+            addresses.Clear()
+            let opcode,control = bits 0 0xffff token,bits 16 255 token
+            if opcode = EndOpcode then stop <- EndOpcode else
+            check (control = 0 || opcode = 41 || opcode = 45 || opcode = 66) "unsupported instruction controls"
+            let declaration = (opcode = 31 || opcode = 47 || opcode = 48 || opcode = 81)
+            check (not declaration || not executing) "declaration after executable instructions"
+            if not declaration then executing <- true
+            match opcode with
+            | 29 | 39 | 42 | 43 -> stop <- opcode
+            | _ when defined.IsNone -> reject "instruction after unconditional break"
+            | 0 -> ()
+            | 31 -> declare()
+            | 47 | 48 | 81 -> define opcode
+            | 40 when sm3 || not pixel -> conditional depth loops exits (boolean())
+            | 41 when sm3 -> conditional depth loops exits (compare control)
+            | 27 | 38 when sm3 || not pixel -> repeat depth loops opcode
+            | 44 when sm3 ->
+                leave exits
+                defined <- None
+            | 45 when sm3 ->
+                let condition = compare control
+                let body,() = e.Capture(fun () -> leave exits)
+                e.Add(Instr.If(condition.Id,body,empty))
+            | 65 when pixel -> texkill()
+            | 66 when pixel -> sample opcode control
+            | 95 when sm3 -> sample opcode control
+            | _ -> alu opcode
+            cursor.Done()
+        stop
+    and leave exits =
+        match exits with
+        | None -> reject "break outside loop"
+        | Some breaks ->
+            breaks.Value <- join breaks.Value defined
+            e.Add Instr.Break
+    and conditional depth loops exits (condition:Value) =
+        promote()
+        let entry = defined
+        let yes,marker = e.Capture(fun () -> block (depth+1) loops exits)
+        let afterYes = defined
+        defined <- entry
+        let no,last =
+            if marker = 42 then e.Capture(fun () -> block (depth+1) loops exits)
+            else empty,marker
+        check (last = 43) "expected endif"
+        defined <- join afterYes defined
+        e.Add(Instr.If(condition.Id,yes,no))
+    // REP and LOOP counts are DEFI literals, so every loop is finite. Emit an
+    // IR loop instead of unrolling, which would multiply nested bodies.
+    and repeat depth loops opcode =
+        check (loops < (if sm3 then 4 else 1)) "loop nesting limit exceeded"
+        let indexed = (opcode = 27)
+        if indexed then
+            let register = source()
+            check (register.File = Reg.Loop && register.Modifier = Modifier.Plain) "expected aL"
+        let s = source()
+        check (s.File = Reg.ConstInt && s.Modifier = Modifier.Plain && s.Swizzle = 0xe4) "expected integer constant"
+        let values =
+            match ints.TryGetValue s.Index with
+            | true,values -> values
+            | _ -> reject "integer constant without DEFI"
+        let count,first,step = values[0],values[1],values[2]
+        check (count >= 0 && count <= 255) "invalid loop count"
+        check (not indexed || (first >= 0 && first <= 255 && step >= -128 && step <= 127)) "invalid loop start or step"
+        promote()
+        let slot = e.Fresh()
+        prologue.Add(Instr.AllocLocal(slot,Scalar U32))
+        e.Add(Instr.StoreLocal(slot,(e.Uint 0u).Id))
+        let entry,outer = defined,loopCounter
+        let breaks : Set<int> option ref = ref None
+        let body,marker =
+            e.Capture(fun () ->
+                let i = e.Value(U32,fun v -> Instr.LoadLocal(v,Scalar U32,slot))
+                let finished = e.Ge(i,e.Uint(uint32 count))
+                e.Add(Instr.If(finished.Id,{ Instrs=[Instr.Break] },empty))
+                e.Add(Instr.StoreLocal(slot,e.Add(i,e.Uint 1u).Id))
+                if indexed then
+                    let offset = e.Mul(e.Convert(F32,UnOp.UToF,i),e.Float(float32 step))
+                    loopCounter <- ValueSome(e.Add(e.Float(float32 first),offset))
+                block (depth+1) (loops+1) (Some breaks))
+        loopCounter <- outer
+        check (marker = (if indexed then 29 else 39)) "expected end of loop"
+        // The count is static: a nonzero one completes the body or breaks.
+        defined <- if count = 0 then entry else join breaks.Value defined
+        e.Add(Instr.Loop body)
+
+    check (block 0 0 None = EndOpcode) "unexpected control flow delimiter"
+
+    // --- outputs ---
+    match killed with
+    | ValueSome slot ->
+        let dead = e.Value(Bool,fun v -> Instr.LoadLocal(v,Scalar Bool,slot))
+        e.Add(Instr.If(dead.Id,{ Instrs=[Instr.Discard] },empty))
+    | ValueNone -> ()
+    if pixel then check (outputs.Count > 0) "pixel shader writes no output"
+    else check (outputs.Values |> Seq.exists (fun (struct(slot,_)) -> slot = positionSlot)) "missing vertex position"
+    let ordered =
+        [for KeyValue(struct(file,index),struct(slot,required)) in outputs -> struct(slot,required,file,index)]
+        |> List.sortBy (fun (struct(slot,_,_,_)) -> slot)
+    for struct(slot,required,file,index) in ordered do
+        // Varyings are always float4. Components the shader never mentions
+        // (oT0.xy, dcl_texcoord o1.xy) become (0,0,0,1); ones written on only
+        // some paths are rejected by get.
+        let channel i =
+            if required &&& (1 <<< i) <> 0 || written.Contains(struct(file,index,i)) then
+                let x = get file index i
+                if file = Reg.AttrOut then e.Saturate x else x // vs_2_0 colors are clamped
+            else e.Float(if i = 3 then 1f else 0f)
+        if slot = depthSlot then e.Add(Instr.StoreBuiltin(Builtin.FragDepth,(channel 0).Id))
+        else
+            let v = e.Compose [for i in 0..3 -> channel i]
+            if slot = positionSlot then e.Add(Instr.StoreBuiltin(Builtin.Position,v.Id))
+            else
+                results.Add { Index=slot; Ty=float4; Name=(if pixel then "COLOR" + string slot else varyingName slot) }
+                e.Add(Instr.StoreOutput(slot,v.Id))
+
+    let uniforms : UniformDecl list =
+        if usesConstants then [{ Set=0; Binding=constantBinding; Ty=float4; Name="c" }] else []
+    { Name="main"; Stage=(if pixel then Fragment else Vertex); Inputs=List.ofSeq inputs; Outputs=List.ofSeq results
+      Uniforms=uniforms; Buffers=[]; Textures=List.ofSeq textures
+      Body={ Instrs=List.ofSeq prologue @ e.Body }; NextId=e.NextId; SharedBytes=0 }
+
+/// Decode raw little-endian vs_2_0, ps_2_0, vs_3_0 or ps_3_0 tokens directly to
+/// IR. Unsupported or malformed instructions fail the entire translation.
+let decodeBytes (bytes:byte[]) : Result<Kernel,string> =
+    try
+        let kernel = lower bytes
+        Validate.kernel kernel |> Result.map (fun () -> kernel)
+    with InvalidShader reason -> Error ("D3D9: " + reason)

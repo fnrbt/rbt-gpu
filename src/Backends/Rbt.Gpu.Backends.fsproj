@@ -16,14 +16,21 @@
     <Compile Include="IntelEmu.fs" />
     <Compile Include="AmdBackend.fs" />
     <Compile Include="Rdna.fs" />
+    <Compile Include="AmdTile.fs" />
     <Compile Include="Nvidia.fs" />
     <Compile Include="SpirV.fs" />
     <Compile Include="Mobile.fs" />
     <Compile Include="Virgl.fs" />
     <Compile Include="VirglDevice.fs" />
+    <Compile Include="VirglGpu1.fs" />
     <Compile Include="IntelBackend.fs" />
     <Compile Include="ComputeRaster.fs" />
+    <Compile Include="ShaderRaster.fs" />
+    <Compile Include="HardwareRender.fs" />
     <Compile Include="HardwareDevices.fs" />
+    <Compile Include="IntelTransport.fs" />
+    <Compile Include="AmdLaunch.fs" />
+    <Compile Include="AmdTransport.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />

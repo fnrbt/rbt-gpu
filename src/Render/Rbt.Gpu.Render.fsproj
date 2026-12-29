@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Rbt.Gpu.Render</RootNamespace>
+    <PackageId>Rbt.Gpu.Render</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Portable Render command protocol: bounded binary codec, IGpuDevice client, provider, and transports.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Portable.fs" />
+    <Compile Include="Protocol.fs" />
+    <Compile Include="Codec.fs" />
+    <Compile Include="Client.fs" />
+    <Compile Include="Provider.fs" />
+    <Compile Include="Service.fs" />
+    <Compile Include="Transport.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+  </ItemGroup>
+</Project>

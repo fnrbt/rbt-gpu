@@ -24,6 +24,8 @@
 #load "../src/Backends/AmdBackend.fs"
 #load "../src/Backends/Rdna.fs"
 #load "../src/Backends/Nvidia.fs"
+#load "../src/Backends/ShaderRaster.fs"
+#load "../src/Backends/HardwareRender.fs"
 #load "../src/Backends/HardwareDevices.fs"
 open Rbt.Gpu.Hardware
 #else

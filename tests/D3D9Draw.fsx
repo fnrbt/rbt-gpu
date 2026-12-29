@@ -1,0 +1,97 @@
+// Shared by the D3D9 device tests. The including script must first reference
+// (or load) Rbt.Gpu.Core and load D3D9Fixtures.fsx.
+open System
+open Rbt.Gpu.Device
+
+let private unwrap label = function Ok value -> value | Error message -> failwithf "%s: %s" label message
+
+// Set 0 bindings of the pixel shaders' s0 texture, s0 sampler and packed float constants.
+let private textureBinding = 8u
+let private samplerBinding = 136u
+let private constantBinding = 153u
+
+let private size = 16
+
+/// Draw a textured, tinted full-screen quad with each VS/PS pair and check every pixel.
+/// The caller owns dev.
+let run (decode: byte[] -> Result<Gpu.Ir.Kernel, string>) (dev: IGpuDevice) =
+    let texture format usage width height =
+        let tex = dev.CreateTexture { Label="d3d9"; Width=width; Height=height; DepthOrArrayLayers=1u; MipLevelCount=1u
+                                      Dimension=TextureDimension.D2; Format=format; Usage=usage }
+        tex, dev.CreateTextureView(tex, { Format=Option.None; BaseMipLevel=0u; MipLevelCount=1u; BaseArrayLayer=0u; ArrayLayerCount=1u })
+    let buffer usage (values: float32[]) =
+        let bytes = Array.zeroCreate<byte> (values.Length*4)
+        Buffer.BlockCopy(values,0,bytes,0,bytes.Length)
+        let buf = dev.CreateBuffer { Label="d3d9"; Size=uint64 bytes.Length; Usage=usage ||| BufferUsage.CopyDst }
+        dev.WriteBuffer(buf,0UL,bytes)
+        buf
+
+    // Every channel differs between texels and in the tint, so swapped
+    // components, a missing sample and a missing multiply all change the result.
+    let texels = [|[|255uy;64uy;128uy;255uy|]; [|0uy;255uy;192uy;128uy|]|]
+    let tint = [|0.5f;1.f;0.25f;0.75f|]
+    let expected = texels |> Array.map (Array.map2 (fun (scale: float32) (texel: byte) -> float32 texel*scale) tint)
+
+    let source, sourceView = texture RGBA8Unorm (TextureUsage.TextureBinding ||| TextureUsage.CopyDst) 2u 1u
+    dev.WriteTexture(source,Array.concat texels,8u,2u,1u)
+    let sampler = dev.CreateSampler { AddressModeU=AddressMode.ClampToEdge; AddressModeV=AddressMode.ClampToEdge; AddressModeW=AddressMode.ClampToEdge
+                                      MinFilter=FilterMode.Nearest; MagFilter=FilterMode.Nearest; MipmapFilter=FilterMode.Nearest; MaxAnisotropy=1.f; Compare=Option.None }
+    let constants = buffer BufferUsage.Uniform tint
+    // float4 position (v0), float4 TEXCOORD0 (v1). The colors vary only along x,
+    // so the result does not depend on which way up the target is stored.
+    let corner x y = [|x; y; 0.5f; 1.f; (x+1.f)/2.f; (y+1.f)/2.f; 0.f; 1.f|]
+    let vertices =
+        [|-1.f,-1.f; 1.f,-1.f; 1.f,1.f; -1.f,-1.f; 1.f,1.f; -1.f,1.f|]
+        |> Array.collect (fun (x,y) -> corner x y)
+        |> buffer BufferUsage.Vertex
+    let layout = dev.CreateBindGroupLayout { Label="d3d9"; Entries=[| for binding,ty in [textureBinding,SampledTexture; samplerBinding,Sampler; constantBinding,UniformBuffer] ->
+                                                                          { Binding=binding; Type=ty; Visibility=ShaderStage.Fragment } |] }
+    let group = dev.CreateBindGroup { Label="d3d9"; Layout=layout
+                                      Entries=[|{ Binding=textureBinding; Resource=TextureViewBinding sourceView }
+                                                { Binding=samplerBinding; Resource=SamplerBinding sampler }
+                                                { Binding=constantBinding; Resource=BufferBinding(constants,0UL,16UL) }|] }
+
+    let draw name vsBlob psBlob =
+        let shader stage blob =
+            let label = sprintf "%s %s" name stage
+            let kernel = decode blob |> unwrap (label + " decode")
+            dev.CreateShaderModule { Label=label; Source=IrKernel kernel } |> unwrap (label + " module")
+        let vs = shader "vertex" vsBlob
+        let ps = shader "pixel" psBlob
+        let pipeline =
+            dev.CreateRenderPipeline {
+                Label=name; VertexShader=vs; FragmentShader=Some ps; VertexEntryPoint="main"; FragmentEntryPoint="main"; BindGroupLayouts=[|layout|]
+                VertexBuffers=[|{ ArrayStride=32UL; StepMode=VertexStepMode.Vertex
+                                  Attributes=[|{ ShaderLocation=0u; Format=VertexFormat.Float32x4; Offset=0UL }
+                                               { ShaderLocation=1u; Format=VertexFormat.Float32x4; Offset=16UL }|] }|]
+                Targets=[|{ Format=RGBA8Unorm; WriteMask=ColorWriteMask.All; Blend=Option.None }|]
+                Primitive={ Topology=TriangleList; FrontFace=FrontFace.CCW; CullMode=CullMode.None }
+                DepthStencil=Option.None } |> unwrap (name + " pipeline")
+        // Fresh outputs, so one pair cannot pass on another's pixels.
+        let color, target = texture RGBA8Unorm (TextureUsage.RenderAttachment ||| TextureUsage.CopySrc) (uint32 size) (uint32 size)
+        let readback = dev.CreateBuffer { Label="d3d9 pixels"; Size=uint64 (size*size*4); Usage=BufferUsage.CopyDst }
+        let enc = dev.CreateCommandEncoder()
+        let pass = enc.BeginRenderPass {
+            Label=name; DepthStencilAttachment=Option.None
+            ColorAttachments=[|{ View=target; LoadOp=LoadOp.Clear; StoreOp=StoreOp.Store; ClearValue={ R=0.f; G=0.f; B=1.f; A=1.f } }|] }
+        pass.SetPipeline pipeline
+        pass.SetBindGroup(0u,group)
+        pass.SetVertexBuffer(0u,vertices,0UL)
+        pass.Draw(6u,1u,0u,0u)
+        pass.End()
+        enc.CopyTextureToBuffer(color,0u,0u,uint32 size,uint32 size,readback,0UL,uint32 (size*4))
+        let fence = dev.Submit [|enc.Finish()|]
+        if not (dev.WaitFence(fence,1000000000UL)) then failwithf "%s: fence timeout" name
+        let pixels = Array.zeroCreate<byte> (size*size*4)
+        dev.ReadBuffer(readback,0UL,pixels)
+        for y = 0 to size-1 do
+            for x = 0 to size-1 do
+                let want = expected.[if x < size/2 then 0 else 1]
+                let off = (size*y+x)*4
+                for c = 0 to 3 do
+                    if abs (float32 pixels.[off+c]-want.[c]) > 1.f then
+                        failwithf "%s at (%d,%d): expected %A, got %A" name x y want pixels.[off..off+3]
+        printfn "PASS: %s %s sampled texture times c0" dev.DeviceName name
+
+    draw "vs_2_0/ps_2_0" D3D9Fixtures.vs2 D3D9Fixtures.ps2
+    draw "vs_3_0/ps_3_0" D3D9Fixtures.vs3 D3D9Fixtures.ps3

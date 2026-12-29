@@ -598,6 +598,17 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     member _.Width = backW
     member _.Height = backH
 
+    /// The live default-framebuffer color texture, for sharing with other users of `Device`.
+    /// RGBA8Unorm, Width x Height, row 0 at the bottom of the GL image; its usage includes
+    /// CopySrc and TextureBinding.
+    ///
+    /// Borrowed: the context owns the texture and the caller must not destroy it. The handle
+    /// is valid until a Resize that changes the size, or until Dispose; fetch it again after
+    /// resizing. Call Finish first so deferred clears and draws are visible.
+    member _.ColorBackbuffer : GpuTexture =
+        if disposed then raise (ObjectDisposedException "Gles3Context")
+        backColor
+
     member _.Resize(w: int, h: int) =
         let nw, nh = max 1 w, max 1 h
         if nw <> backW || nh <> backH then

@@ -70,6 +70,7 @@ type Options = {
 let defaultOptions = { Simd = 16; MaxGrf = 0 }
 
 exception private BackendError of string
+exception private RegisterPressure
 let private fail msg : 'a = raise (BackendError msg)
 
 let private OP_ADD = Ops.idx "add"
@@ -195,7 +196,7 @@ type private Lowering(simd: int, gfx: int) =
                     let data = phys (s1.Nr + off) Ty.UD
                     l.Inst Ops.MOV es chanOff (vdst p (regs + off) Ty.UD) [data] |> ignore
                 vsrc p 0 Ty.UD, Operand(File = File.Arf, Nr = Arf.Null), desc + (uint32 dataRegs <<< 25), 0u
-            elif gfx < 1200 && s1.File = File.Grf && src0.Nr = s1.Nr then
+            elif s1.File = File.Grf && src0.Nr = s1.Nr then
                 let tmp = l.NewV (es / 8)
                 l.Inst Ops.MOV es chanOff (vdst tmp 0 Ty.UD) [ s1 ] |> ignore
                 src0, vsrc tmp 0 Ty.UD, desc, exDesc
@@ -221,18 +222,21 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
     let pow2 v = v > 0 && (v &&& (v - 1)) = 0
     if not (pow2 lx && pow2 ly && pow2 lz) then fail "local size must be powers of two"
     let log2 (v: int) = Numerics.BitOperations.Log2(uint32 v)
+    if lx > 1024 || ly > 1024 || lz > 1024 || lx * ly * lz > 1024 then
+        fail "at most 1024 work-items per group"
     if gfx <> 1200 then
-        if lx > 1024 || ly > 1024 || lz > 1024 || lx * ly * lz > 1024 then
-            fail "at most 1024 work-items per group"
         if k.SharedBytes <> 0 then fail "shared memory is not supported on this target"
         if not k.Textures.IsEmpty then fail "images are not supported on this target"
-        let seen = HashSet<int>()
-        for b in k.Buffers do
-            if b.Binding < 0 || b.Binding >= 253 || not (seen.Add b.Binding) then
-                fail "expected distinct buffer bindings in 0..252"
-            match b.ElementTy with
-            | Scalar _ | Vec (_, (2 | 3 | 4)) -> ()
-            | _ -> fail "invalid buffer element type"
+    let seen = HashSet<int>()
+    let reserve b =
+        if b < 0 || b >= 253 || not (seen.Add b) then
+            fail "expected distinct surface bindings in 0..252"
+    for b in k.Buffers do
+        reserve b.Binding
+        match b.ElementTy with
+        | Scalar _ | Vec (_, (2 | 3 | 4)) -> ()
+        | _ -> fail "invalid buffer element type"
+    for t in k.Textures do reserve t.Binding
     let l = Lowering(simd, gfx)
     let G, H, R = l.G, l.H, l.R
     let vals = Dictionary<ValueId, Val>()
@@ -865,7 +869,7 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
         for i in insts do rewrite assign (Dictionary()) i
         { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0 }
     | None ->
-        if not l.CanSpill then fail "register pressure requires unsupported scratch spills"
+        if not l.CanSpill then raise RegisterPressure
         // spilling: header in rHdr, temporaries below it
         let rHdr = top
         let tBase = top - tempCount
@@ -967,19 +971,24 @@ let private compileFor gfx (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
       Spills = ra.Spills
       Fills = ra.Fills }
 
-/// Buffer-only targets with a fixed SIMD16 ABI.
-let private compileSimd16 gfx (k: Kernel) : Result<Gen12Kernel, string> =
+/// Large fragment programs keep interpolants and attachment values live
+/// across the inner loop. Halve the GRF footprint before giving up. HPG
+/// uses a fixed SIMD16 hardware-generated local index payload.
+let private compileBufferKernel gfx (k: Kernel) : Result<Gen12Kernel, string> =
     try
         match Validate.kernel k with
         | Error e -> Error ("ir validation: " + e)
-        | Ok () -> Ok (compileFor gfx k 16 0)
+        | Ok () ->
+            try Ok (compileFor gfx k 16 0)
+            with RegisterPressure when gfx < 1200 -> Ok (compileFor gfx k 8 0)
     with
+    | RegisterPressure -> Error "register pressure requires unsupported scratch spills"
     | BackendError m | Gen9Encode.EncodingError m -> Error m
 
-let compileGen8Kernel k = compileSimd16 800 k
-let compileGen9Kernel k = compileSimd16 900 k
-let compileGen11Kernel k = compileSimd16 1100 k
-let compileXeHpgKernel k = compileSimd16 1255 k
+let compileGen8Kernel k = compileBufferKernel 800 k
+let compileGen9Kernel k = compileBufferKernel 900 k
+let compileGen11Kernel k = compileBufferKernel 1100 k
+let compileXeHpgKernel k = compileBufferKernel 1255 k
 
 /// Compile an IR compute kernel to Gen12 with options.
 let compileKernelWith (opts: Options) (k: Kernel) : Result<Gen12Kernel, string> =

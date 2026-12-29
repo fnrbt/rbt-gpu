@@ -70,23 +70,43 @@ let private compareDepth op a b =
     | Never -> false | Less -> a < b | Equal -> a = b | LessEqual -> a <= b
     | Greater -> a > b | NotEqual -> a <> b | GreaterEqual -> a >= b | Always -> true
 
-let private factor f (src:Vector4) (dst:Vector4) (constant:Vector4) =
+// `one` is full scale: 1 for float blending, 255 for UNORM8 blending.
+let private factor f (one:Vector4) (src:Vector4) (dst:Vector4) (constant:Vector4) =
     match f with
-    | Zero -> Vector4.Zero | One -> Vector4.One
-    | Src -> src | OneMinusSrc -> Vector4.One-src
-    | Dst -> dst | OneMinusDst -> Vector4.One-dst
-    | SrcAlpha -> Vector4(src.W) | OneMinusSrcAlpha -> Vector4(1f-src.W)
-    | DstAlpha -> Vector4(dst.W) | OneMinusDstAlpha -> Vector4(1f-dst.W)
-    | Constant -> constant | OneMinusConstant -> Vector4.One-constant
+    | Zero -> Vector4.Zero | One -> one
+    | Src -> src | OneMinusSrc -> one-src
+    | Dst -> dst | OneMinusDst -> one-dst
+    | SrcAlpha -> Vector4(src.W) | OneMinusSrcAlpha -> one-Vector4(src.W)
+    | DstAlpha -> Vector4(dst.W) | OneMinusDstAlpha -> one-Vector4(dst.W)
+    | Constant -> constant | OneMinusConstant -> one-constant
 
-let private blend (state:BlendComponent) src dst constant =
+// Fixed-point operands are integers in 0..255. Each product is rounded back to that range
+// before the add or subtract; Image.Write clamps the final result.
+let private blendComponent (state:BlendComponent) fixedPoint (src:Vector4) (dst:Vector4) (constant:Vector4) =
     match state.Operation with
     | BlendOperation.Min -> Vector4.Min(src,dst)
     | BlendOperation.Max -> Vector4.Max(src,dst)
     | op ->
-        let a = src * factor state.SrcFactor src dst constant
-        let b = dst * factor state.DstFactor src dst constant
-        if op = BlendOperation.Add then a+b elif op = Subtract then a-b else b-a
+        let one = if fixedPoint then Vector4(255f) else Vector4.One
+        let mutable a = src * factor state.SrcFactor one src dst constant
+        let mutable b = dst * factor state.DstFactor one src dst constant
+        if fixedPoint then
+            a <- Vector4.Round(a/255f)
+            b <- Vector4.Round(b/255f)
+        match op with
+        | BlendOperation.Add -> a+b
+        | BlendOperation.Subtract -> a-b
+        | _ -> b-a
+
+let private blend (state:BlendState) fixedPoint (src:Vector4) (dst:Vector4) (constant:Vector4) =
+    let mutable result = blendComponent state.Color fixedPoint src dst constant
+    if state.Alpha <> state.Color then
+        result.W <- (blendComponent state.Alpha fixedPoint src dst constant).W
+    result
+
+// Normalized targets clamp blend inputs to 0..1; NaN becomes 0.
+let private saturate (v:Vector4) = Vector4.MinNumber(Vector4.MaxNumber(v,Vector4.Zero),Vector4.One)
+let private toUnorm8 v = Vector4.Round(saturate v*255f)
 
 let private store (d:Draw) (target:Target) x y z (outputs:Vector4[]) =
     let pass =
@@ -110,13 +130,14 @@ let private store (d:Draw) (target:Target) x y z (outputs:Vector4[]) =
                 let t = target.Colors[o.Index]
                 let state = d.Pipeline.Desc.Targets[o.Index]
                 let src = outputs[o.Index]
-                let mutable result = src
-                match state.Blend with
-                | Option.None -> ()
-                | Some b ->
-                    let dst = t.Read(x,y)
-                    result <- blend b.Color src dst d.Blend
-                    result.W <- (blend b.Alpha src dst d.Blend).W
+                let result =
+                    match state.Blend with
+                    | Option.None -> src
+                    | Some b when unorm8 t.Format ->
+                        blend b true (toUnorm8 src) (t.ReadUnorm8(x,y)) (toUnorm8 d.Blend) * unorm8Scale
+                    | Some b when srgb t.Format ->
+                        blend b false (saturate src) (t.Read(x,y)) (saturate d.Blend)
+                    | Some b -> blend b false src (t.Read(x,y)) d.Blend
                 t.Write(x,y,result,state.WriteMask)
 
 [<Struct>]
@@ -149,7 +170,7 @@ let private vertex (d:Draw) (lanes:Lane[]) instance index =
                 let v =
                     if a.Format = Unorm8x4 then
                         let j = b.Start+int offset
-                        Vector4(float32 b.Bytes[j],float32 b.Bytes[j+1],float32 b.Bytes[j+2],float32 b.Bytes[j+3])/255f
+                        Vector4(float32 b.Bytes[j],float32 b.Bytes[j+1],float32 b.Bytes[j+2],float32 b.Bytes[j+3])*unorm8Scale
                     else b.Read(int offset,n)
                 lane.Inputs[int a.ShaderLocation] <- v
     run p.VS d.Bindings Unchecked.defaultof<Slice> lanes
@@ -171,29 +192,157 @@ let private project (vp:Viewport) v =
     Vector4(vp.X+(p.X*w+1f)*vp.W*0.5f,vp.Y+(p.Y*w+1f)*vp.H*0.5f,vp.Near+p.Z*w*(vp.Far-vp.Near),w)
 
 let private edge (a:Vector4) (b:Vector4) x y = (b.X-a.X)*(y-a.Y)-(b.Y-a.Y)*(x-a.X)
-let private inclusive (a:Vector4) (b:Vector4) = b.Y < a.Y || (b.Y = a.Y && b.X > a.X)
-let private inside e topLeft = e > 0f || (e = 0f && topLeft)
+
+let private shade (target:Target) (d:Draw) (lanes:Lane[]) x y =
+    run d.Pipeline.FS.Value d.Bindings Unchecked.defaultof<Slice> lanes
+    for i = 0 to lanes.Length-1 do
+        let l = lanes[i]
+        if not l.Helper then store d target (x+i%2) (y+i/2) l.Depth l.Outputs
+
+// Triangle edge in 24.8-style fixed point, relative to pixel centers. For a triangle of positive
+// area, inclusive edges are the top and left ones.
+[<Struct>]
+type private SnappedEdge =
+    { AX: int64; AY: int64; DX: int64; DY: int64; Inclusive: bool }
+    // Exact sign of DX*(y-AY)-DY*(x-AX). `narrow` promises every difference is below 2^31, so the
+    // products fit in int64. The largest viewports need 128-bit products.
+    member e.Side(narrow:bool,x:int64,y:int64) : int =
+        if narrow then (e.DX*(y-e.AY)).CompareTo(e.DY*(x-e.AX))
+        else Math.BigMul(e.DX,y-e.AY).CompareTo(Math.BigMul(e.DY,x-e.AX))
+    member e.Covers(narrow:bool,x:int64,y:int64) =
+        let side = e.Side(narrow,x,y)
+        side > 0 || (side = 0 && e.Inclusive)
+
+let private snappedEdge (ax:int64) (ay:int64) (bx:int64) (by:int64) : SnappedEdge =
+    { AX=ax; AY=ay; DX=bx-ax; DY=by-ay; Inclusive = (by < ay || (by = ay && bx > ax)) }
+
+// 1/256 pixel units, nearest even, with pixel centers at multiples of 256.
+let private snap (v:float32) = int64 (Math.Round((double v-0.5)*256.0))
+
+// Four components that are affine in the integer pixel index.
+[<Struct>]
+type private Plane = { Intercept: Vector4; StepX: Vector4; StepY: Vector4 }
+
+let private evaluate (p:Plane) (x:Vector4) (y:Vector4) =
+    Vector4.FusedMultiplyAdd(p.StepY,y,Vector4.FusedMultiplyAdd(p.StepX,x,p.Intercept))
+
+// Unsnapped position of vertex a, and the edge deltas a-b and c-a divided by the determinant.
+[<Struct>]
+type private PlaneSetup = { OriginX: float32; OriginY: float32; DX01: float32; DY01: float32; DX20: float32; DY20: float32 }
+
+let private determinant (a:Vector4) (b:Vector4) (c:Vector4) = (a.X-b.X)*(c.Y-a.Y)-(a.Y-b.Y)*(c.X-a.X)
+
+// Snapping can give area to a triangle whose unsnapped determinant has no finite reciprocal.
+// Its pixels must still be covered, so its planes are constant at vertex a.
+let private planeSetup (a:Vector4) (b:Vector4) (c:Vector4) : PlaneSetup =
+    let reciprocal = 1f/determinant a b c
+    let scale = if Single.IsFinite reciprocal then reciprocal else 0f
+    { OriginX=a.X-0.5f; OriginY=a.Y-0.5f
+      DX01=(a.X-b.X)*scale; DY01=(a.Y-b.Y)*scale
+      DX20=(c.X-a.X)*scale; DY20=(c.Y-a.Y)*scale }
+
+let private plane (s:PlaneSetup) (a:Vector4) (b:Vector4) (c:Vector4) : Plane =
+    let ab = a-b
+    let ca = c-a
+    let stepX = ab*s.DY20-ca*s.DY01
+    let stepY = ca*s.DX01-ab*s.DX20
+    { Intercept=a-(stepX*s.OriginX+stepY*s.OriginY); StepX=stepX; StepY=stepY }
+
+let private projectTriangle (vp:Viewport) (v:Vertex) =
+    let mutable p = project vp v
+    let halfW,halfH = vp.W*0.5f,vp.H*0.5f
+    p.X <- MathF.FusedMultiplyAdd(v.Pos.X*p.W,halfW,vp.X+halfW)
+    p.Y <- MathF.FusedMultiplyAdd(v.Pos.Y*p.W,halfH,vp.Y+halfH)
+    p
+
+let private drawable (p:Vector4) = p.W > 0f && Single.IsFinite p.W && Single.IsFinite p.X && Single.IsFinite p.Y
 
 // Pixel centers, positive-height viewport, Vulkan clip volume (-w..w, -w..w, 0..w).
-// Interpolate the reciprocal of w and z/w in screen space; other floats use perspective weights.
-let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a b c =
-    let pa,pb,pc = project d.Viewport a,project d.Viewport b,project d.Viewport c
-    let signedArea = edge pa pb pc.X pc.Y
-    let prim = d.Pipeline.Desc.Primitive
-    let front = count <> 3 || ((signedArea < 0f) = (prim.FrontFace = CCW))
-    let culled = count = 3 && (signedArea = 0f || (front && prim.CullMode = Front) || (not front && prim.CullMode = Back))
-    if not culled && pa.W > 0f && pb.W > 0f && pc.W > 0f then
-        let reverse = count = 3 && signedArea < 0f
-        let pb,pc,b,c = if reverse then pc,pb,c,b else pb,pc,b,c
-        let area = abs signedArea
-        let ab,bc,ca = inclusive pa pb,inclusive pb pc,inclusive pc pa
+// Coverage, facing and culling use snapped positions; interpolation uses unsnapped ones.
+// z/w, 1/w and varyings over w are affine in screen space. `planes` is scratch, by input index.
+let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Plane[]) (provoking:Vertex) (a:Vertex) (b:Vertex) (c:Vertex) =
+    let pa = projectTriangle d.Viewport a
+    let pb = projectTriangle d.Viewport b
+    let pc = projectTriangle d.Viewport c
+    if drawable pa && drawable pb && drawable pc then
+        let ax,ay = snap pa.X,snap pa.Y
+        let bx,by = snap pb.X,snap pb.Y
+        let cx,cy = snap pc.X,snap pc.Y
+        let left,right = min ax (min bx cx),max ax (max bx cx)
+        let top,bottom = min ay (min by cy),max ay (max by cy)
+        let narrow = max (right-left) (bottom-top) < (1L <<< 31)
+        let area = (snappedEdge ax ay bx by).Side(narrow,cx,cy)
+        let prim = d.Pipeline.Desc.Primitive
+        let front = (area < 0) = (prim.FrontFace = CCW)
+        let culled = area = 0 || (front && prim.CullMode = Front) || (not front && prim.CullMode = Back)
+        // Pixel indices whose centers lie in the snapped bounds; maxima are exclusive.
+        let minX = max d.Scissor.Left (int ((left+255L) >>> 8))
+        let minY = max d.Scissor.Top (int ((top+255L) >>> 8))
+        let maxX = min d.Scissor.Right (int (right >>> 8)+1)
+        let maxY = min d.Scissor.Bottom (int (bottom >>> 8)+1)
+        if not culled && minX < maxX && minY < maxY then
+            // Wind the edges for positive area.
+            let reverse = area < 0
+            let e0 = if reverse then snappedEdge ax ay cx cy else snappedEdge ax ay bx by
+            let e1 = if reverse then snappedEdge cx cy bx by else snappedEdge bx by cx cy
+            let e2 = if reverse then snappedEdge bx by ax ay else snappedEdge cx cy ax ay
+            // Planes use the opposite winding: a positive unsnapped determinant. Exchange the second
+            // and third vertices so the first (provoking) vertex stays the plane origin.
+            let swap = not (determinant pa pb pc > 0f)
+            let p1 = if swap then pc else pb
+            let p2 = if swap then pb else pc
+            let v1 = if swap then c else b
+            let v2 = if swap then b else c
+            let setup = planeSetup pa p1 p2
+            let position = plane setup pa p1 p2
+            match d.Pipeline.FS with
+            | Some f ->
+                for input in f.Kernel.Inputs do
+                    if kind input.Ty = F32 then
+                        let j = input.Index
+                        planes[j] <- plane setup (a.Vary[j]*pa.W) (v1.Vary[j]*p1.W) (v2.Vary[j]*p2.W)
+            | Option.None -> ()
+            let step = if lanes.Length = 4 then 2 else 1
+            for y in minY/step*step .. step .. maxY-1 do
+                for x in minX/step*step .. step .. maxX-1 do
+                    let mutable any = false
+                    for i = 0 to max 0 (lanes.Length-1) do
+                        let ix,iy = x+i%2,y+i/2
+                        let sx,sy = int64 ix <<< 8,int64 iy <<< 8
+                        // Test bounds first: `narrow` only holds for samples inside them.
+                        let active =
+                            ix >= minX && ix < maxX && iy >= minY && iy < maxY
+                            && e0.Covers(narrow,sx,sy) && e1.Covers(narrow,sx,sy) && e2.Covers(narrow,sx,sy)
+                        if lanes.Length > 0 then
+                            lanes[i].Helper <- not active
+                            any <- any || active
+                        if active || step = 2 then
+                            let px,py = Vector4(float32 ix),Vector4(float32 iy)
+                            let pos = evaluate position px py
+                            if lanes.Length = 0 then store d target ix iy pos.Z Array.empty
+                            else
+                                let lane = lanes[i]
+                                let w = 1f/pos.W
+                                lane.Position <- Vector4(float32 ix+0.5f,float32 iy+0.5f,pos.Z,pos.W)
+                                lane.Depth <- pos.Z
+                                lane.Front <- front
+                                for input in d.Pipeline.FS.Value.Kernel.Inputs do
+                                    let j = input.Index
+                                    lane.Inputs[j] <-
+                                        if kind input.Ty <> F32 then provoking.Vary[j]
+                                        else evaluate planes[j] px py*w
+                    if any then shade target d lanes x y
+
+// Points (count 1, a = b) and lines (count 2), using perspective weights.
+let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a b =
+    let pa,pb = project d.Viewport a,project d.Viewport b
+    if pa.W > 0f && pb.W > 0f then
         let dx,dy = pb.X-pa.X,pb.Y-pa.Y
         let length2 = dx*dx+dy*dy
-        let pad = if count = 3 then 0f else 0.5f
-        let minX = max d.Scissor.Left (int (floor (min pa.X (min pb.X pc.X)-pad)))
-        let minY = max d.Scissor.Top (int (floor (min pa.Y (min pb.Y pc.Y)-pad)))
-        let maxX = min d.Scissor.Right (int (ceil (max pa.X (max pb.X pc.X)+pad)))
-        let maxY = min d.Scissor.Bottom (int (ceil (max pa.Y (max pb.Y pc.Y)+pad)))
+        let minX = max d.Scissor.Left (int (floor (min pa.X pb.X-0.5f)))
+        let minY = max d.Scissor.Top (int (floor (min pa.Y pb.Y-0.5f)))
+        let maxX = min d.Scissor.Right (int (ceil (max pa.X pb.X+0.5f)))
+        let maxY = min d.Scissor.Bottom (int (ceil (max pa.Y pb.Y+0.5f)))
         let step = if lanes.Length = 4 then 2 else 1
         for y in minY/step*step .. step .. maxY-1 do
             for x in minX/step*step .. step .. maxX-1 do
@@ -201,19 +350,15 @@ let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a 
                 for i = 0 to max 0 (lanes.Length-1) do
                     let ix,iy = x+i%2,y+i/2
                     let fx,fy = float32 ix+0.5f,float32 iy+0.5f
-                    let struct(covered,u,v,w) =
-                        match count with
-                        | 1 -> struct(ix = int (floor pa.X) && iy = int (floor pa.Y),1f,0f,0f)
-                        | 2 ->
+                    let struct(covered,u,v) =
+                        if count = 1 then struct(ix = int (floor pa.X) && iy = int (floor pa.Y),1f,0f)
+                        else
                             let t = ((fx-pa.X)*dx+(fy-pa.Y)*dy)/length2
                             let cross = edge pa pb fx fy
                             let radius = sqrt length2*0.5f
-                            struct(t >= 0f && t < 1f && cross >= -radius && cross < radius,1f-t,t,0f)
-                        | _ ->
-                            let e0,e1,e2 = edge pb pc fx fy,edge pc pa fx fy,edge pa pb fx fy
-                            struct(inside e0 bc && inside e1 ca && inside e2 ab,e0/area,e1/area,e2/area)
+                            struct(t >= 0f && t < 1f && cross >= -radius && cross < radius,1f-t,t)
                     let active = covered && ix >= minX && ix < maxX && iy >= minY && iy < maxY
-                    let z = u*pa.Z+v*pb.Z+w*pc.Z
+                    let z = u*pa.Z+v*pb.Z
                     if lanes.Length = 0 then
                         if active then store d target ix iy z Array.empty
                     else
@@ -221,26 +366,22 @@ let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a 
                         lane.Helper <- not active
                         any <- any || active
                         if active || step = 2 then
-                            let l,m,n = u*pa.W,v*pb.W,w*pc.W
-                            let invW = l+m+n
+                            let l,m = u*pa.W,v*pb.W
+                            let invW = l+m
                             lane.Position <- Vector4(fx,fy,z,invW)
                             lane.Depth <- z
-                            lane.Front <- front
+                            lane.Front <- true
                             for input in d.Pipeline.FS.Value.Kernel.Inputs do
                                 let j = input.Index
                                 lane.Inputs[j] <-
                                     if kind input.Ty <> F32 then provoking.Vary[j]
-                                    else (a.Vary[j]*l+b.Vary[j]*m+c.Vary[j]*n)/invW
-                if any then
-                    run d.Pipeline.FS.Value d.Bindings Unchecked.defaultof<Slice> lanes
-                    for i = 0 to lanes.Length-1 do
-                        let l = lanes[i]
-                        if not l.Helper then store d target (x+i%2) (y+i/2) l.Depth l.Outputs
+                                    else (a.Vary[j]*l+b.Vary[j]*m)/invW
+                if any then shade target d lanes x y
 
 let draw target (d:Draw) =
     let vs = [|Lane d.Pipeline.VS|]
     let fs = match d.Pipeline.FS with Some f -> Array.init (if f.Quad then 4 else 1) (fun _ -> Lane f) | Option.None -> Array.empty
-    let render = rasterize target d fs
+    let planes = if fs.Length = 0 then Array.empty else Array.zeroCreate<Plane> fs[0].Inputs.Length
     let triangle a b c =
         let mutable polygon = [|a;b;c|]
         for plane = 0 to 5 do
@@ -249,11 +390,13 @@ let draw target (d:Draw) =
                 let mutable prev = Array.last polygon
                 for v in polygon do
                     let d0,d1 = distance prev plane,distance v plane
-                    if (d0 >= 0f) <> (d1 >= 0f) then clipped.Add(intersect prev v d0 d1)
+                    // Always from the inside vertex, so triangles sharing an edge get the same point.
+                    if d0 >= 0f && d1 < 0f then clipped.Add(intersect prev v d0 d1)
+                    elif d1 >= 0f && d0 < 0f then clipped.Add(intersect v prev d1 d0)
                     if d1 >= 0f then clipped.Add v
                     prev <- v
                 polygon <- clipped.ToArray()
-        for i = 2 to polygon.Length-1 do render a 3 polygon[0] polygon[i-1] polygon[i]
+        for i = 2 to polygon.Length-1 do rasterizeTriangle target d fs planes a polygon[0] polygon[i-1] polygon[i]
     let line a b =
         let mutable p,q = a,b
         let mutable valid = true
@@ -262,7 +405,7 @@ let draw target (d:Draw) =
             if da < 0f && db < 0f then valid <- false
             elif da < 0f then p <- intersect p q da db
             elif db < 0f then q <- intersect p q da db
-        if valid then render a 2 p q q
+        if valid then rasterize target d fs a 2 p q
     for instance = 0 to d.Instances-1 do
         let get i = vertex d vs (d.FirstInstance+uint32 instance) (d.First+uint32 i)
         match d.Pipeline.Desc.Primitive.Topology with
@@ -286,5 +429,5 @@ let draw target (d:Draw) =
                 let v = get i
                 let mutable valid = true
                 for plane = 0 to 5 do valid <- valid && distance v plane >= 0f
-                if valid then render v 1 v v v
+                if valid then rasterize target d fs v 1 v v
         | _ -> ()
