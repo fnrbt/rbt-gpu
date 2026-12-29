@@ -230,29 +230,58 @@ let vertexAttribute (w: Writer) (format: int) (offset: int) (location: int) : un
     u64 w (int64 offset)
     u32 w location
 
-/// Draw triangles of either winding into one BGRA8 target. Blending is premultiplied
-/// source over; without it, RGB is replaced and the target's alpha is kept.
-let endPipeline (w: Writer) (fragmentShader: int64) (blended: bool) : unit =
+// Blend factors.
+let private FactorZero = 0
+let private FactorOne = 1
+let private FactorOneMinusSrcAlpha = 5
+
+let private beginTarget (w: Writer) (fragmentShader: int64) : unit =
     u8 w 1
     u64 w fragmentShader
     mainName w
     u32 w 1 // One target
     u8 w 2 // BGRA8Unorm
-    if blended then
-        u8 w 1
-        for i = 1 to 2 do // Color, alpha
-            u8 w 1 // One
-            u8 w 5 // OneMinusSrcAlpha
-            u8 w 0 // Add
-        u32 w 15 // RGBA
-    else
-        u8 w 0
-        u32 w 7 // RGB
+
+let private endTarget (w: Writer) (mask: int) : unit =
+    u32 w mask
     u8 w 3 // TriangleList
     u8 w 0 // CCW
     u8 w 0 // No culling
     u8 w 0 // No depth
     noLabel w
+
+/// Add source * `source` to target * `target` in all four channels.
+let private endBlendedPipeline (w: Writer) (fragmentShader: int64) (source: int) (target: int) : unit =
+    beginTarget w fragmentShader
+    u8 w 1
+    for i = 1 to 2 do // Color, alpha
+        u8 w source
+        u8 w target
+        u8 w 0 // Add
+    endTarget w 15 // RGBA
+
+/// Draw triangles of either winding into one BGRA8 target. Blending is premultiplied
+/// source over; without it, RGB is replaced and the target's alpha is kept.
+let endPipeline (w: Writer) (fragmentShader: int64) (blended: bool) : unit =
+    if blended then endBlendedPipeline w fragmentShader FactorOne FactorOneMinusSrcAlpha
+    else
+        beginTarget w fragmentShader
+        u8 w 0
+        endTarget w 7 // RGB
+
+/// As endPipeline, but replace all four channels.
+let endReplacePipeline (w: Writer) (fragmentShader: int64) : unit =
+    beginTarget w fragmentShader
+    u8 w 0
+    endTarget w 15 // RGBA
+
+/// As endPipeline, but only scale the target by one minus the source's alpha.
+let endErasePipeline (w: Writer) (fragmentShader: int64) : unit =
+    endBlendedPipeline w fragmentShader FactorZero FactorOneMinusSrcAlpha
+
+/// As endPipeline, but add the source to the target.
+let endAddPipeline (w: Writer) (fragmentShader: int64) : unit =
+    endBlendedPipeline w fragmentShader FactorOne FactorOne
 
 let destroyPipeline (w: Writer) (id: int64) : unit = handleCommand w 0x0013 id
 
@@ -282,6 +311,10 @@ let beginRenderPass (w: Writer) (view: int64) (clear: bool) (argb: uint32) : uni
     noLabel w
 
 let endRenderPass (w: Writer) : unit = command w 0x0105
+
+/// Make earlier rendering to a texture visible to the shaders of later passes. Must be
+/// recorded in an encoder, outside its passes, before a pass that samples the texture.
+let prepareSampledTexture (w: Writer) (texture: int64) : unit = handleCommand w 0x0107 texture
 
 /// Copy from the top left of a texture into tightly packed rows at the start of a buffer.
 let copyTextureToBuffer (w: Writer) (texture: int64) (width: int) (height: int) (buffer: int64) : unit =
@@ -391,14 +424,21 @@ let constant (w: Writer) (value: int) (bits: int) : unit =
     u8 w 0 // f32
     u32 w bits
 
-/// The product of two vectors.
-let multiply (w: Writer) (value: int) (size: int) (a: int) (b: int) : unit =
+/// f32 for size 1, else a vector.
+let private floats (w: Writer) (size: int) : unit = if size = 1 then scalar w else vec w size
+
+let private binary (w: Writer) (op: int) (value: int) (size: int) (a: int) (b: int) : unit =
     u8 w 1
     u32 w value
-    vec w size
-    u8 w 2
+    floats w size
+    u8 w op
     u32 w a
     u32 w b
+
+// Componentwise, on two scalars (size 1) or two vectors.
+let add (w: Writer) (value: int) (size: int) (a: int) (b: int) : unit = binary w 0 value size a b
+let multiply (w: Writer) (value: int) (size: int) (a: int) (b: int) : unit = binary w 2 value size a b
+let divide (w: Writer) (value: int) (size: int) (a: int) (b: int) : unit = binary w 3 value size a b
 
 /// One component of a vector.
 let extract (w: Writer) (value: int) (vector: int) (index: int) : unit =
@@ -442,6 +482,73 @@ let sampleTexture (w: Writer) (value: int) (uv: int) : unit =
     vec w 4
     u32 w 0
     u32 w uv
+
+/// As sampleTexture, at an explicit mip level. Unlike that, it may be used in loops.
+let sampleTextureLod (w: Writer) (value: int) (uv: int) (lod: int) : unit =
+    u8 w 19
+    u32 w value
+    vec w 4
+    u32 w 0
+    u32 w uv
+    u32 w lod
+
+/// Whether scalar a > b, as a bool.
+let isGreater (w: Writer) (value: int) (a: int) (b: int) : unit =
+    u8 w 1
+    u32 w value
+    u8 w 0
+    u8 w 3 // bool
+    u8 w 15
+    u32 w a
+    u32 w b
+
+/// Round a scalar (size 1) or vector down.
+let roundDown (w: Writer) (value: int) (size: int) (x: int) : unit =
+    u8 w 2
+    u32 w value
+    floats w size
+    u8 w 6
+    u32 w x
+
+/// A vec2 of two scalars.
+let compose2 (w: Writer) (value: int) (x: int) (y: int) : unit =
+    u8 w 5
+    u32 w value
+    vec w 2
+    u32 w 2
+    u32 w x
+    u32 w y
+
+/// A variable. Its value id names the variable itself, for loadLocal and storeLocal.
+let allocLocal (w: Writer) (local: int) (size: int) : unit =
+    u8 w 7
+    u32 w local
+    floats w size
+
+let loadLocal (w: Writer) (value: int) (size: int) (local: int) : unit =
+    u8 w 8
+    u32 w value
+    floats w size
+    u32 w local
+
+let storeLocal (w: Writer) (local: int) (value: int) : unit =
+    u8 w 9
+    u32 w local
+    u32 w value
+
+/// Repeat the next `instructions` instructions. The whole loop counts as one
+/// instruction of the block around it, and so does breakIf.
+let beginLoop (w: Writer) (instructions: int) : unit =
+    u8 w 33
+    u32 w instructions
+
+/// Leave the loop if a bool holds.
+let breakIf (w: Writer) (condition: int) : unit =
+    u8 w 32
+    u32 w condition
+    u32 w 1 // Then: one instruction
+    u8 w 34 // Break
+    u32 w 0 // Else: none
 
 // --- reading kernel declarations -----------------------------------------------
 
