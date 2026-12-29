@@ -14,9 +14,10 @@ which the chosen texels make an exact integer, so no rounding tolerance is neede
 uniform.json changes a uniform between two draws. stencil.json marks the triangle in a
 D24S8 renderbuffer, then fills through it, so its image must equal triangle.json's.
 eight.json and mixed.json add up 1x1 textures from 8 fragment, or 8 fragment and 8 vertex,
-samplers into a color renderbuffer.
+samplers into a color renderbuffer. uniform-high.json is uniform.json's scene colored by
+element 255 of a 256-vec4 uniform array in each stage, multiplied through a varying.
 
-Regenerate all eight files from the repository root with:
+Regenerate all nine files from the repository root with:
     python3 -I -B tests/virgl-input/capture.py
 Needs Python 3 on little-endian Linux, Mesa EGL/GLES2 with virpipe and llvmpipe, and
 libvirglrenderer. Observed working with Mesa 25.2.8 and libvirglrenderer 1.0.0.
@@ -95,7 +96,9 @@ def composite(background, window):
 
 
 # Workloads beyond the plain triangle and window: (vertex bytes, texture count).
-WORKLOADS = {"uniform": (192, 0), "stencil": (96, 0), "eight": (96, 8), "mixed": (96, 16)}
+WORKLOADS = {"uniform": (192, 0), "stencil": (96, 0), "eight": (96, 8), "mixed": (96, 16),
+             "uniform-high": (192, 0)}
+HALVES = ("uniform", "uniform-high")  # These draw a red left half, then a green right half.
 SUMS = ("eight", "mixed")  # These add up 1x1 textures and draw to a renderbuffer.
 SAMPLERS = [f"{stage}{i}" for stage in ("fs", "vs") for i in range(8)]  # By texture unit.
 RED, GREEN = b"\xff\0\0\xff", b"\0\xff\0\xff"
@@ -121,6 +124,31 @@ def uniform_case():
                            (left, -1), (left + 1, 1), (left, 1))]
     return (positions(*halves), b"precision highp float; uniform highp vec4 tint; "
             b"void main(){gl_FragColor=tint;}", None, (), "uniform")
+
+
+# Using p.wwww, always 1, keeps v a real perspective-interpolated varying.
+HIGH_VERTEX_SHADER = (b"attribute vec4 p; uniform highp vec4 vertexParams[256]; "
+                      b"varying highp vec4 v; void main(){gl_Position=p+vertexParams[0];"
+                      b"v=vertexParams[255]*p.wwww;}")
+HIGH_FRAGMENT_SHADER = (b"precision highp float; uniform highp vec4 fragmentParams[256]; "
+                        b"varying highp vec4 v; void main(){"
+                        b"gl_FragColor=fragmentParams[0]+v*fragmentParams[255];}")
+# Per draw: first vertex, then element 255 of vertexParams and of fragmentParams. Their
+# products are red and green; the second draw is blue or yellow if either update is lost.
+HIGH_DRAWS = (0, (1, 0, 1, 1), (1, 1, 0, 1)), (6, (1, 1, 0, 1), (0, 1, 1, 1))
+
+
+def uniform_high_case():
+    """The uniform.json halves; render() sets both whole arrays before each."""
+    return uniform_case()[0], HIGH_FRAGMENT_SHADER, None, (), "uniform-high"
+
+
+def check_uniform_high(events):
+    """Require Mesa's own shaders to read element 255 in both stages and interpolate v."""
+    commands = b"".join(bytes.fromhex(event["data"]) for event in events if event["op"] == "submit")
+    reads = commands.count(b"CONST[255]")
+    require(reads >= 2, f"native shaders read CONST[255] {reads} times, expected at least 2")
+    require(b"PERSPECTIVE" in commands, "native shaders have no PERSPECTIVE input")
 
 
 def stencil_case():
@@ -160,7 +188,8 @@ def sum_case(workload, color):
 CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1),
          "window.json": window_case(False), "window-alt.json": window_case(True),
          "uniform.json": uniform_case(), "stencil.json": stencil_case(),
-         "eight.json": sum_case("eight", "246408ff"), "mixed.json": sum_case("mixed", "888810ff")}
+         "eight.json": sum_case("eight", "246408ff"), "mixed.json": sum_case("mixed", "888810ff"),
+         "uniform-high.json": uniform_high_case()}
 
 TIMEOUT = 60
 MAX_PAYLOAD = 64 << 10
@@ -486,6 +515,7 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
     status = integer()
     program = gl.glCreateProgram()
     vertex_shader = (sum_shaders(workload == "mixed")[0] if sums
+                     else HIGH_VERTEX_SHADER if workload == "uniform-high"
                      else SAMPLED_VERTEX_SHADER if textures else VERTEX_SHADER)
     for kind, source in ((0x8B31, vertex_shader), (0x8B30, fragment_shader)):
         shader = gl.glCreateShader(kind)
@@ -566,6 +596,15 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
         tint = uniform("tint")
         for first, color in ((0, RED), (6, GREEN)):
             gl.glUniform4f(tint, *(C.c_float(channel / 255) for channel in color))
+            gl.glDrawArrays(4, first, 6)  # TRIANGLES
+    elif workload == "uniform-high":
+        names = "vertexParams", "fragmentParams"
+        locations = [uniform(f"{name}[0]") for name in names]
+        for name in names:
+            uniform(f"{name}[255]")  # Must be active too.
+        for first, *values in HIGH_DRAWS:
+            for location, value in zip(locations, values):
+                gl.glUniform4fv(location, 256, (C.c_float * 1024)(*[0] * 1020, *value))
             gl.glDrawArrays(4, first, 6)  # TRIANGLES
     elif stencil:
         never, equal, keep, replace = 0x0200, 0x0202, 0x1E00, 0x1E01
@@ -677,10 +716,12 @@ def capture(vertices, fragment_shader, color, textures=(), workload=None):
             f"Mesa versions missing or different: {version} / {baseline_version}")
     require(rgba == host_rgba, "glReadPixels differs from the host target")
     require(rgba == baseline, "virgl differs from llvmpipe")
+    if workload == "uniform-high":
+        check_uniform_high(events)
     pixels = [rgba[i:i + 4] for i in range(0, len(rgba), 4)]
-    if textures or workload == "uniform":
+    if textures or workload in HALVES:
         image = (color * (WIDTH * HEIGHT) if workload in SUMS
-                 else (RED * 16 + GREEN * 16) * HEIGHT if workload == "uniform"
+                 else (RED * 16 + GREEN * 16) * HEIGHT if workload in HALVES
                  else composite(*textures))
         for i, pixel in enumerate(pixels):
             wanted = image[4 * i:4 * i + 4]
