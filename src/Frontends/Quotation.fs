@@ -289,13 +289,15 @@ module Compile =
     /// Input 0 is a vec4<f32> whose xy is the pixel position. Output 0 is the
     /// returned vec4<f32>, unmodified (the shader premultiplies).
     ///
-    /// `uniformSlot` picks a (set, binding) for a named float32 or vector
-    /// capture; None bakes its current value in. Raises UnsupportedQuotation.
-    let fragmentWith (uniformSlot: string -> (int * int) option) (expr: Expr) : Kernel =
+    /// Captures are baked in as constants. Given `captures`, each named float32
+    /// capture gets a constant of its own, recorded there by name with its SSA id
+    /// and bits, and captures of other types are rejected. Raises UnsupportedQuotation.
+    let private lowerFragment
+            (captures: System.Collections.Generic.Dictionary<string, struct (ValueId * int)> option)
+            (expr: Expr) : Kernel =
         let bld = Builder()
         let f32 = Scalar F32
         let consts = System.Collections.Generic.Dictionary<struct (ScalarTy * int), ValueId>()
-        let uniforms = System.Collections.Generic.Dictionary<int * int, UniformDecl * obj * Operand>()
 
         // The body has no control flow, so any earlier value can be reused.
         let constant sty bits c =
@@ -339,11 +341,24 @@ module Compile =
             let t = clamp (div (sub x e0) (sub e1 e0)) (num 0.0f) (num 1.0f)
             mul (mul t t) (sub (num 3.0f) (mul (num 2.0f) t))
         // Intel and RDNA have no Pow. Log2 of a non-positive value is undefined
-        // in SPIR-V, so keep its operand positive; pow(0, y > 0) is 0.
+        // in SPIR-V, so take it of |a|, or of 1 when a is 0. Matches F# ** for finite
+        // operands, except that a negative base with a fractional exponent gives 0, not NaN.
         let pow a b =
-            let positive = bin Bool BinOp.Gt a (num 0.0f)
-            let safe = select F32 positive a (num 1.0f)
-            select F32 positive (un F32 UnOp.Exp2 (mul b (un F32 UnOp.Log2 safe))) (num 0.0f)
+            let zero, one = num 0.0f, num 1.0f
+            let size = un F32 UnOp.Abs a
+            let isZero = bin Bool BinOp.Eq a zero
+            let safe = select F32 isZero one size
+            let magnitude = un F32 UnOp.Exp2 (mul b (un F32 UnOp.Log2 safe))
+            // A negative base keeps its sign for odd exponents.
+            let half = mul b (num 0.5f)
+            let odd = bin Bool BinOp.Ne half (floor half)
+            let signed = select F32 odd (un F32 UnOp.Neg magnitude) magnitude
+            let ofNegative = select F32 (bin Bool BinOp.Eq b (floor b)) signed zero
+            // 1/0 is infinity; an infinite constant would not survive textual backends.
+            let ofZero = select F32 (bin Bool BinOp.Lt b zero) (div one size) zero
+            let ofNonzero = select F32 (bin Bool BinOp.Lt a zero) ofNegative magnitude
+            let result = select F32 isZero ofZero ofNonzero
+            select F32 (bin Bool BinOp.Eq b zero) one result
 
         let literal (o: obj) (t: System.Type) =
             match vecWidth t with
@@ -358,29 +373,23 @@ module Compile =
                 | _ -> unsupported (sprintf "constant of type %s" t.Name)
 
         let capture (o: obj) (t: System.Type) name =
-            let ty =
-                match vecWidth t with
-                | Some n -> Some(Vec(F32, n))
-                | None -> if t = typeof<float32> then Some f32 else None
-            match ty, (if ty.IsSome then uniformSlot name else None) with
-            | Some ty, Some((set, binding) as slot) ->
-                match uniforms.TryGetValue slot with
-                | true, (decl, value, operand) ->
-                    // Shadowed captures can share a name but not a slot.
-                    if decl.Name <> name || decl.Ty <> ty || not (value.Equals o) then
-                        unsupported (sprintf "uniform slot (%d,%d) is shared by different captures" set binding)
-                    operand
+            match captures, o with
+            | None, _ -> literal o t
+            | Some seen, (:? float32 as x) ->
+                let bits = System.BitConverter.SingleToInt32Bits x
+                match seen.TryGetValue name with
+                | true, struct (id, previous) ->
+                    // Shadowed captures can share a name; a patch could not tell them apart.
+                    if previous <> bits then
+                        unsupported (sprintf "different captures are both named %s" name)
+                    Lanes(F32, [ id ])
                 | _ ->
+                    // Not entered in `consts`: equal literals and captures must stay separate.
                     let id = bld.Fresh()
-                    bld.Emit(Instr.LoadUniform(id, ty, set, binding))
-                    let lanes =
-                        match ty with
-                        | Vec(_, n) -> List.init n (extract id)
-                        | _ -> [ id ]
-                    let operand = Lanes(F32, lanes)
-                    uniforms.[slot] <- ({ Set = set; Binding = binding; Ty = ty; Name = name }, o, operand)
-                    operand
-            | _ -> literal o t
+                    bld.Emit(Instr.Const(id, f32, CF32 x))
+                    seen.[name] <- struct (id, bits)
+                    Lanes(F32, [ id ])
+            | Some _, _ -> unsupported (sprintf "template capture %s of type %s" name t.Name)
 
         let scalarF32 = function
             | Lanes(F32, [ x ]) -> x
@@ -545,20 +554,39 @@ module Compile =
           Stage    = Fragment
           Inputs   = [ { Index = 0; Ty = Vec(F32, 4); Name = "vPos" } ]
           Outputs  = [ { Index = 0; Ty = Vec(F32, 4); Name = "color" } ]
-          Uniforms =
-            [ for decl, _, _ in uniforms.Values -> decl ]
-            |> List.sortBy (fun u -> u.Set, u.Binding)
+          Uniforms = []
           Buffers  = []
           Textures = []
           SharedBytes = 0
           Body     = bld.Take()
           NextId   = bld.NextId }
 
-    /// `fragmentWith` with every capture baked in as a constant.
-    let fragment (expr: Expr) : Kernel = fragmentWith (fun _ -> None) expr
+    /// Lower a ShaderFill quotation, with every capture baked in as a constant.
+    let fragment (expr: Expr) : Kernel = lowerFragment None expr
 
     /// Canonical RGIR bytes for a ShaderFill quotation, or None when it uses
     /// something `fragment` does not support.
     let compile (expr: Expr) : byte[] option =
         try Some(Gpu.IrBinary.encode (fragment expr))
         with UnsupportedQuotation _ -> None
+
+    /// RGIR bytes for a ShaderFill quotation, plus the absolute offset of the
+    /// little-endian float32 holding each capture. The bytes are valid as they are,
+    /// with the current values baked in; overwriting an offset changes that capture.
+    ///
+    /// A capture used repeatedly has a single constant, so one patch updates every
+    /// use. One the shader never evaluates has no entry. Raises UnsupportedQuotation,
+    /// also for captures that are not float32 or that share a name but not a value.
+    let template (expr: Expr) : byte[] * (string * int) list =
+        let captures = System.Collections.Generic.Dictionary<string, struct (ValueId * int)>()
+        let bytes, floats = Gpu.IrBinary.encodeWithOffsets (lowerFragment (Some captures) expr)
+        let patches =
+            [ for KeyValue(name, struct (id, bits)) in captures do
+                let found = floats |> Array.filter (fun f -> f.Value = id)
+                if found.Length = 0 then unsupported (sprintf "capture %s was not serialized" name)
+                for f in found do
+                    if f.Offset < 0 || f.Offset > bytes.Length - 4
+                       || System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(System.ReadOnlySpan<byte>(bytes, f.Offset, 4)) <> bits then
+                        unsupported (sprintf "capture %s has no valid patch location" name)
+                    yield name, f.Offset ]
+        bytes, patches

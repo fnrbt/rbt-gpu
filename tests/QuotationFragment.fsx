@@ -1,117 +1,16 @@
 // dotnet fsi tests/QuotationFragment.fsx  (interpreter and software device)
 // dotnet fsi --define:VULKAN tests/QuotationFragment.fsx  (also Vulkan, e.g. Mesa lavapipe)
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
-#load "../src/Frontends/Quotation.fs"
-#load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs" "../src/Software/Raster.fs" "../src/Software/SoftwareDevice.fs"
-#if VULKAN
-#load "../src/Backends/SpirV.fs" "../src/Vulkan/VkNative.fs" "../src/Vulkan/VulkanDevice.fs"
-#endif
+#load "FragmentParity.fsx"
 
 open System
-open System.Numerics
 open Microsoft.FSharp.Linq.RuntimeHelpers
 open Microsoft.FSharp.Quotations
 open Gpu.Ir
 open Gpu.Quotation
-open Rbt.Gpu.Device
-open Rbt.Gpu.Software
+open FragmentParity
 
-let ok = function Ok value -> value | Error message -> failwith message
-
-// --- harness: F# is the reference for the interpreter and for each device --------
-
-/// Each device with its tolerance. The software device interpolates the position;
-/// Vulkan also approximates pow, sin and cos, so allow half an 8-bit color step.
-let devices : (IGpuDevice * float32) list = [
-    ok (SoftwareDevice.create ()), 2e-4f
-#if VULKAN
-    ok (Rbt.Gpu.Vulkan.VulkanDevice.create ()), 1f/512f
-#endif
-]
-
-let size = 32
-let float4 = Vec(F32,4)
-
-/// Centers of a size x size grid of pixels stretched over an area, row by row.
-let samples (left,top,right,bottom) =
-    let at lo hi i = lo + (hi-lo) * (float32 i+0.5f) / float32 size
-    [|for y in 0..size-1 do for x in 0..size-1 -> at left right x,at top bottom y|]
-
-let interpret kernel points =
-    let shader = Shader.compile kernel
-    let lane = Execution.Lane shader
-    points |> Array.map (fun (x,y) ->
-        lane.Inputs[0] <- Vector4(x,y,0f,1f)
-        Execution.run shader (Memory.Bindings()) Unchecked.defaultof<Memory.Slice> [|lane|]
-        let color = lane.Outputs[0]
-        [|color.X;color.Y;color.Z;color.W|])
-
-let vertexKernel : Kernel =
-    { Name="main"; Stage=Stage.Vertex; NextId=2; SharedBytes=0; Uniforms=[]; Buffers=[]; Textures=[]
-      Inputs=[{ Index=0; Ty=float4; Name="clip" };{ Index=1; Ty=float4; Name="pixel" }]
-      Outputs=[{ Index=0; Ty=float4; Name="position" }]
-      Body={ Instrs=[Instr.LoadInput(0,float4,0); Instr.StoreBuiltin(Builtin.Position,0)
-                     Instr.LoadInput(1,float4,1); Instr.StoreOutput(0,1); Instr.Return] } }
-
-/// Draw one triangle that covers a float target, with positions spanning the area.
-let render (gpu:IGpuDevice) bytes (left,top,right,bottom) =
-    let shader source = gpu.CreateShaderModule { Source=source; Label="" } |> ok
-    let pipeline =
-        gpu.CreateRenderPipeline {
-            Label=""; BindGroupLayouts=[||]; DepthStencil=Option.None
-            VertexShader=shader (IrKernel vertexKernel); VertexEntryPoint="main"
-            FragmentShader=Some (shader (IrBytes bytes)); FragmentEntryPoint="main"
-            VertexBuffers=[|{ ArrayStride=32UL; StepMode=VertexStepMode.Vertex
-                              Attributes=[|{ Format=Float32x4; Offset=0UL; ShaderLocation=0u }
-                                           { Format=Float32x4; Offset=16UL; ShaderLocation=1u }|] }|]
-            Targets=[|{ Format=RGBA32Float; Blend=Option.None; WriteMask=ColorWriteMask.All }|]
-            Primitive={ Topology=TriangleList; FrontFace=CCW; CullMode=CullMode.None } } |> ok
-    let vertices =
-        [|for u,v in [0f,0f; 2f,0f; 0f,2f] do
-              yield! [|2f*u-1f; 2f*v-1f; 0f; 1f; left+u*(right-left); top+v*(bottom-top); 0f; 1f|]|]
-        |> Array.collect BitConverter.GetBytes
-    let vertexBuffer = gpu.CreateBuffer { Size=uint64 vertices.Length; Usage=BufferUsage.Vertex ||| BufferUsage.CopyDst; Label="" }
-    gpu.WriteBuffer(vertexBuffer,0UL,vertices)
-    let side,stride = uint32 size,size*16
-    let target =
-        gpu.CreateTexture { Width=side; Height=side; DepthOrArrayLayers=1u; MipLevelCount=1u; Dimension=D2; Format=RGBA32Float
-                            Usage=TextureUsage.RenderAttachment ||| TextureUsage.CopySrc; Label="" }
-    let view = gpu.CreateTextureView(target,{ Format=Option.None; BaseMipLevel=0u; MipLevelCount=1u; BaseArrayLayer=0u; ArrayLayerCount=1u })
-    let data = Array.zeroCreate<byte> (size*stride)
-    let readback = gpu.CreateBuffer { Size=uint64 data.Length; Usage=BufferUsage.CopyDst ||| BufferUsage.CopySrc; Label="" }
-    let encoder = gpu.CreateCommandEncoder()
-    let pass =
-        encoder.BeginRenderPass {
-            Label=""; DepthStencilAttachment=Option.None
-            ColorAttachments=[|{ View=view; LoadOp=Clear; StoreOp=Store; ClearValue={ R= -9f; G= -9f; B= -9f; A= -9f } }|] }
-    pass.SetPipeline pipeline
-    pass.SetVertexBuffer(0u,vertexBuffer,0UL)
-    pass.Draw(3u,1u,0u,0u)
-    pass.End()
-    encoder.CopyTextureToBuffer(target,0u,0u,side,side,readback,0UL,uint32 stride)
-    if not (gpu.WaitFence(gpu.Submit [|encoder.Finish()|],5_000_000_000UL)) then failwithf "%s timed out" gpu.DeviceName
-    gpu.ReadBuffer(readback,0UL,data)
-    Array.init (size*size) (fun i -> Array.init 4 (fun c -> BitConverter.ToSingle(data,i*16+c*4)))
-
-let expectClose label tolerance points (expected:float32[][]) (actual:float32[][]) =
-    for i in 0..expected.Length-1 do
-        // Written so that NaN fails.
-        if not (Array.forall2 (fun e a -> abs (e-a) <= tolerance) expected[i] actual[i]) then
-            failwithf "%s at %A: expected %A, got %A" label (Array.item i points) expected[i] actual[i]
-
-/// Compare a shader with its F# reference over an area. Slack loosens only the device comparisons.
-let check name slack area (reference:float32 -> float32 -> float32[]) (expr:Expr) =
-    let kernel = Compile.fragment expr
-    if kernel.Stage <> Fragment then failwithf "%s: expected a fragment kernel" name
-    if [for i in kernel.Inputs -> i.Index,i.Ty] <> [0,float4] then failwithf "%s: inputs %A" name kernel.Inputs
-    if [for o in kernel.Outputs -> o.Index,o.Ty] <> [0,float4] then failwithf "%s: outputs %A" name kernel.Outputs
-    let bytes = Compile.compile expr |> Option.defaultWith (fun () -> failwithf "%s: compile rejected it" name)
-    let points = samples area
-    let expected = points |> Array.map (fun (x,y) -> reference x y)
-    expectClose (name + ", fragment") 1e-5f points expected (interpret kernel points)
-    expectClose (name + ", compile") 1e-5f points expected (interpret (ok (Gpu.IrBinary.decode bytes)) points)
-    for gpu,tolerance in devices do
-        expectClose $"{name}, {gpu.DeviceName}" (max slack tolerance) points expected (render gpu bytes area)
+// The shader vocabulary below also defines a module called Gpu.
+module IrBinary = Gpu.IrBinary
 
 // --- shader vocabulary: matched by name, like the renderer's Gpu module ---------------
 
@@ -203,18 +102,87 @@ test "mod"
         mkVec4 (GpuMath.mod' (p.x-32f) 10f / 10f) (GpuMath.mod' (p.y-32f) -10f / 10f)
                (GpuMath.fract (-p.x/8f)) 1f @>
 
+// Negative bases with whole exponents, exponent 0 and base 0 must all follow F#.
+// floor' keeps the exponent whole when a device interpolates p.
+test "pow"
+    <@ fun (p:vec2) ->
+        let q = (p.x-33f)/40f
+        mkVec4 (GpuMath.pow' q 2f) (GpuMath.pow' q 3f) (GpuMath.pow' q (GpuMath.floor' (p.y/8f)))
+               (GpuMath.pow' 0f 2f + GpuMath.pow' 0f 0f * 0.5f) @>
+
 // GLSL leaves smoothstep undefined for reversed edges; here it must fall from 1 to 0.
 test "reversed smoothstep"
     <@ fun (p:vec2) ->
         mkVec4 (GpuMath.smoothstep 48f 16f p.x) (GpuMath.smoothstep 16f 48f p.x)
                (GpuMath.smoothstep 20f 0f p.y) 1f @>
 
-// --- rejected shaders: fragment raises and compile returns None -------------------------
+// --- templates: patching the bytes must equal quoting the new values ------------------
+
+// The first values make gain, bias and the 0.5f literals equal, so a patch found by
+// value rather than by capture would change the wrong constants. width and gain repeat.
+let tinted (width:float32) (gain:float32) (bias:float32) =
+    <@ fun (p:vec2) ->
+        let u = p.x/width
+        mkVec4 (u*gain + 0.5f) (p.y/width*bias) (gain-bias+0.5f) (GpuMath.pow' gain bias * 0.5f) @>
+
+let templateBytes,patches = Compile.template (tinted 64f 0.5f 0.5f)
+if List.sort (List.map fst patches) <> ["bias";"gain";"width"] then failwithf "template captures: %A" patches
+if (List.distinctBy snd patches).Length <> patches.Length then failwithf "template offsets overlap: %A" patches
+
+for width,gain,bias in [64f,0.5f,0.5f; 64f,0.25f,0.75f; 128f,0.75f,0.25f; 96f,0.5f,1f] do
+    let values = Map ["width",width; "gain",gain; "bias",bias]
+    let bytes = Array.copy templateBytes
+    for name,offset in patches do
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(Span<byte>(bytes,offset,4),values[name])
+    if (width,gain,bias) = (64f,0.5f,0.5f) && bytes <> templateBytes then failwith "template does not hold the captured values"
+    let run = LeafExpressionConverter.EvaluateQuotation (tinted width gain bias) :?> (vec2 -> vec4)
+    let area = 0f,0f,64f,64f
+    let points = samples area
+    let expected = points |> Array.map (fun (x,y) -> let c = run (mkVec2 x y) in [|c.x;c.y;c.z;c.w|])
+    let label = $"template {width} {gain} {bias}"
+    expectClose label 1e-5f points expected (interpret (ok (IrBinary.decode bytes)) points)
+    for gpu,tolerance in devices do
+        expectClose $"{label}, {gpu.DeviceName}" tolerance points expected (render gpu bytes area)
+
+if snd (Compile.template <@ fun (p:vec2) -> mkVec4 p.x 0.5f 0f 1f @>) <> [] then failwith "literals are not captures"
+
+// Offsets leave the wire format alone and also cover vectors and nested blocks.
+let constants =
+    let pair = Instr.Const(1,Vec(F32,2),CVec [CF32 1f;CF32 2f])
+    { vertexKernel with
+        Stage=Fragment; Inputs=[]; Outputs=[]; NextId=3
+        Body={ Instrs=[Instr.Const(0,Scalar Bool,CBool true)
+                       Instr.If(0,{ Instrs=[pair] },{ Instrs=[Instr.Const(2,Scalar F32,CF32 3f)] })
+                       Instr.Return] } }
+let encoded,offsets = IrBinary.encodeWithOffsets constants
+if encoded <> IrBinary.encode constants then failwith "encodeWithOffsets changed the wire format"
+let located = [for o in offsets -> o.Value,o.Lane,BitConverter.ToSingle(encoded,o.Offset)]
+if located <> [1,0,1f; 1,1,2f; 2,0,3f] then failwithf "constant offsets: %A" located
+
+// These captures bake in, but a named float32 patch cannot describe them.
+let rejectTemplate name (expr:Expr) =
+    if (Compile.compile expr).IsNone then failwithf "%s: compile rejected it" name
+    let raised = try Compile.template expr |> ignore; false with Compile.UnsupportedQuotation _ -> true
+    if not raised then failwithf "%s: template accepted it" name
+
+let intCapture (n:int) = <@ fun (p:vec2) -> mkVec4 (p.x*float32 n) 0f 0f 1f @>
+rejectTemplate "int capture" (intCapture 2)
+let vectorCapture (v:vec4) = <@ fun (p:vec2) -> v * p.x @>
+rejectTemplate "vector capture" (vectorCapture (mkVec4 1f 2f 3f 4f))
+let sameName (a:float32) =
+    let inner = <@ fun (p:vec2) -> p.x*a @>
+    let a = a+1f
+    <@ fun (p:vec2) -> mkVec4 ((%inner) p) a 0f 1f @>
+rejectTemplate "captures sharing a name" (sameName 1f)
+
+// --- rejected shaders: fragment and template raise and compile returns None -------------
 
 let reject name (expr:Expr) =
     if (Compile.compile expr).IsSome then failwithf "%s: compile accepted it" name
     let raised = try Compile.fragment expr |> ignore; false with _ -> true
     if not raised then failwithf "%s: fragment accepted it" name
+    let raised = try Compile.template expr |> ignore; false with Compile.UnsupportedQuotation _ -> true
+    if not raised then failwithf "%s: template accepted it" name
 
 reject "unknown function" <@ fun (p:vec2) -> mkVec4 (unknown p.x) 0f 0f 1f @>
 reject "texture" <@ fun (p:vec2) -> GpuMath.texture2D 0 p @>

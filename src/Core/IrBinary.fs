@@ -86,25 +86,44 @@ let private writeAtomicOp (w: BinaryWriter) (op: AtomicOp) =
         | AAdd -> 0uy | AMin -> 1uy | AMax -> 2uy | AAnd -> 3uy | AOr -> 4uy | AXor -> 5uy | AXchg -> 6uy
     w.Write tag
 
-let rec private writeConst (w: BinaryWriter) (c: Const) =
+/// Where `encodeWithOffsets` wrote one float32 of an Instr.Const.
+[<Struct>]
+type Float32Offset =
+    { /// SSA value the constant defines.
+      Value: ValueId
+      /// Component within a CVec, 0 for a scalar.
+      Lane: int
+      /// Absolute offset in the encoded bytes of the little-endian float32.
+      Offset: int }
+
+// `floats` collects constant offsets; it is null when nobody asked for them.
+let rec private writeConst (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) id lane (c: Const) =
     match c with
-    | CF32 f -> w.Write 0uy; w.Write f
+    | CF32 f ->
+        w.Write 0uy
+        if not (isNull floats) then
+            // BaseStream flushes the writer, so Position is exact.
+            floats.Add { Value = id; Lane = lane; Offset = int w.BaseStream.Position }
+        w.Write f
     | CI32 i -> w.Write 1uy; w.Write i
     | CU32 u -> w.Write 2uy; w.Write u
     | CBool b -> w.Write 3uy; w.Write (if b then 1uy else 0uy)
     | CVec cs ->
         w.Write 4uy
         w.Write(int32 cs.Length)
-        for item in cs do writeConst w item
+        let mutable i = 0
+        for item in cs do
+            writeConst w floats id i item
+            i <- i + 1
 
-let rec private writeBlock (w: BinaryWriter) (b: Block) =
+let rec private writeBlock (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (b: Block) =
     w.Write(int32 b.Instrs.Length)
-    for ins in b.Instrs do writeInstr w ins
+    for ins in b.Instrs do writeInstr w floats ins
 
-and private writeInstr (w: BinaryWriter) (ins: Instr) =
+and private writeInstr (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (ins: Instr) =
     match ins with
     | Instr.Const(v, t, c) ->
-        w.Write 0uy; w.Write v; writeTy w t; writeConst w c
+        w.Write 0uy; w.Write v; writeTy w t; writeConst w floats v 0 c
     | Instr.Bin(v, t, op, x, y) ->
         w.Write 1uy; w.Write v; writeTy w t; writeBinOp w op; w.Write x; w.Write y
     | Instr.Un(v, t, op, x) ->
@@ -169,9 +188,9 @@ and private writeInstr (w: BinaryWriter) (ins: Instr) =
     | Instr.StoreImage(b, c, x) ->
         w.Write 31uy; w.Write b; w.Write c; w.Write x
     | Instr.If(c, t, e) ->
-        w.Write 32uy; w.Write c; writeBlock w t; writeBlock w e
+        w.Write 32uy; w.Write c; writeBlock w floats t; writeBlock w floats e
     | Instr.Loop body ->
-        w.Write 33uy; writeBlock w body
+        w.Write 33uy; writeBlock w floats body
     | Instr.Break ->
         w.Write 34uy
     | Instr.Continue ->
@@ -183,7 +202,7 @@ and private writeInstr (w: BinaryWriter) (ins: Instr) =
     | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) ->
         w.Write 38uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write uv; w.Write lod
 
-let encode (k: Kernel) : byte[] =
+let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
     use ms = new MemoryStream()
     use w = new BinaryWriter(ms, Encoding.UTF8, true)
     w.Write(Magic)
@@ -211,9 +230,18 @@ let encode (k: Kernel) : byte[] =
         w.Write t.Binding; writeStr w t.Name
     w.Write k.NextId
     w.Write k.SharedBytes
-    writeBlock w k.Body
+    writeBlock w floats k.Body
     w.Flush()
     ms.ToArray()
+
+let encode (k: Kernel) : byte[] = write null k
+
+/// The same bytes as `encode`, plus the location of every float32 constant in
+/// the body, in stream order.
+let encodeWithOffsets (k: Kernel) : byte[] * Float32Offset[] =
+    let floats = ResizeArray<Float32Offset>()
+    let bytes = write floats k
+    bytes, floats.ToArray()
 
 // --- decoding ---------------------------------------------------------------
 

@@ -1,8 +1,9 @@
 // dotnet fsi tests/RdnaCompiler.fsx  (LLVM 21.1, AMDGPU target)
 #load "../src/Core/Ir.fs"
+#load "../src/Backends/AmdGcn3.fs"
 #load "../src/Backends/Rdna.fs"
 
-#load "AmdDisasm.fs"
+#load "AmdDisasm.fs" "AmdGfx9.fs"
 open System
 open Gpu.Ir
 open Gpu.Rdna
@@ -43,6 +44,35 @@ for cpu in [Gfx902; Gfx1031; Gfx1100] do
     contains "v_log" assembly
     contains "v_rndne" assembly
     contains "v_exp" assembly
+
+// Sin and cos take radians, while v_sin and v_cos take turns.
+let trig op =
+    let f = Scalar F32
+    { kernel [Instr.LoadBuiltin(0,u,Builtin.WorkitemIdX); Instr.Const(1,u,CU32 4u); Instr.Bin(2,u,BinOp.Mul,0,1)
+              Instr.LoadBuffer(3,f,1,2); Instr.Un(4,f,op,3); Instr.StoreBuffer(5,2,4)] with Stage = Compute (64,1,1) }
+let angles =
+    let special = [|0.f; MathF.PI/6.f; MathF.PI/4.f; MathF.PI/2.f; MathF.PI; 1.5f*MathF.PI; 2.f*MathF.PI; 1.f; 7.f; 100.f; 1000.f; 2000.f|]
+    let angles = Array.append special (Array.map (~-) special)
+    Array.append angles (Array.init (64-angles.Length) (fun i -> -13.f + 0.67f * float32 i))
+for op,name,reference in [UnOp.Sin,"v_sin",Math.Sin; UnOp.Cos,"v_cos",Math.Cos] do
+    for cpu in [Gfx803; Gfx902; Gfx1031; Gfx1100] do
+        let assembly = compile cpu (trig op) |> ok |> disassemble
+        contains name assembly
+        if cpu = Gfx803 then contains "v_fract" assembly
+    let program = compile Gfx902 (trig op) |> ok
+    let args = packKernargs program (1,1,1) (function Storage 1 -> 0x20000UL | Storage 5 -> 0x30000UL | a -> failwithf "%A" a)
+    let results = Array.create 64 nan
+    let read va =
+        if va >= 0x20000UL then BitConverter.SingleToUInt32Bits(angles[int (va-0x20000UL) / 4])
+        else BitConverter.ToUInt32(args, int (va-0x10000UL))
+    let write va value = results[int (va-0x30000UL) / 4] <- float (BitConverter.UInt32BitsToSingle value)
+    let user = Array.zeroCreate<uint32> (int (program.ComputePgmRsrc2 >>> 1) &&& 31)
+    user[program.KernargSgpr] <- 0x10000u
+    AmdGfx9.execute program user 0 read write
+    for i in 0..63 do
+        // Scaling to turns rounds, so the error grows with the angle. Fails on NaN.
+        let expected, tolerance = reference (float (angles[i])), 1e-6 + 1.5e-7 * abs (float (angles[i]))
+        check $"{name} {angles[i]}: expected {expected}, got {results[i]}" (abs (results[i]-expected) <= tolerance)
 
 let gcn = [Gfx802; Gfx803; Gfx900; Gfx902; Gfx906; Gfx90c]
 for cpu in gcn @ [Gfx1010; Gfx1011; Gfx1012; Gfx1013; Gfx1030; Gfx1031; Gfx1032; Gfx1033; Gfx1034; Gfx1035; Gfx1036; Gfx1100; Gfx1101; Gfx1102; Gfx1103] do

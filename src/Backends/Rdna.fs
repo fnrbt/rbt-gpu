@@ -303,6 +303,9 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
             | UnOp.Abs, U32 -> x
             | UnOp.Abs, F32 -> math "fabs" x
             | (UnOp.Sqrt | UnOp.Floor | UnOp.Ceil | UnOp.Trunc | UnOp.Exp2 | UnOp.Log2), F32 -> math (Print.unOp op) x
+            // LLVM scales radians to the turns v_sin and v_cos take, and adds the
+            // v_fract that GPUs before GFX9 need to stay within the input range.
+            | (UnOp.Sin | UnOp.Cos), F32 -> math (Print.unOp op) x
             | UnOp.Round, F32 -> math "roundeven" x
             | UnOp.Rcp, F32 -> emit $"fdiv float 1.0, {x}"
             | UnOp.Rsqrt, F32 ->
