@@ -40,6 +40,7 @@ let execute (p:Gpu.Rdna.Program) (user:uint32[]) groupX (read:uint64->uint32) (w
         let src lane code =
             if code < 128 then s[code]
             elif code >= 256 then v[code-256,lane]
+            elif code = 248 then 0x3e22f983u // 1/(2*pi)
             else
                 match decodeSrc9 code (fun () -> ext) with
                 | OpInlineInt x -> uint32 x
@@ -161,6 +162,10 @@ let execute (p:Gpu.Rdna.Program) (user:uint32[]) groupX (read:uint64->uint32) (w
                         | "v_mul_f32" -> wordOf (fx*fy)
                         | "v_floor_f32" -> wordOf (MathF.Floor fx)
                         | "v_rcp_f32" -> wordOf (1.f / fx)
+                        // The operand is in turns, not radians.
+                        | "v_fract_f32" -> wordOf (fx - MathF.Floor fx)
+                        | "v_sin_f32" -> wordOf (single (Math.Sin(2.0 * Math.PI * double fx)))
+                        | "v_cos_f32" -> wordOf (single (Math.Cos(2.0 * Math.PI * double fx)))
                         | "v_fma_f32" -> wordOf (MathF.FusedMultiplyAdd(fx,fy,floatOf (z())))
                         | "v_div_scale_f32" ->
                             // Normal-range Newton iteration needs no prescale. Reject

@@ -91,9 +91,8 @@ state.InstructionBase <- 0xfb8UL
 match LegacyEu.runThreadGroup mem state [| thread |] 1L with
 | Fault f when not f.IsWrite -> check (0xff8UL, 0x1000UL, 8) (f.Ip, f.Va, f.Size)
 | other -> failwithf "Unexpected instruction fault: %A" other
-// An unsupported compact instruction ends on the mapped page, so attempting
-// to fetch a second qword would report a spurious memory fault.
-put ram 0xff8 0x20000001u
-match LegacyEu.runThreadGroup mem state [| thread |] 1L with
-| Unsupported (0xff8UL, _) -> ()
-| other -> failwithf "Expected compact-instruction rejection: %A" other
+// The compact MOV ends exactly on the mapped page. A second qword fetch
+// would incorrectly return a page fault instead of retiring the instruction.
+put ram 0xff8 0x20004b01u
+put ram 0xffc 0x00010ae0u
+check (StepLimit 1L) (LegacyEu.runThreadGroup mem state [| thread |] 1L)

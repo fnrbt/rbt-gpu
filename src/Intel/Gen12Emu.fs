@@ -171,6 +171,7 @@ let private OP_MAC = Ops.idx "mac"
 let private OP_MACH = Ops.idx "mach"
 let private OP_MAD = Ops.idx "mad"
 let private OP_LRP = Ops.idx "lrp"
+let private OP_PLN = Ops.idx "pln"
 let private OP_AND = Ops.idx "and"
 let private OP_OR = Ops.idx "or"
 let private OP_XOR = Ops.idx "xor"
@@ -397,9 +398,10 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             let w0 = BitConverter.ToUInt64(b, 0)
             let (a, c, size) =
                 if isCompact w0 then
-                    if not (isNull decodeLegacy) then unsupported "Gen9 EU: compacted instruction"
-                    let (a, c) = uncompactInst gfx12 w0
-                    (a, c, 8)
+                    if not (isNull decodeLegacy) then (w0, 0UL, 8)
+                    else
+                        let (a, c) = uncompactInst gfx12 w0
+                        (a, c, 8)
                 else
                     if not (mem.Read(ip + 8UL, b, 8, 8)) then g.Fault (ip + 8UL) false 8 "instruction fetch fault"
                     (w0, BitConverter.ToUInt64(b, 8), 16)
@@ -772,6 +774,12 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     elif op = OP_MUL then resF <- Gen12Math.mul rm (sF 0) (sF 1)
                     elif op = OP_MAD then resF <- Gen12Math.mad rm (sF 1) (sF 2) (sF 0)
                     elif op = OP_LRP then (let a = sF 0 in resF <- a * sF 1 + (1.0f - a) * sF 2)
+                    elif op = OP_PLN then
+                        let offset = (i / 8) * 16 + i % 8
+                        let coeff k = float (g.SrcF inst.Src0 k true)
+                        let xy k = float (g.SrcF inst.Src1 (offset + k) true)
+                        let struct (hi, lo) = Gen12Math.twoSum (coeff 3 + coeff 0 * xy 0) (coeff 1 * xy 8)
+                        resF <- Gen12Math.roundPairRne hi lo
                     elif op = OP_MAC then
                         let accOp = Operand(File = File.Arf, Nr = Arf.Accumulator, Type = Ty.F, HStride = 1)
                         let struct (arr, off) = g.DstLoc accOp i
