@@ -66,7 +66,11 @@ type Storage =
 
 /// Compared by identity, so that a reused ID never revives an old reference.
 [<ReferenceEquality>]
-type Resource = { Id: uint32; Width: uint32; Height: uint32; Bytes: uint64; Storage: Storage }
+type Resource = { Id: uint32; Bind: uint32; Width: uint32; Height: uint32; Bytes: uint64; Storage: Storage }
+
+/// VIRGL_BIND_* bits of Resource.Bind.
+let private BindRenderTarget = 2u
+let private BindSamplerView = 8u
 
 /// A vertex shader has a kernel that keeps clip-space y and one that negates it.
 /// Modules are created when first drawn with. Units is the cost that MaxShaderUnits limits.
@@ -78,11 +82,13 @@ type VertexElement = { Slot: int; ElementOffset: uint32; ElementFormat: VertexFo
 
 [<RequireQualifiedAccess>]
 type Object =
-    | Blend of ColorWriteMask
+    | Blend of ColorWriteMask * BlendState option
     | Rasterizer
     | DepthStencilAlpha
     | Shader of Shader
     | VertexElements of VertexElement[]
+    | SamplerView of Resource * GpuTexture * GpuTextureView
+    | SamplerState of SamplerDescriptor
     | Surface of Resource * GpuTextureView
 
 [<Struct>]
@@ -106,6 +112,9 @@ type State =
       FragmentShader: uint32
       VertexElements: uint32
       ColorSurface: uint32
+      /// Slot 0 of the fragment stage, the only one supported.
+      SamplerView: uint32
+      SamplerState: uint32
       Viewport: Viewport voption
       VertexBuffers: VertexBinding voption[] }
 
@@ -113,6 +122,7 @@ let private emptyState =
     { Objects = Map.empty; ObjectCount = 0; ShaderCount = 0; ShaderUnits = 0
       Blend = 0u; Rasterizer = 0u; DepthStencilAlpha = 0u
       VertexShader = 0u; FragmentShader = 0u; VertexElements = 0u; ColorSurface = 0u
+      SamplerView = 0u; SamplerState = 0u
       Viewport = ValueNone; VertexBuffers = [||] }
 
 /// Sub-contexts have separate objects and bindings but share resources. Zero always exists.
@@ -126,11 +136,19 @@ type PipelineKey =
       Kernel: int
       Fragment: Shader
       Layouts: VertexBufferLayout[]
-      Mask: ColorWriteMask }
+      Mask: ColorWriteMask
+      Blend: BlendState option
+      /// Whether the fragment shader reads a combined image and sampler at binding 0.
+      Sampled: bool }
+
+/// The texture a draw samples, as bound when it was decoded.
+type Sample = { Texture: GpuTexture; View: GpuTextureView; Sampler: SamplerDescriptor }
 
 type DrawCall =
     { Target: GpuTextureView
       Pipeline: PipelineKey
+      /// Present exactly when the pipeline is Sampled. Never the target's own texture.
+      Sample: Sample voption
       Area: Viewport
       /// Buffer and offset for each of the pipeline's layouts.
       Buffers: struct (GpuBuffer * uint64)[]
@@ -188,8 +206,25 @@ let private createBlend (p: Packet) =
     p.Exactly 11
     // Independent blending, logic operations, dithering and alpha to coverage or one.
     check (p[1] = 0u && p[2] < 16u) "Unsupported blend state"
-    for i in 3 .. 10 do check (p[i] &&& 0x87FFFFFFu = 0u) "Blending is not supported"
-    Object.Blend(LanguagePrimitives.EnumOfValue<uint32, ColorWriteMask>(p[3] >>> 27))
+    for i in 4 .. 10 do check (p[i] &&& 0x87FFFFFFu = 0u) "Independent blending is not supported"
+    let word = p[3]
+    check (word >>> 31 = 0u) "Unsupported blend state"
+    // Function, source and destination factor, from the lowest bit up.
+    let blendComponent shift : BlendComponent =
+        check ((word >>> shift) &&& 7u = 0u) "Unsupported blend function"
+        let source =
+            match (word >>> (shift + 3)) &&& 0x1Fu with
+            | 1u -> BlendFactor.One
+            | 3u -> BlendFactor.SrcAlpha
+            | _ -> reject "Unsupported source blend factor"
+        check ((word >>> (shift + 8)) &&& 0x1Fu = 0x13u) "Unsupported destination blend factor"
+        { SrcFactor = source; DstFactor = BlendFactor.OneMinusSrcAlpha; Operation = BlendOperation.Add }
+    let blend: BlendState option =
+        if word &&& 1u = 0u then
+            check (word &&& 0x07FFFFFEu = 0u) "Unsupported blend state"
+            Option.None
+        else Some { Color = blendComponent 1; Alpha = blendComponent 14 }
+    Object.Blend(LanguagePrimitives.EnumOfValue<uint32, ColorWriteMask>(word >>> 27), blend)
 
 let private createRasterizer (p: Packet) =
     p.Exactly 9
@@ -236,7 +271,11 @@ let private createShader (p: Packet) =
     let kernel = accept (Gpu.TgsiReader.readCounted irStage p[3] text)
     let kernels = if isVertex then [| kernel; accept (Gpu.TgsiReader.readVertex true text) |] else [| kernel |]
     for kernel in kernels do
-        check (kernel.Uniforms.IsEmpty && kernel.Buffers.IsEmpty && kernel.Textures.IsEmpty) "Shader resources are not supported"
+        check (kernel.Uniforms.IsEmpty && kernel.Buffers.IsEmpty) "Shader buffers are not supported"
+        match kernel.Textures with
+        | [] -> ()
+        | [ texture ] when not isVertex && texture.Binding = 0 -> ()
+        | _ -> reject "Only fragment texture 0 is supported"
     // TgsiReader only produces straight-line code, so there are no nested blocks to count.
     let units = kernels |> Array.sumBy (fun kernel -> kernel.Body.Instrs.Length + kernel.NextId)
     Object.Shader { IsVertex = isVertex; Kernels = kernels; Units = units; Modules = Array.create kernels.Length ValueNone }
@@ -258,9 +297,47 @@ let private createVertexElements (p: Packet) =
                 | _ -> reject "Unsupported vertex format"
             { Slot = int slot; ElementOffset = offset; ElementFormat = format }))
 
+let private createSamplerView resources (p: Packet) =
+    p.Exactly 6
+    let resource = find resources p[1]
+    check (resource.Bind &&& BindSamplerView <> 0u) "Resource cannot be sampled"
+    // The top byte is the target: 2D, or zero from older guests, which means the resource's.
+    check (p[2] = 67u || p[2] = (67u ||| (2u <<< 24))) "Unsupported sampler view format or target"
+    check (p[3] = 0u && p[4] = 0u) "Unsupported sampler view layers or levels"
+    check (p[5] = 0x688u) "Unsupported sampler view swizzle"
+    match resource.Storage with
+    | Storage.Target(texture, view) -> Object.SamplerView(resource, texture, view)
+    | Storage.Buffer _ -> reject "Sampler view of a buffer"
+
+let private createSamplerState (p: Packet) =
+    p.Exactly 9
+    let field shift mask = (p[1] >>> shift) &&& mask
+    check (field 0 7u = 2u && field 3 7u = 2u) "Only clamping to the edge is supported"
+    // Accepted because they have no effect here: the R wrap mode (bits 6 to 8, every value
+    // is a standard mode), the comparison function (16 to 18) while comparison is off, and
+    // seamless cube maps (19).
+    check (field 9 3u = 0u && field 13 3u = 0u) "Only nearest filtering is supported"
+    check (field 11 3u = 2u) "Mipmapping is not supported"
+    check (field 15 1u = 0u) "Comparison samplers are not supported"
+    check (field 20 0x3Fu <= 1u) "Anisotropic filtering is not supported"
+    check (field 26 0x3Fu = 0u) "Unsupported sampler state"
+    // LOD bias and range, then the border color. None matters with one level, equal
+    // filters and no border, but they still have to be numbers.
+    for i in 2 .. 8 do float p[i] |> ignore
+    Object.SamplerState
+        { AddressModeU = AddressMode.ClampToEdge
+          AddressModeV = AddressMode.ClampToEdge
+          AddressModeW = AddressMode.ClampToEdge
+          MagFilter = FilterMode.Nearest
+          MinFilter = FilterMode.Nearest
+          MipmapFilter = FilterMode.Nearest
+          MaxAnisotropy = 1f
+          Compare = Option.None }
+
 let private createSurface resources (p: Packet) =
     p.Exactly 5
     let resource = find resources p[1]
+    check (resource.Bind &&& BindRenderTarget <> 0u) "Resource cannot be rendered to"
     check (p[2] = 67u && p[3] = 0u && p[4] = 0u) "Unsupported surface format, level or layers"
     match resource.Storage with
     | Storage.Target(_, view) -> Object.Surface(resource, view)
@@ -287,6 +364,8 @@ let private createObject resources (staged: Staged) (state: State) kind (p: Pack
             check (state.ShaderCount < MaxShaders) "Too many shaders"
             createShader p
         | 5u -> createVertexElements p
+        | 6u -> createSamplerView resources p
+        | 7u -> createSamplerState p
         | 8u -> createSurface resources p
         | _ -> reject "Unsupported object type"
     let units = shaderUnits created
@@ -306,6 +385,8 @@ let private objectType (value: Object) =
     | Object.DepthStencilAlpha -> 3u
     | Object.Shader _ -> 4u
     | Object.VertexElements _ -> 5u
+    | Object.SamplerView _ -> 6u
+    | Object.SamplerState _ -> 7u
     | Object.Surface _ -> 8u
 
 let private lookup (state: State) kind handle : Object =
@@ -315,7 +396,7 @@ let private lookup (state: State) kind handle : Object =
         value
     | _ -> reject "Unknown or unbound object"
 
-let private bindObject (state: State) kind (p: Packet) =
+let private bindObject (state: State) kind (p: Packet) : State =
     p.Exactly 1
     let handle = p[0]
     check (kind = 1u || kind = 2u || kind = 3u || kind = 5u) "Object type cannot be bound"
@@ -326,7 +407,7 @@ let private bindObject (state: State) kind (p: Packet) =
     | 3u -> { state with DepthStencilAlpha = handle }
     | _ -> { state with VertexElements = handle }
 
-let private destroyObject (state: State) kind (p: Packet) =
+let private destroyObject (state: State) kind (p: Packet) : State =
     p.Exactly 1
     let handle = p[0]
     let destroyed = lookup state kind handle
@@ -342,7 +423,28 @@ let private destroyObject (state: State) kind (p: Packet) =
         VertexShader = unbind state.VertexShader
         FragmentShader = unbind state.FragmentShader
         VertexElements = unbind state.VertexElements
-        ColorSurface = unbind state.ColorSurface }
+        ColorSurface = unbind state.ColorSurface
+        SamplerView = unbind state.SamplerView
+        SamplerState = unbind state.SamplerState }
+
+/// The one handle, or zero, of a command that binds slots of a shader stage.
+let private fragmentSlot (p: Packet) =
+    p.Exactly 3
+    check (p[0] = 1u && p[1] = 0u) "Only fragment texture 0 is supported"
+    p[2]
+
+let private setSamplerViews resources (state: State) (p: Packet) : State =
+    let handle = fragmentSlot p
+    if handle <> 0u then
+        match lookup state 6u handle with
+        | Object.SamplerView(resource, _, _) when isLive resources resource -> ()
+        | _ -> reject "Sampler view of a destroyed resource"
+    { state with SamplerView = handle }
+
+let private bindSamplerStates (state: State) (p: Packet) : State =
+    let handle = fragmentSlot p
+    if handle <> 0u then lookup state 7u handle |> ignore
+    { state with SamplerState = handle }
 
 let private bindShader (state: State) (p: Packet) =
     p.Exactly 2
@@ -447,15 +549,24 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
     let struct (resource, view) = colorTarget state
     lookup state 2u state.Rasterizer |> ignore
     lookup state 3u state.DepthStencilAlpha |> ignore
-    let mask =
+    let struct (mask, blend) =
         match lookup state 1u state.Blend with
-        | Object.Blend mask -> mask
+        | Object.Blend(mask, blend) -> struct (mask, blend)
         | _ -> reject "No blend state is bound"
     let shader handle =
         match lookup state 4u handle with
         | Object.Shader shader -> shader
         | _ -> reject "No shader is bound"
     let vertex, fragment = shader state.VertexShader, shader state.FragmentShader
+    // Whatever is bound has no effect on a shader that does not sample.
+    let sample: Sample voption =
+        if fragment.Kernels[0].Textures.IsEmpty then ValueNone
+        else
+            match lookup state 6u state.SamplerView, lookup state 7u state.SamplerState with
+            | Object.SamplerView(source, texture, view), Object.SamplerState sampler ->
+                check (not (obj.ReferenceEquals(source, resource))) "Draw samples its own color buffer"
+                ValueSome { Texture = texture; View = view; Sampler = sampler }
+            | _ -> reject "No texture or sampler is bound"
     let elements =
         match lookup state 5u state.VertexElements with
         | Object.VertexElements elements -> elements
@@ -502,14 +613,16 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
                 // Every term is far below 2^64.
                 let finish = uint64 binding.Offset + last * layout.ArrayStride + attribute.Offset + vertexBytes attribute.Format
                 check (finish <= binding.Source.Bytes) "Draw exceeds a vertex buffer") bindings layouts
-    let key: PipelineKey = { Vertex = vertex; Kernel = viewport.Kernel; Fragment = fragment; Layouts = layouts; Mask = mask }
+    let key: PipelineKey =
+        { Vertex = vertex; Kernel = viewport.Kernel; Fragment = fragment; Layouts = layouts
+          Mask = mask; Blend = blend; Sampled = sample.IsSome }
     if staged.Pipelines.Add key then
         check (staged.Pipelines.Count <= MaxPipelines) "Stream uses too many pipelines"
         accept (Gpu.TgsiReader.link vertex.Kernels[viewport.Kernel] fragment.Kernels[0])
     if count > 0u then
         let buffers = bindings |> Array.map (fun binding -> struct (binding.Buffer, uint64 binding.Offset))
         let call: DrawCall =
-            { Target = view; Pipeline = key; Area = viewport; Buffers = buffers; Count = count; First = first }
+            { Target = view; Pipeline = key; Sample = sample; Area = viewport; Buffers = buffers; Count = count; First = first }
         staged.Add(resource, count / 3u, Operation.Draw call)
 
 /// Check that shaders can be used together. Linking early has no other effect.
@@ -533,7 +646,7 @@ let private checkInert command (p: Packet) =
         p.Exactly count
         for i in 0 .. count - 1 do float p[i] |> ignore
     match command with
-    | 14u -> floats 4 // SET_BLEND_COLOR: blending is off
+    | 14u -> floats 4 // SET_BLEND_COLOR: no supported factor uses it
     | 22u -> p.Exactly 32 // SET_POLYGON_STIPPLE: stippling is off
     | 32u -> floats 6 // SET_TESS_STATE: there are no tessellation shaders
     | 33u -> // SET_MIN_SAMPLES
@@ -578,6 +691,8 @@ let private step resources (staged: Staged) (state: State) command kind (p: Pack
     | 8u ->
         draw staged state p
         state
+    | 10u -> setSamplerViews resources state p
+    | 18u -> bindSamplerStates state p
     | 31u -> bindShader state p
     | 38u ->
         checkNoAttach state p
@@ -618,19 +733,23 @@ let decode (resources: Dictionary<uint32, Resource>) (initial: Session) (words: 
         at <- p.Start + p.Length
     session, staged
 
-/// Drop every binding that reaches a resource, directly or through a surface.
+/// Drop every binding that reaches a resource, directly or through a surface or sampler view.
 let unbindResource (resource: Resource) (session: Session) : Session =
     let unbind (state: State) =
         let color =
             match state.Objects.TryGetValue state.ColorSurface with
             | true, Object.Surface(target, _) when obj.ReferenceEquals(target, resource) -> 0u
             | _ -> state.ColorSurface
+        let sampled =
+            match state.Objects.TryGetValue state.SamplerView with
+            | true, Object.SamplerView(source, _, _) when obj.ReferenceEquals(source, resource) -> 0u
+            | _ -> state.SamplerView
         let buffers =
             state.VertexBuffers |> Array.map (fun bound ->
                 match bound with
                 | ValueSome binding when obj.ReferenceEquals(binding.Source, resource) -> ValueNone
                 | _ -> bound)
-        { state with ColorSurface = color; VertexBuffers = buffers }
+        { state with ColorSurface = color; SamplerView = sampled; VertexBuffers = buffers }
     { session with SubContexts = session.SubContexts |> Map.map (fun _ state -> unbind state) }
 
 /// Every shader the session can still draw with.

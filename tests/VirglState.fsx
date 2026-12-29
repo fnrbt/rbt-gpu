@@ -481,6 +481,220 @@ let shaderBudgets () =
         reject "create and destroy beyond the stream limit" (fun () -> submit ctx (cycles 32))
         submit ctx (creates 8u) |> accept "create after rejection")
 
+// --- sampling -------------------------------------------------------------------
+
+/// Bind is 2 for a render target, 8 for a sampled texture and 10 for both.
+let boundTexture ctx id bind width height data =
+    create ctx [| id; 2u; 67u; bind; width; height; 1u; 1u; 0u; 0u; 0u |] |> accept (sprintf "create texture %d" id)
+    transfer ctx id [| 0u; 0u; 0u; 0u; width; height; 1u; 0u; 0u |] data |> accept (sprintf "upload texture %d" id)
+
+/// Resource, format and target, layers, levels, identity swizzle.
+let viewWords handle resource = [| handle; resource; 0x02000043u; 0u; 0u; 0x688u |]
+let view handle resource = packet 1u 6u (viewWords handle resource)
+/// Nearest filtering without mipmaps, clamped to the edge.
+let samplerWords handle =
+    [| handle; 2u ||| (2u <<< 3) ||| (2u <<< 6) ||| (2u <<< 11); 0u; 0u; BitConverter.SingleToUInt32Bits 1000.f; 0u; 0u; 0u; 0u |]
+let sampler handle = packet 1u 7u (samplerWords handle)
+/// Fragment stage, slot 0.
+let setViews handle = packet 10u 0u [| 1u; 0u; handle |]
+let setSamplers handle = packet 18u 0u [| 1u; 0u; handle |]
+let blendTarget handle word = packet 1u 1u [| handle; 0u; 0u; word; 0u; 0u; 0u; 0u; 0u; 0u; 0u |]
+/// ONE, ONE_MINUS_SRC_ALPHA for color and alpha.
+let overWord = 1u ||| (1u <<< 4) ||| (0x13u <<< 9) ||| (1u <<< 17) ||| (0x13u <<< 22) ||| 0x78000000u
+let blendOver handle = blendTarget handle overWord
+/// Copies the texture at this slot to the color output.
+let sampleShader handle slot =
+    shader handle 1u
+        (sprintf "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[%d]\nDCL SVIEW[%d], 2D, FLOAT\n  0: TEX OUT[0], IN[0].xyyy, SAMP[%d], 2D\n  1: END\n" slot slot slot)
+let clearAndDraw color = [ clear color; packet 8u 0u [| 0u; 3u; 4u; 0u; 1u; 0u; 0u; 0u; 0u; 0u; max32; 0u |] ]
+
+let transparent = Array.zeroCreate<byte> 4
+/// Two premultiplied 2x2 textures, and each of them over opaque blue.
+let texelsA = Array.concat [ [| 128uy; 0uy; 0uy; 128uy |]; [| 0uy; 64uy; 0uy; 64uy |]; white; transparent ]
+let texelsB = Array.concat [ [| 0uy; 128uy; 0uy; 128uy |]; red; transparent; [| 32uy; 0uy; 0uy; 32uy |] ]
+let overBlueA = Array.concat [ [| 128uy; 0uy; 127uy; 255uy |]; [| 0uy; 64uy; 191uy; 255uy |]; white; blue ]
+let overBlueB = Array.concat [ [| 0uy; 128uy; 127uy; 255uy |]; red; blue; [| 32uy; 0uy; 223uy; 255uy |] ]
+/// The triangle's UV equals its position, so it runs from -1 to 1 across the target. With
+/// clamping, only the last column and the last row reach the second texel of an axis.
+let spread (texels: byte[]) =
+    Array.concat [ for y in 0 .. 2 do
+                       for x in 0 .. 3 do
+                           let at = (if y = 2 then 8 else 0) + (if x = 3 then 4 else 0)
+                           yield texels.[at .. at + 3] ]
+
+/// Target 1 (surface 10), sampled texture 2 (view 20, sampler 21) and all draw state.
+let samplingScene ctx texels =
+    boundTexture ctx 1u 10u 4u 3u pattern
+    boundTexture ctx 2u 8u 2u 2u texels
+    create ctx (bufferArgs 3u) |> accept "create vertex buffer"
+    let vertices = [| -1.f; -1.f; 0.f; 1.f; 3.f; -1.f; 0.f; 1.f; -1.f; 3.f; 0.f; 1.f |] |> Array.collect BitConverter.GetBytes
+    transfer ctx 3u [| 0u; 0u; 0u; 0u; 48u; 1u; 1u; 0u; 0u |] vertices |> accept "upload vertices"
+    let bits = BitConverter.SingleToUInt32Bits
+    submit ctx
+        [ surface 10u 1u; framebuffer [| 10u |]
+          blendOver 11u; packet 2u 1u [| 11u |]
+          rasterizer 12u mesaRasterizer; packet 2u 2u [| 12u |]
+          dsa 13u; packet 2u 3u [| 13u |]
+          packet 1u 5u [| 14u; 0u; 0u; 0u; 31u |]; packet 2u 5u [| 14u |]
+          shader 15u 0u "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nMOV OUT[0], IN[0]\nMOV OUT[1], IN[0]\nEND\n"
+          packet 31u 0u [| 15u; 0u |]
+          sampleShader 16u 0
+          packet 31u 0u [| 16u; 1u |]
+          packet 4u 0u [| 0u; bits 2.f; bits 1.5f; bits 0.5f; bits 2.f; bits 1.5f; bits 0.5f |]
+          packet 6u 0u [| 16u; 0u; 3u |]
+          view 20u 2u; sampler 21u; setViews 20u; setSamplers 21u ] |> accept "sampling state"
+
+let sampling () =
+    test "sampled textures are blended" 1 (fun _ contexts ->
+        let ctx = contexts.[0]
+        samplingScene ctx texelsA
+        submit ctx (clearAndDraw blue) |> accept "draw over blue"
+        expect "over blue" ctx 1u (spread overBlueA)
+        // SRC_ALPHA for color only: over transparent black, color is scaled by alpha and alpha is kept.
+        submit ctx ([ blendTarget 17u (overWord ||| (3u <<< 4)); packet 2u 1u [| 17u |] ] @ clearAndDraw transparent
+                    @ [ packet 2u 1u [| 11u |] ]) |> accept "draw with SRC_ALPHA"
+        let scaled = Array.concat [ [| 64uy; 0uy; 0uy; 128uy |]; [| 0uy; 16uy; 0uy; 64uy |]; white; transparent ]
+        expect "SRC_ALPHA color, ONE alpha" ctx 1u (spread scaled)
+        // The bound view sees new contents. Over transparent black the texels, including alpha, are unchanged.
+        transfer ctx 2u [| 0u; 1u; 0u; 0u; 1u; 1u; 1u; 0u; 0u |] green |> accept "update one texel"
+        let updated = Array.concat [ texelsA.[0 .. 3]; green; texelsA.[8 .. 15] ]
+        submit ctx (clearAndDraw transparent) |> accept "draw updated texture"
+        expect "updated texture" ctx 1u (spread updated)
+
+        // Two views of the target, neither of which may be sampled while drawing to it.
+        submit ctx [ view 22u 1u; view 23u 1u ] |> accept "views of the target"
+        for handle in [ 22u; 23u ] do
+            reject (sprintf "feedback through view %d" handle) (fun () -> submit ctx (setViews handle :: clearAndDraw white))
+            expect "target after feedback" ctx 1u (spread updated)
+            submit ctx (clearAndDraw transparent) |> accept "original view after feedback"
+            expect "original view after feedback" ctx 1u (spread updated)
+
+        // It may be sampled while drawing elsewhere, and sees what the same stream rendered.
+        boundTexture ctx 4u 2u 4u 3u pattern
+        submit ctx ([ clear green; surface 40u 4u; framebuffer [| 40u |]; setViews 22u ] @ clearAndDraw blue
+                    @ [ framebuffer [| 10u |]; setViews 20u ]) |> accept "sample a rendered target"
+        expect "sampled target" ctx 1u (solid green)
+        expect "copy of the sampled target" ctx 4u (solid green))
+
+/// As in atomicSubmit, each bad packet follows a valid prefix, which here samples another texture.
+let samplingRejections () =
+    test "rejected sampling state is atomic" 1 (fun _ contexts ->
+        let ctx = contexts.[0]
+        samplingScene ctx texelsA
+        boundTexture ctx 4u 8u 2u 2u texelsB
+        boundTexture ctx 5u 2u 4u 3u pattern
+        let prefix = [ view 30u 4u; sampler 31u; setViews 30u; setSamplers 31u ] @ clearAndDraw white
+        let patched (words: uint32[]) index value = Array.mapi (fun i word -> if i = index then value else word) words
+        let badView index value = packet 1u 6u (patched (viewWords 40u 2u) index value)
+        let goodView, goodSampler = viewWords 40u 2u, samplerWords 40u
+        let cases =
+            [ // shape
+              "short view", packet 1u 6u goodView.[.. 4]
+              "long view", packet 1u 6u (Array.append goodView [| 0u |])
+              "short sampler", packet 1u 7u goodSampler.[.. 7]
+              "long sampler", packet 1u 7u (Array.append goodSampler [| 0u |])
+              "empty view binding", packet 10u 0u [||]
+              "view binding without a slot", packet 10u 0u [| 1u |]
+              "empty sampler binding", packet 18u 0u [||]
+              "sampler binding without a slot", packet 18u 0u [| 1u |]
+              "view binding stage", packet 10u 0u [| 99u; 0u; 20u |]
+              "sampler binding stage", packet 18u 0u [| 99u; 0u; 21u |]
+              "view binding slot", packet 10u 0u [| 1u; max32; 20u |]
+              "sampler binding slot", packet 18u 0u [| 1u; max32; 21u |]
+              // names and types
+              "view handle 0", view 0u 2u
+              "view handle in use", view 20u 2u
+              "sampler handle 0", sampler 0u
+              "sampler handle in use", sampler 21u
+              "view of a missing resource", view 40u 99u
+              "view of a buffer", view 40u 3u
+              "missing view", setViews 99u
+              "missing sampler", setSamplers 99u
+              "sampler bound as a view", setViews 21u
+              "surface bound as a view", setViews 10u
+              "view bound as a sampler", setSamplers 20u
+              "view destroyed as a sampler", packet 3u 7u [| 20u |]
+              "sampler destroyed as a view", packet 3u 6u [| 21u |]
+              // bind masks
+              "view of a render-only texture", view 40u 5u
+              "surface of a sampled-only texture", surface 40u 2u
+              // contents
+              "view format", badView 2 0x0200001Fu
+              "view target", badView 2 0x03000043u
+              "view layer", badView 3 0x00010001u
+              "view last level", badView 4 0x0100u
+              "view first level", badView 4 0x0101u
+              "view swizzle selector", badView 5 0x68Fu
+              "view swizzle order", badView 5 0x60Au
+              "view swizzle padding", badView 5 0x1688u
+              "sampler compare", packet 1u 7u (patched goodSampler 1 (goodSampler.[1] ||| (1u <<< 15)))
+              // each differs from a blend state or shader accepted below in one field
+              "blend color subtract", blendTarget 40u (overWord ||| (1u <<< 1))
+              "blend alpha subtract", blendTarget 40u (overWord ||| (1u <<< 14))
+              "blend constant color factor", blendTarget 40u (overWord ||| (7u <<< 4))
+              "blend illegal source factor", blendTarget 40u (overWord ||| (0x1Fu <<< 4))
+              "blend illegal destination factor", blendTarget 40u (overWord ||| (0x1Fu <<< 9))
+              "blend reserved bit", blendTarget 40u (overWord ||| (1u <<< 31))
+              "fragment texture 1", sampleShader 40u 1 ]
+        submit ctx (clearAndDraw blue) |> accept "initial draw"
+        for label, bad in cases do
+            reject label (fun () -> submit ctx (prefix @ [ bad ]))
+            expect (label + ": prior pixels") ctx 1u (spread overBlueA)
+            reject (label + ": prefix view survived") (fun () -> submit ctx [ setViews 30u ])
+            reject (label + ": prefix sampler survived") (fun () -> submit ctx [ setSamplers 31u ])
+            // Without rebinding, draws still sample the original texture.
+            submit ctx (clearAndDraw transparent) |> accept (label + ": original bindings")
+            expect (label + ": original bindings") ctx 1u (spread texelsA)
+            submit ctx (clearAndDraw blue) |> accept (label + ": next draw")
+        // The prefix is valid by itself, and so are the objects that the cases corrupt.
+        submit ctx (prefix @ [ view 40u 2u; sampler 41u; blendOver 42u; sampleShader 43u 0 ]) |> accept "prefix alone"
+        let overWhiteB = Array.concat [ [| 127uy; 255uy; 127uy; 255uy |]; red; white; [| 255uy; 223uy; 223uy; 255uy |] ]
+        expect "prefix alone" ctx 1u (spread overWhiteB))
+
+let samplingLifetimes () =
+    test "sampling bindings are isolated and never revived" 2 (fun _ contexts ->
+        let a, b = contexts.[0], contexts.[1]
+        for ctx, texels, expected in [ a, texelsA, overBlueA; b, texelsB, overBlueB ] do
+            samplingScene ctx texels
+            submit ctx (clearAndDraw blue) |> accept "draw own texture"
+            expect "own texture" ctx 1u (spread expected)
+        // Names that exist only in a.
+        boundTexture a 5u 8u 2u 2u texelsA
+        submit a [ view 22u 2u; sampler 23u ] |> accept "a's private objects"
+        for label, foreign in [ "resource", view 24u 5u; "view", setViews 22u; "sampler", setSamplers 23u ] do
+            reject ("foreign " + label) (fun () -> submit b (foreign :: clearAndDraw white))
+        expect "b after foreign names" b 1u (spread overBlueB)
+
+        // Views 20 (bound) and 22 of the destroyed texture stay stale once its id is reused.
+        let stale label =
+            reject (label + ": draw") (fun () -> submit a (clearAndDraw white))
+            for handle in [ 20u; 22u ] do
+                reject (sprintf "%s: bind view %d" label handle) (fun () -> submit a [ setViews handle ])
+            expect (label + ": prior pixels") a 1u (spread overBlueA)
+        a.DestroyResource 2u |> accept "destroy sampled texture"
+        stale "destroyed texture"
+        boundTexture a 2u 8u 2u 2u texelsB
+        stale "reused texture id"
+        submit a ([ view 25u 2u; setViews 25u ] @ clearAndDraw blue) |> accept "new view on reused id"
+        expect "new view on reused id" a 1u (spread overBlueB)
+
+        let destroy kind handle = packet 3u kind [| handle |]
+        let breaks =
+            [ "unbound view", [ setViews 0u ], setViews 25u
+              "reused view id", [ destroy 6u 25u; view 25u 2u ], setViews 25u
+              "unbound sampler", [ setSamplers 0u ], setSamplers 21u
+              "reused sampler id", [ destroy 7u 21u; sampler 21u ], setSamplers 21u ]
+        for label, change, rebind in breaks do
+            submit a (change @ [ clear green ]) |> accept label
+            reject (label + ": draw") (fun () -> submit a (clearAndDraw white))
+            expect (label + ": prior pixels") a 1u (solid green)
+            submit a (rebind :: clearAndDraw blue) |> accept (label + ": rebind")
+            expect (label + ": rebind") a 1u (spread overBlueB)
+
+        // None of a's changes reached b's bindings.
+        submit b (clearAndDraw transparent) |> accept "b's bindings"
+        expect "b's bindings" b 1u (spread texelsB))
+
 let disposed () =
     test "disposed context" 1 (fun _ contexts ->
         let ctx = contexts.[0]
@@ -503,4 +717,7 @@ subcontexts ()
 atomicSubmit ()
 overdraw ()
 shaderBudgets ()
+sampling ()
+samplingRejections ()
+samplingLifetimes ()
 disposed ()

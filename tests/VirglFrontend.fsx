@@ -1,4 +1,6 @@
-// Replays two Mesa captures through the VirGL frontend, Render and two devices.
+// Replays Mesa captures through the VirGL frontend, Render and two devices: a pair of
+// triangles, and a pair of windows composited over a background. The first of each pair is
+// then turned into the second by changing its vertices or its texture in the live context.
 // tests/VirglState.fsx covers resource, transfer and state edge cases.
 // Build src/Frontends, src/Software and src/Render (Debug) first. Requires libvirglrenderer.so.1. No VM required.
 // EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 dotnet fsi --exec tests/VirglFrontend.fsx
@@ -16,6 +18,7 @@ open System.Collections.Generic
 open System.IO
 open System.Text
 open System.Text.Json
+open System.Text.Json.Nodes
 open Gpu.Virgl
 open Rbt.Gpu.Device
 open Rbt.Gpu.Render
@@ -38,8 +41,13 @@ type GuestEvent =
 /// Rgba is what glReadPixels returned: RGBA8, bottom row first.
 type Fixture = { Name: string; Width: int; Target: uint32; Events: GuestEvent[]; Rgba: byte[] }
 
-let loadFixture name : Fixture =
-    use document = JsonDocument.Parse(File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "virgl-input", name)))
+/// Size of every captured target.
+let targetWidth, targetHeight = 32, 24
+
+let readFixture name = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "virgl-input", name))
+
+let parseFixture name (json: string) : Fixture =
+    use document = JsonDocument.Parse json
     let hex (element: JsonElement) (field: string) = Convert.FromHexString(element.GetProperty(field).GetString())
     let numbers (element: JsonElement) (fields: string[]) =
         fields |> Array.map (fun field -> element.GetProperty(field).GetUInt32())
@@ -53,15 +61,44 @@ let loadFixture name : Fixture =
                                    "stride"; "layer_stride" |], hex element "data")
         | "submit" ->
             let bytes = hex element "data"
+            ensure (name + " has unaligned command bytes") (bytes.Length % 4 = 0)
             Submit(Array.init (bytes.Length / 4) (fun i -> BitConverter.ToUInt32(bytes, 4 * i)))
         | "unref" -> Unref(element.GetProperty("handle").GetUInt32())
         | op -> failwithf "Unknown fixture event %s" op
     let root = document.RootElement
+    let width, height = root.GetProperty("width").GetInt32(), root.GetProperty("height").GetInt32()
+    let rgba = hex root "rgba"
+    ensure (name + " has the wrong output dimensions")
+        (width = targetWidth && height = targetHeight && rgba.Length = 4 * width * height)
     { Name = name
-      Width = root.GetProperty("width").GetInt32()
+      Width = width
       Target = root.GetProperty("target").GetUInt32()
       Events = [| for element in root.GetProperty("events").EnumerateArray() do yield event element |]
-      Rgba = hex root "rgba" }
+      Rgba = rgba }
+
+let loadFixture name = parseFixture name (readFixture name)
+
+let assertLoaderRejects name =
+    let rejects (reason: string) (change: JsonNode -> unit) =
+        let root = JsonNode.Parse(readFixture name)
+        change root
+        let message =
+            try
+                parseFixture name (root.ToJsonString()) |> ignore
+                "accepted"
+            with error -> error.Message
+        ensure (sprintf "Loader: expected '%s', got '%s'" reason message) (message.Contains(reason, StringComparison.Ordinal))
+    /// Drop the first bytes of a hexadecimal field.
+    let shorten (node: JsonNode) (field: string) bytes =
+        let hex: string = node.[field].GetValue<string>()
+        node.[field] <- (JsonValue.Create(hex.Substring(2 * bytes)) :> JsonNode)
+    rejects "unaligned command bytes" (fun root ->
+        let submit = root.["events"].AsArray() |> Seq.find (fun event -> event.["op"].GetValue<string>() = "submit")
+        shorten submit "data" 1)
+    rejects "wrong output dimensions" (fun root -> shorten root "rgba" 4)
+    rejects "wrong output dimensions" (fun root -> // The byte count is still right.
+        root.["width"] <- (JsonValue.Create(targetHeight) :> JsonNode)
+        root.["height"] <- (JsonValue.Create(targetWidth) :> JsonNode))
 
 let streams (fixture: Fixture) = [ for event in fixture.Events do match event with Submit words -> yield words | _ -> () ]
 
@@ -83,11 +120,15 @@ let apply (ctx: Context) event = attempt ctx event |> ok "Guest event"
 /// Exact bytes in exact order: no channel, row or alpha normalization.
 let assertPixels label (fixture: Fixture) (expected: byte[]) (actual: byte[]) =
     ensure (sprintf "%s: got %d bytes, expected %d" label actual.Length expected.Length) (actual.Length = expected.Length)
-    let wrong = [| for i in 0 .. expected.Length - 1 do if expected.[i] <> actual.[i] then yield i |]
-    if wrong.Length > 0 then
-        let i = wrong.[0]
+    let mutable wrong = 0
+    let mutable first = 0
+    for i in 0 .. expected.Length - 1 do
+        if expected.[i] <> actual.[i] then
+            if wrong = 0 then first <- i
+            wrong <- wrong + 1
+    if wrong > 0 then
         failwithf "%s: %d bytes differ, first at x=%d row=%d channel=%d: expected %d, got %d"
-            label wrong.Length (i / 4 % fixture.Width) (i / 4 / fixture.Width) (i % 4) expected.[i] actual.[i]
+            label wrong (first / 4 % fixture.Width) (first / 4 / fixture.Width) (first % 4) expected.[first] actual.[first]
 
 /// Read the fixture's target back and compare all of it.
 let shows (ctx: Context) (fixture: Fixture) label expected =
@@ -117,18 +158,106 @@ let assertPair (first: Fixture) (second: Fixture) =
     ensure "Second capture is not the first one mirrored in green" (first.Width = second.Width && b = mirrored)
     ensure "Mirroring does not change the coverage" (Array.exists2 (fun p q -> p = blue && q <> blue) a b)
 
+// --- captured windows ---------------------------------------------------------------
+
+/// A capture that paints Background over the whole target, then composites Overlay.
+/// Both are 4x4 premultiplied RGBA8, tightly packed, bottom row first.
+/// Upload is the index of the event that uploads Overlay.
+type Window = { Fixture: Fixture; Background: byte[]; Overlay: byte[]; Upload: int }
+
+/// Event index and texels of each upload to a 4x4 RGBA8 texture.
+let texturePuts (fixture: Fixture) =
+    let handles =
+        set [ for event in fixture.Events do
+                match event with
+                | Create f when f.[1] = Pipe.Texture2D && f.[2] = Pipe.FmtR8G8B8A8Unorm && f.[4] = 4u && f.[5] = 4u ->
+                    yield f.[0]
+                | _ -> () ]
+    [ for i in 0 .. fixture.Events.Length - 1 do
+        match fixture.Events.[i] with
+        | Put(f, data) when handles.Contains f.[0] ->
+            ensure (fixture.Name + " uploads part of a texture") (f.[1..7] = [| 0u; 0u; 0u; 0u; 4u; 4u; 1u |])
+            let stride = if f.[8] = 0u then 16 else int f.[8]
+            yield i, Array.init 64 (fun at -> data.[at / 16 * stride + at % 16])
+        | _ -> () ]
+
+/// The expected image, computed from the textures alone. The window covers x=[4,28),
+/// y=[6,18); column maps its texel columns from left to right to texture columns.
+let composite blend (column: int -> int) (background: byte[]) (overlay: byte[]) : byte[] =
+    [| for y in 0 .. targetHeight - 1 do
+        for x in 0 .. targetWidth - 1 do
+            let below = 4 * (y / 6 * 4 + x / 8)
+            let inside = x >= 4 && x < 28 && y >= 6 && y < 18
+            let above = if inside then 4 * ((y - 6) / 3 * 4 + column ((x - 4) / 6)) else 0
+            for channel in 0 .. 3 do
+                let under, over = int background.[below + channel], int overlay.[above + channel]
+                if not inside then yield byte under
+                elif not blend then yield byte over
+                else
+                    // Nearest integer to under * (255 - alpha) / 255; 255 is odd, so there are no ties.
+                    let kept = 255 - int overlay.[above + 3]
+                    yield byte (over + (2 * under * kept + 255) / 510) |]
+
+/// The captures differ only in the bytes of one texture, which is the window.
+let windowPair (first: Fixture) (second: Fixture) : Window * Window =
+    ensure "Window captures have different targets or event counts"
+        (first.Target = second.Target && first.Events.Length = second.Events.Length)
+    let changed =
+        match [ for i in 0 .. first.Events.Length - 1 do if first.Events.[i] <> second.Events.[i] then yield i ] with
+        | [ i ] -> i
+        | found -> failwithf "Window captures differ in %d events, expected 1" found.Length
+    match first.Events.[changed], second.Events.[changed] with
+    | Put(f, _), Put(g, _) when f = g -> ()
+    | _ -> failwith "Window captures differ in more than uploaded bytes"
+    let window (fixture: Fixture) =
+        let background, overlay =
+            match texturePuts fixture |> List.partition (fun (i, _) -> i <> changed) with
+            | [ _, background ], [ _, overlay ] -> background, overlay
+            | _ -> failwithf "%s does not upload one background and one window" fixture.Name
+        ensure "Background is not opaque" (List.forall (fun i -> background.[i] = 255uy) [ 3 .. 4 .. 63 ])
+        ensure "Window is not premultiplied" (List.forall (fun i -> overlay.[i] <= overlay.[i ||| 3]) [ 0 .. 63 ])
+        ensure "Window does not have every alpha" (set [ for i in 3 .. 4 .. 63 -> overlay.[i] ] = set [ 0uy; 85uy; 170uy; 255uy ])
+        let mirrored x = 3 - x
+        composite true mirrored background overlay
+        |> assertPixels (fixture.Name + ", computed against Mesa") fixture fixture.Rgba
+        let flip (texels: byte[]) = texels |> Array.chunkBySize 16 |> Array.rev |> Array.concat
+        for label, wrong in [ "a window that is not mirrored", composite true id background overlay
+                              "a window that is not blended", composite false mirrored background overlay
+                              "upside-down textures", composite true mirrored (flip background) (flip overlay) ] do
+            ensure (sprintf "%s does not rule out %s" fixture.Name label) (wrong <> fixture.Rgba)
+        { Fixture = fixture; Background = background; Overlay = overlay; Upload = changed }
+    let pair = window first, window second
+    ensure "Changing the window does not change the image" (first.Rgba <> second.Rgba)
+    pair
+
 // --- Render evidence --------------------------------------------------------------
 
-/// What one Render draw consumes: its fragment shader as canonical RGIR, and the
-/// contents of every grant written to its vertex buffers.
-type DrawInputs = { Fragment: byte[]; Grants: byte[][] }
+/// A texture and sampler that a fragment shader samples together.
+type Sampled = { Texture: uint64; Texels: byte[]; Sampler: SamplerDescriptor }
+
+/// What one Render draw consumes: its pipeline, whose ID no other pipeline of the client
+/// ever has, its fragment shader as canonical RGIR, the contents of every grant written to
+/// its vertex buffers, what it samples, and how it blends.
+type DrawInputs =
+    { Pipeline: uint64; Fragment: byte[]; Grants: byte[][]; Samples: Sampled[]; Blend: BlendState option }
 
 /// Runs on the ring's worker. Read Draws only after a synchronous client call.
 type Trace() =
-    let shaders = Dictionary<uint64, byte[]>()
+    let shaders = Dictionary<uint64, Gpu.Ir.Kernel>()
     let pipelines = Dictionary<uint64, RenderPipelineDescriptor>()
     let uploads = Dictionary<uint64, ResizeArray<byte[]>>()
     let vertexBuffers = Dictionary<uint32, uint64>()
+    let buffers = Dictionary<uint64, byte[]>()
+    /// Width and uploaded texels. Every texture in these captures is RGBA8.
+    let textures = Dictionary<uint64, int * byte[]>()
+    let views = Dictionary<uint64, uint64>()
+    // Only the live ones of these three.
+    let samplers = Dictionary<uint64, SamplerDescriptor>()
+    let groups = Dictionary<uint64, BindGroupDescriptor>()
+    let layouts = HashSet<uint64>()
+    let boundGroups = Dictionary<uint32, uint64>()
+    /// Textures prepared since the last pass ended. The client refuses to prepare inside one.
+    let prepared = HashSet<uint64>()
     let mutable pipeline = 0UL
     let mutable work = 0
     let draws = ResizeArray<DrawInputs>()
@@ -141,31 +270,98 @@ type Trace() =
             uploads.Add(buffer, grants)
             grants
 
+    let writeTexels (source: byte[]) (offset: int) (pitch: uint32) (texture: GpuTexture) (x: uint32) (y: uint32) (w: uint32) (h: uint32) =
+        let width, texels = textures.[texture.Id]
+        let row = 4 * int w
+        let pitch = if pitch = 0u then row else int pitch
+        for line in 0 .. int h - 1 do
+            Buffer.BlockCopy(source, offset + line * pitch, texels, 4 * ((int y + line) * width + int x), row)
+
+    /// Combined bindings that the shader samples, from groups that match the pipeline.
+    let samplesOf (p: RenderPipelineDescriptor) (kernel: Gpu.Ir.Kernel) : Sampled[] =
+        let sampled =
+            kernel.Body.Instrs |> List.choose (fun instruction ->
+                match instruction with
+                | Gpu.Ir.Instr.SampleTexture(_, _, binding, _) -> Some(uint32 binding)
+                | _ -> Option.None)
+        [| for slot in 0 .. p.BindGroupLayouts.Length - 1 do
+            match boundGroups.TryGetValue(uint32 slot) with
+            | true, group when groups.[group].Layout = p.BindGroupLayouts.[slot] ->
+                for entry in groups.[group].Entries do
+                    match entry.Resource with
+                    | CombinedImageSamplerBinding(view, sampler) when List.contains entry.Binding sampled ->
+                        let texture = views.[view.Id]
+                        ensure (sprintf "Texture %d was not prepared before the pass that samples it" texture) (prepared.Contains texture)
+                        yield { Texture = texture
+                                Texels = Array.copy (snd textures.[texture])
+                                Sampler = samplers.[sampler.Id] }
+                    | _ -> ()
+            | _ -> () |]
+
     let draw count instances =
         if count > 0u && instances > 0u then
             let p = pipelines.[pipeline]
-            let fragment =
+            let fragment, samples =
                 match p.FragmentShader with
-                | Some shader -> shaders.[shader.Id]
-                | Option.None -> Array.empty
+                | Some shader ->
+                    let kernel = shaders.[shader.Id]
+                    Gpu.IrBinary.encode kernel, samplesOf p kernel
+                | Option.None -> Array.empty, Array.empty
             let grants = [| for slot in 0 .. p.VertexBuffers.Length - 1 do yield! grantsOf vertexBuffers.[uint32 slot] |]
-            draws.Add { Fragment = fragment; Grants = grants }
+            draws.Add { Pipeline = pipeline; Fragment = fragment; Grants = grants; Samples = samples; Blend = p.Targets.[0].Blend }
 
     member _.Draws = draws
     /// Commands so far, except the WaitIdle that synchronizes with the worker.
     member _.Work = work
+
+    /// Call once every context is disposed and the client is idle.
+    member _.AssertReleased() =
+        for kind, live in [ "sampler", samplers.Count; "bind group", groups.Count; "bind group layout", layouts.Count ] do
+            ensure (sprintf "%d %s handle(s) outlived their context" live kind) (live = 0)
 
     member _.Record(batch: Protocol.Batch) =
         for command in Codec.decode batch.Commands |> ok "Render batch" do
             work <- work + (match command with Protocol.Command.WaitIdle -> 0 | _ -> 1)
             match command with
             | Protocol.Command.CreateShaderModule(shader, { Source = IrKernel kernel }) ->
-                shaders.[shader.Id] <- Gpu.IrBinary.encode kernel
+                shaders.[shader.Id] <- kernel
             | Protocol.Command.CreateRenderPipeline(p, descriptor) -> pipelines.[p.Id] <- descriptor
-            | Protocol.Command.WriteBuffer(buffer, _, grant) -> (grantsOf buffer.Id).Add(batch.Grants.[grant])
-            | Protocol.Command.CopyBufferToBuffer(source, _, target, _, _) ->
+            | Protocol.Command.CreateBuffer(buffer, descriptor) ->
+                buffers.[buffer.Id] <- Array.zeroCreate (int descriptor.Size)
+            | Protocol.Command.WriteBuffer(buffer, offset, grant) ->
+                let data = batch.Grants.[grant]
+                (grantsOf buffer.Id).Add data
+                Buffer.BlockCopy(data, 0, buffers.[buffer.Id], int offset, data.Length)
+            | Protocol.Command.CopyBufferToBuffer(source, sourceOffset, target, targetOffset, size) ->
                 (grantsOf target.Id).AddRange(grantsOf source.Id)
-            | Protocol.Command.BeginRenderPass _ -> vertexBuffers.Clear()
+                Buffer.BlockCopy(buffers.[source.Id], int sourceOffset, buffers.[target.Id], int targetOffset, int size)
+            | Protocol.Command.CreateTexture(texture, descriptor) ->
+                let width, height = int descriptor.Width, int descriptor.Height
+                textures.[texture.Id] <- (width, Array.zeroCreate (4 * width * height))
+            | Protocol.Command.WriteTexture(texture, grant, pitch, w, h) ->
+                writeTexels batch.Grants.[grant] 0 pitch texture 0u 0u w h
+            | Protocol.Command.CopyBufferToTexture(source, offset, pitch, texture, x, y, w, h) ->
+                writeTexels buffers.[source.Id] (int offset) pitch texture x y w h
+            | Protocol.Command.CreateTextureView(view, texture, _) -> views.[view.Id] <- texture.Id
+            | Protocol.Command.CreateSampler(sampler, descriptor) -> samplers.Add(sampler.Id, descriptor)
+            | Protocol.Command.DestroySampler sampler ->
+                ensure "Destroyed a sampler that is not live" (samplers.Remove(sampler.Id))
+            | Protocol.Command.CreateBindGroupLayout(layout, _) ->
+                ensure "Created a bind group layout twice" (layouts.Add(layout.Id))
+            | Protocol.Command.DestroyBindGroupLayout layout ->
+                ensure "Destroyed a bind group layout that is not live" (layouts.Remove(layout.Id))
+            | Protocol.Command.CreateBindGroup(group, descriptor) -> groups.Add(group.Id, descriptor)
+            | Protocol.Command.DestroyBindGroup group ->
+                ensure "Destroyed a bind group that is not live" (groups.Remove(group.Id))
+            | Protocol.Command.PrepareSampledTexture texture -> prepared.Add(texture.Id) |> ignore
+            | Protocol.Command.EndRenderPass -> prepared.Clear()
+            | Protocol.Command.BeginRenderPass pass ->
+                vertexBuffers.Clear()
+                boundGroups.Clear()
+                // Rendering replaces what was uploaded, so only later uploads count.
+                for attachment in pass.ColorAttachments do
+                    Array.Clear(snd textures.[views.[attachment.View.Id]])
+            | Protocol.Command.SetBindGroup(slot, group) -> boundGroups.[slot] <- group.Id
             | Protocol.Command.SetRenderPipeline p -> pipeline <- p.Id
             | Protocol.Command.SetVertexBuffer(slot, buffer, _) -> vertexBuffers.[slot] <- buffer.Id
             | Protocol.Command.Draw(count, instances, _, _) -> draw count instances
@@ -258,47 +454,55 @@ let assertAtomic (client: IGpuDevice) (fixture: Fixture) =
     ctx.Submit paintWhite |> ok "Clear alone"
     shows "After clear alone" (Array.create fixture.Rgba.Length 255uy)
 
-/// The only packet of this kind in the capture, verbatim and with its header.
+/// The wanted packets of the capture in order, verbatim and with their headers.
+let capturedPackets (fixture: Fixture) (wanted: DecodedCommand -> bool) : uint32[] list =
+    [ for words in streams fixture do
+        for p in packets words do
+            if wanted p then yield words.[p.Offset .. p.Offset + p.PayloadLen] ]
+
+/// The only packet of this kind in the capture.
 let capturedPacket (fixture: Fixture) command =
-    match [ for words in streams fixture do
-                for p in packets words do
-                    if p.Cmd = command then yield words.[p.Offset .. p.Offset + p.PayloadLen] ] with
+    match capturedPackets fixture (fun p -> p.Cmd = command) with
     | [ packet ] -> packet
     | found -> failwithf "%s has %d packets of command %d, expected 1" fixture.Name found.Length command
 
-/// The same stream, but the last MOV, which is the fragment shader's, is a TEX.
+/// The same stream, but the last MOV, which is the fragment shader's, is a DDX.
 let withUnsupportedOpcode (words: uint32[]) =
     let bytes = Array.zeroCreate<byte> (4 * words.Length)
     Buffer.BlockCopy(words, 0, bytes, 0, bytes.Length)
     let at = Encoding.Latin1.GetString(bytes).LastIndexOf(" MOV ", StringComparison.Ordinal)
     ensure "Guest stream has no MOV" (at >= 0)
-    Encoding.ASCII.GetBytes(" TEX ").CopyTo(bytes, at)
+    Encoding.ASCII.GetBytes(" DDX ").CopyTo(bytes, at)
     let changed = Array.zeroCreate<uint32> words.Length
     Buffer.BlockCopy(bytes, 0, changed, 0, bytes.Length)
     let expected =
         shadersIn words |> List.map (fun (stage, text) ->
-            stage, (if stage = Pipe.ShaderFragment then text.Replace(" MOV ", " TEX ") else text))
-    ensure "TEX is not the only change to the guest's shaders" (shadersIn changed = expected && expected <> shadersIn words)
+            stage, (if stage = Pipe.ShaderFragment then text.Replace(" MOV ", " DDX ") else text))
+    ensure "DDX is not the only change to the guest's shaders" (shadersIn changed = expected && expected <> shadersIn words)
     changed
 
-/// Before a guest event is applied, its unsupported variant must be refused without any
-/// Render command. The event itself then reuses the same resource, sub-context and object IDs.
+/// The event must be refused for this reason, without any Render command.
+let assertRefused (ctx: Context) (work: unit -> int) (label: string) (reason: string) event =
+    let before = work ()
+    match attempt ctx event with
+    | Error message when message.Contains(reason, StringComparison.Ordinal) -> ()
+    | result -> failwithf "%s: expected Error containing '%s', got %A" label reason result
+    ensure (label + " reached Render") (work () = before)
+
+/// Before a guest event is applied, its unsupported variant must be refused.
+/// The event itself then reuses the same resource, sub-context and object IDs.
 let assertRefusedVariant (ctx: Context) (work: unit -> int) (fixture: Fixture) event =
-    let refused label (reason: string) variant =
-        let before = work ()
-        match attempt ctx variant with
-        | Error message when message.Contains(reason, StringComparison.Ordinal) -> ()
-        | result -> failwithf "%s: expected Error containing '%s', got %A" label reason result
-        ensure (label + " reached Render") (work () = before)
+    let refused = assertRefused ctx work
     match event with
     | Create f when f.[1] = Pipe.Buffer ->
         refused "4 MiB + 1 byte vertex buffer" "too large" (Create(Array.updateAt 4 4194305u f))
     | Create f ->
         refused "4097x1 texture" "too large" (Create(f |> Array.updateAt 4 4097u |> Array.updateAt 5 1u))
     | Submit words ->
-        refused "guest stream with TEX" "unsupported instruction" (Submit(withUnsupportedOpcode words))
+        // Any reason will do: the unchanged stream is accepted right after this.
+        refused "guest stream with DDX" "" (Submit(withUnsupportedOpcode words))
         // Draws if the refused stream left its sub-context current with bindings.
-        ctx.Submit(capturedPacket fixture ContextCmd.DrawVbo) |> rejected "Draw after guest stream with TEX"
+        ctx.Submit(capturedPacket fixture ContextCmd.DrawVbo) |> rejected "Draw after guest stream with DDX"
     | _ -> ()
 
 // --- live vertex buffer -----------------------------------------------------------------
@@ -352,12 +556,131 @@ let assertLiveVertices (ctx: Context) (draws: unit -> int) (observe: string -> b
     ctx.Submit(capturedPacket fixture ContextCmd.SetVertexBuffers) |> ok "Captured vertex binding"
     redraw "recreated and rebound vertices" fixture.Rgba
 
+// --- composited window --------------------------------------------------------------------
+
+/// Replay a window capture into a fresh ctx and check what its two draws consumed. ctx is
+/// left as the guest left it, so a caller can go on to change it and observe again.
+/// draws takes the Render draws since its last call; observe checks and reports an image.
+let assertWindow (ctx: Context) (draws: unit -> DrawInputs[]) (observe: string -> byte[] -> unit) (window: Window) : DrawInputs[] =
+    for event in window.Fixture.Events do apply ctx event
+    observe "captured window" window.Fixture.Rgba
+    match draws () with
+    | [| below; above |] as drawn ->
+        for label, draw, texels in [ "Background", below, window.Background; "Window", above, window.Overlay ] do
+            ensure (label + " draw has no granted vertex input") (draw.Grants.Length > 0)
+            match draw.Samples with
+            | [| sampled |] -> ensure (label + " draw does not sample the captured upload") (sampled.Texels = texels)
+            | samples -> failwithf "%s draw samples %d bound textures, expected 1" label samples.Length
+        ensure "Both draws sample the same texture" (below.Samples.[0].Texture <> above.Samples.[0].Texture)
+        let over: BlendComponent =
+            { SrcFactor = BlendFactor.One; DstFactor = BlendFactor.OneMinusSrcAlpha; Operation = BlendOperation.Add }
+        let premultiplied: BlendState = { Color = over; Alpha = over }
+        ensure "Background draw blends" below.Blend.IsNone
+        ensure "Window draw does not blend premultiplied alpha" (above.Blend = Some premultiplied)
+        drawn
+    | drawn -> failwithf "%s made %d Render draws, expected 2" window.Fixture.Name drawn.Length
+
+/// For the background draw and then the window draw: the captured packets that bind its
+/// view, sampler and blend state, and its DRAW_VBO. Shaders and vertices stay bound.
+let windowDraws (fixture: Fixture) =
+    let headers =
+        [ virglCmd0 ContextCmd.SetSamplerViews 0 3
+          virglCmd0 ContextCmd.BindSamplerStates 0 3
+          virglCmd0 ContextCmd.BindObject ObjectType.Blend 1
+          virglCmd0 ContextCmd.DrawVbo 0 12 ]
+    let found = capturedPackets fixture (fun p -> List.contains (virglCmd0 p.Cmd p.ObjType p.PayloadLen) headers)
+    ensure (fixture.Name + " does not bind a view, a sampler and a blend state before each of two draws")
+        (List.map Array.head found = headers @ headers)
+    List.splitAt headers.Length found
+
+/// Change only the window texture of a context that has just drawn window, whose draws were
+/// captured. The background covers the whole target, so redrawing it removes the old window.
+/// work counts Render commands; draws and observe are as for assertWindow.
+let assertLiveTexture (ctx: Context) (work: unit -> int) (draws: unit -> DrawInputs[]) (observe: string -> byte[] -> unit)
+                      (window: Window) (other: Window) (captured: DrawInputs[]) =
+    let fixture = window.Fixture
+    let fields, original, replacement =
+        match fixture.Events.[window.Upload], other.Fixture.Events.[other.Upload] with
+        | Put(fields, original), Put(_, replacement) -> fields, original, replacement
+        | _ -> failwith "Window upload is not a transfer"
+    let texture = fields.[0]
+    let below, above = windowDraws fixture
+    let backgroundOnly = composite true id window.Background (Array.zeroCreate 64)
+
+    let creates = capturedPackets fixture (fun p -> p.Cmd = ContextCmd.CreateObject)
+    let unusedHandle = 1u + (creates |> List.map (fun packet -> packet.[1]) |> List.max)
+    let windowView =
+        creates |> List.find (fun packet ->
+            packet.[0] = virglCmd0 ContextCmd.CreateObject ObjectType.SamplerView 6 && packet.[2] = texture)
+    let createView resource = windowView |> Array.updateAt 1 unusedHandle |> Array.updateAt 2 resource
+    /// The window draw, but sampling the view with the unused handle.
+    let aboveUnused = Array.updateAt 3 unusedHandle (List.head above) :: List.tail above
+
+    /// Submit one draw, which must match a captured one in all but its texels and, if the
+    /// texture was recreated, the identity of that texture.
+    let draw label packets (like: DrawInputs) texels recreated expected =
+        ctx.Submit(Array.concat packets) |> ok label
+        observe label expected
+        match draws () with
+        | [| drawn |] ->
+            ensure (label + ": pipeline, shaders, vertices or blending are not the captured ones")
+                ({ drawn with Samples = like.Samples } = like)
+            match drawn.Samples with
+            | [| sampled |] ->
+                let before = like.Samples.[0]
+                ensure (label + ": sampler is not the captured one") (sampled.Sampler = before.Sampler)
+                ensure (label + ": sampled texels are not the latest upload") (sampled.Texels = texels)
+                ensure (label + ": sampled the wrong texture object") ((sampled.Texture <> before.Texture) = recreated)
+            | samples -> failwithf "%s: sampled %d bound textures, expected 1" label samples.Length
+        | drawn -> failwithf "%s: made %d Render draws, expected 1" label drawn.Length
+    let drawBackground label packets = draw label packets captured.[0] window.Background false backgroundOnly
+    /// The image must still be the expected one after the refusal.
+    let refused label reason expected event =
+        assertRefused ctx work label reason event
+        shows ctx fixture ("After refused " + label) expected
+        printfn "  refused %s (%s), image unchanged" label reason
+
+    let upload = Array.copy replacement
+    apply ctx (Put(fields, upload))
+    Array.fill upload 0 upload.Length 0uy // The transfer must have taken a snapshot.
+    drawBackground "background after replacing the window texture" below
+    draw "replaced window texture" above captured.[1] other.Overlay false other.Fixture.Rgba
+
+    // The original texels, so that any this wrote would show in the next window draw.
+    refused "transfer past the right edge" "exceeds the resource" other.Fixture.Rgba
+        (Put(Array.updateAt 2 1u fields, original))
+    drawBackground "background after refused transfer" below
+
+    // The view and its binding are valid, and only the draw is not. None of them may last:
+    // the next draw binds nothing, and the unused handle is still free further down.
+    refused "window draw that samples its own target" "samples its own color buffer" backgroundOnly
+        (Submit(Array.concat (createView fixture.Target :: aboveUnused)))
+    drawBackground "background with the bindings from before refused feedback" [ List.last below ]
+    draw "replaced window texture after refusals" above captured.[1] other.Overlay false other.Fixture.Rgba
+
+    // The same ID, size and original texels, but not the texture that the view is of.
+    let create = fixture.Events |> Array.find (function Create f -> f.[0] = texture | _ -> false)
+    for event in [ Unref texture; create; Put(fields, original) ] do apply ctx event
+    refused "window draw with a stale view binding" "unbound object" other.Fixture.Rgba (Submit(List.last above))
+    refused "rebinding the stale view" "destroyed resource" other.Fixture.Rgba (Submit(List.head above))
+    drawBackground "background after recreating the window texture" (createView texture :: below)
+    draw "recreated window texture through a fresh view" aboveUnused captured.[1] window.Overlay true fixture.Rgba
+
+/// Both captures drew in the same way, except for the texels of the window.
+let assertSameDraws (first: DrawInputs[]) (second: DrawInputs[]) =
+    Array.iter2 (fun (a: DrawInputs) (b: DrawInputs) ->
+        ensure "Window captures drew with different fragment RGIR" (a.Fragment = b.Fragment)
+        ensure "Window captures drew with different vertex grants" (a.Grants = b.Grants)
+        ensure "Window captures drew with different samplers" (a.Samples.[0].Sampler = b.Samples.[0].Sampler)) first second
+    ensure "Window captures sampled the same background and window"
+        (first.[0].Samples.[0].Texels = second.[0].Samples.[0].Texels
+         && first.[1].Samples.[0].Texels <> second.[1].Samples.[0].Texels)
+
 // --- cases ------------------------------------------------------------------------------
 
-/// Owns device. Calls inspect after each draw it reports, first when nothing but the
-/// capture has run. With another fixture, also tests replacing the vertices by its own.
-/// The result describes only the captured draw.
-let run name (device: IGpuDevice) (inspect: string -> byte[] -> string) (other: Fixture option) (fixture: Fixture) : DrawInputs =
+/// Owns device. Runs body with a Render client for it and the trace of that client.
+/// Body must dispose its contexts, which must release their sampling objects.
+let withClient (device: IGpuDevice) (body: IGpuDevice -> Trace -> 'T) : 'T =
     let trace = Trace()
     use connection = new Provider.Connection(device)
     let execute (batch: Protocol.Batch) =
@@ -365,61 +688,113 @@ let run name (device: IGpuDevice) (inspect: string -> byte[] -> string) (other: 
         connection.Execute batch
     use ring = new Transport.Ring(4, execute)
     use client = Client.create (ring :> Protocol.ITransport)
-    let captured () =
+    let result = body client trace
+    client.WaitIdle()
+    trace.AssertReleased()
+    result
+
+/// Check the image Render returns, then have inspect check how the device made it.
+let observeWith name (inspect: string -> byte[] -> string) (client: IGpuDevice) (ctx: Context) (fixture: Fixture)
+                label (expected: byte[]) =
+    shows ctx fixture label expected
+    client.WaitIdle() // The worker is done with the trace, and with anything inspect reads.
+    let native = inspect label expected
+    printfn "%s %s, %s: 0 of %d bytes differ%s" name fixture.Name label expected.Length native
+
+/// Owns device. Calls inspect after each draw it reports, first when nothing but the
+/// capture has run. With another fixture, also tests replacing the vertices by its own.
+/// The result describes only the captured draws.
+let runTriangle (other: Fixture option) (fixture: Fixture) name device inspect : DrawInputs[] =
+    withClient device (fun client trace ->
+        let captured () =
+            use ctx = new Context(client)
+            let observe = observeWith name inspect client ctx fixture
+            let work () =
+                client.WaitIdle()
+                trace.Work
+            for event in fixture.Events do
+                assertRefusedVariant ctx work fixture event
+                apply ctx event
+            observe "captured draw" fixture.Rgba
+            let drawn = trace.Draws.ToArray()
+            ensure "Render stream never draws" (drawn.Length > 0)
+            for draw in drawn do
+                ensure "Render draw has no fragment shader" (draw.Fragment.Length > 0)
+                ensure "Render draw has no granted vertex input" (draw.Grants.Length > 0)
+            let draws () =
+                client.WaitIdle()
+                trace.Draws.Count
+            other |> Option.iter (assertLiveVertices ctx draws observe fixture)
+            drawn
+        let drawn = captured ()
+        assertAtomic client fixture
+        drawn)
+
+/// Owns device. With another window, also tests replacing the window texture by its own.
+/// The result describes only the captured draws.
+let runWindow (other: Window option) (window: Window) name device inspect : DrawInputs[] =
+    withClient device (fun client trace ->
         use ctx = new Context(client)
-        let observe label expected =
-            shows ctx fixture label expected
-            client.WaitIdle() // The worker is done with the trace, and with anything inspect reads.
-            let native = inspect label expected
-            printfn "%s %s, %s: %d pixels covered, 0 of %d bytes differ%s"
-                name fixture.Name label (covered expected) expected.Length native
+        let observe = observeWith name inspect client ctx window.Fixture
         let work () =
             client.WaitIdle()
             trace.Work
-        for event in fixture.Events do
-            assertRefusedVariant ctx work fixture event
-            apply ctx event
-        observe "captured draw" fixture.Rgba
-        let drawn =
-            match Seq.tryLast trace.Draws with
-            | Some drawn -> drawn
-            | Option.None -> failwith "Render stream never draws"
-        ensure "Render draw has no fragment shader" (drawn.Fragment.Length > 0)
-        ensure "Render draw has no granted vertex input" (drawn.Grants.Length > 0)
         let draws () =
             client.WaitIdle()
-            trace.Draws.Count
-        other |> Option.iter (assertLiveVertices ctx draws observe fixture)
-        drawn
-    let drawn = captured ()
-    assertAtomic client fixture
-    drawn
+            let drawn = trace.Draws.ToArray()
+            trace.Draws.Clear()
+            drawn
+        let captured = assertWindow ctx draws observe window
+        other |> Option.iter (fun other -> assertLiveTexture ctx work draws observe window other captured)
+        captured)
 
-let software other fixture =
-    run "Software" (Rbt.Gpu.Software.SoftwareDevice.create () |> ok "Software device") (fun _ _ -> "") other fixture
+/// Each of these gives a case a new device, and the check of what that device did.
+let software (_: Fixture) case =
+    case "Software" (Rbt.Gpu.Software.SoftwareDevice.create () |> ok "Software device") (fun (_: string) (_: byte[]) -> "")
 
-let virgl other fixture =
+let virgl (fixture: Fixture) case =
     let observed = ResizeArray<uint32[] * byte[]>()
     let device = VirglFrontendHost.device (fun words pixels -> observed.Add((words, pixels)))
-    let drawn = run "VirGL" device (assertNative fixture observed) other fixture
+    let drawn = case "VirGL" device (assertNative fixture observed)
     assertTranslated fixture observed // Whatever ran after the last inspected draw.
     drawn
 
+let describe (fixture: Fixture) detail =
+    printfn "Fixture %s: %dx%d RGBA8, %s, %d stream words"
+        fixture.Name fixture.Width (fixture.Rgba.Length / 4 / fixture.Width) detail (streams fixture |> List.sumBy Array.length)
+
+assertLoaderRejects "triangle.json"
 let triangle, alternate = loadFixture "triangle.json", loadFixture "triangle-alt.json"
 assertPair triangle alternate
 for fixture in [ triangle; alternate ] do
-    printfn "Fixture %s: %dx%d RGBA8, %d vertex bytes, %d stream words"
-        fixture.Name fixture.Width (fixture.Rgba.Length / 4 / fixture.Width)
-        (snd (vertexPut fixture)).Length (streams fixture |> List.sumBy Array.length)
+    describe fixture (sprintf "%d pixels covered, %d vertex bytes" (covered fixture.Rgba) (snd (vertexPut fixture)).Length)
 
-// Both devices run, so one failure cannot hide the other.
+/// Loaded by the window cases, so that a bad or missing capture fails them, not the triangles.
+let windows =
+    lazy (
+        let first, second = windowPair (loadFixture "window.json") (loadFixture "window-alt.json")
+        for window in [ first; second ] do describe window.Fixture "composited window"
+        first, second)
+
+let triangleCase render =
+    let first: DrawInputs = render triangle (runTriangle (Some alternate) triangle) |> Array.last
+    let second: DrawInputs = render alternate (runTriangle Option.None alternate) |> Array.last
+    ensure "Captures drew with the same vertex grants" (first.Grants <> second.Grants)
+    ensure "Captures drew with the same fragment RGIR" (first.Fragment <> second.Fragment)
+
+let windowCase render =
+    let first, second = windows.Force()
+    assertSameDraws (render first.Fixture (runWindow (Some second) first)) (render second.Fixture (runWindow Option.None second))
+
+// Every case runs, so one failure cannot hide another.
 let failures =
-    [ "Software", software; "VirGL", virgl ]
-    |> List.filter (fun (name, render) ->
+    [ "Software triangles", (fun () -> triangleCase software)
+      "Software windows", (fun () -> windowCase software)
+      "VirGL triangles", (fun () -> triangleCase virgl)
+      "VirGL windows", (fun () -> windowCase virgl) ]
+    |> List.filter (fun (name, check) ->
         try
-            let first, second = render (Some alternate) triangle, render Option.None alternate
-            ensure "Captures drew with the same vertex grants" (first.Grants <> second.Grants)
-            ensure "Captures drew with the same fragment RGIR" (first.Fragment <> second.Fragment)
+            check ()
             printfn "PASS: %s" name
             false
         with error ->

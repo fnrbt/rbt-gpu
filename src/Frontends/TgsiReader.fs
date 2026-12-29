@@ -6,8 +6,8 @@ open System.Globalization
 open Gpu.Ir
 
 // Straight-line subset of the text written by Mesa's tgsi_dump: float4 registers,
-// MOV/ADD/MUL/MAD, perspective varyings and one color target. Anything else fails
-// the entire translation.
+// MOV/ADD/MUL/MAD, fragment TEX from 2D float textures, perspective varyings and one
+// color target. Anything else fails the entire translation.
 
 exception private InvalidShader of string
 let private reject message = raise (InvalidShader message)
@@ -25,6 +25,8 @@ type private File = In | Out | Temp | Imm
 /// Value of one register component. Moves only copy these, without emitting IR.
 [<RequireQualifiedAccess>]
 type private Lane =
+    /// Outside the declaration's mask: neither readable nor writable.
+    | Undeclared
     | Unwritten
     | Constant of float32
     | Component of source:ValueId * width:int * channel:int
@@ -46,8 +48,10 @@ let private isWhole (id:ValueId) (lanes:Lane[]) =
 
 // Varying locations: GENERIC[0..7] then COLOR[0..1].
 let private positionLocation = -1
-let private varyingName location =
-    if location < 8 then "GENERIC" + string location else "COLOR" + string (location-8)
+/// A partial mask is part of the name, so that linking also compares masks.
+let private varyingName location (mask:int[]) =
+    let name = if location < 8 then "GENERIC" + string location else "COLOR" + string (location-8)
+    if mask.Length = 4 then name else name + "_" + String(mask |> Array.map (fun i -> "xyzw"[i]))
 
 /// Single forward pass over one line. The text has no control characters, so NUL
 /// can stand for the end of the line.
@@ -142,8 +146,8 @@ type private Scanner(line:string) =
         check (Single.IsFinite x) "immediate is not finite"
         x
 
-let private scanFile (s:Scanner) =
-    match s.Word() with
+let private fileOf word =
+    match word with
     | "IN" -> File.In
     | "OUT" -> File.Out
     | "TEMP" -> File.Temp
@@ -154,6 +158,25 @@ let private lastIndex file =
     match file with
     | File.In | File.Out -> 15
     | File.Temp | File.Imm -> 63
+
+/// Sampler and sampler view slots, which are tracked in 32-bit masks.
+let private lastSlot = 15
+/// A bracketed index or inclusive range.
+let private scanRange (s:Scanner) limit =
+    s.Expect('[')
+    let first = s.Nat(limit)
+    let last =
+        if s.Try('.') then
+            s.Expect('.')
+            s.Nat(limit)
+        else first
+    s.Expect(']')
+    check (first <= last) "reversed register range"
+    struct(first,last)
+/// The only supported texture target. It starts with a digit, so it is not a Word.
+let private scan2D (s:Scanner) =
+    s.Comma()
+    check (s.Try('2') && s.Try('D')) "unsupported texture target"
 
 /// `capacity` bounds the binary TGSI words that the text assembles to.
 let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
@@ -182,11 +205,15 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
     let outputs = SortedDictionary<int,int>()
     let properties = HashSet<string>()
     let extracted = Dictionary<struct(ValueId*int),ValueId>()
+    // Slot masks: declared SAMP and SVIEW, and those sampled by TEX.
+    let samplers = ref 0u
+    let views = ref 0u
+    let sampled = ref 0u
 
     // --- values ---
     let scalar lane : ValueId =
         match lane with
-        | Lane.Unwritten -> reject "component is never written"
+        | Lane.Undeclared | Lane.Unwritten -> reject "component is never written"
         | Lane.Constant x -> value (fun v -> Instr.Const(v,Scalar F32,CF32 x))
         | Lane.Component(id,1,_) -> id
         | Lane.Component(id,_,channel) ->
@@ -251,32 +278,34 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         | "GENERIC" when (vertex || file = File.In) && index < 8 -> index
         | "COLOR" when (vertex || file = File.In) && index < 2 -> 8+index
         | _ -> reject "unsupported semantic"
-    let declare (s:Scanner) =
-        charge 2u // declaration and range
-        s.Space()
-        let file = scanFile s
+    /// Add the slots of a SAMP or SVIEW declaration to `declared`.
+    let declareSlots (s:Scanner) (declared:uint32 ref) =
+        check (not vertex) "textures are only supported in fragment shaders"
+        let struct(first,last) = scanRange s lastSlot
+        let slots = ((1u <<< (last-first+1)) - 1u) <<< first
+        check (declared.Value &&& slots = 0u) "duplicate sampler or sampler view declaration"
+        declared.Value <- declared.Value ||| slots
+    let declareRegister (s:Scanner) file =
         check (file <> File.Imm) "immediates are not declared with DCL"
-        s.Expect('[')
-        let first = s.Nat(lastIndex file)
-        let last =
-            if s.Try('.') then
-                s.Expect('.')
-                s.Nat(lastIndex file)
-            else first
-        s.Expect(']')
-        check (first <= last) "reversed register range"
+        let struct(first,last) = scanRange s (lastIndex file)
         let mask = s.Mask()
         let varying = (file = File.Out || (file = File.In && not vertex))
         check (not varying || first = last) "register range with a semantic"
-        check (mask.Length = 4 || (file = File.In && not vertex)) "partial register declaration"
+        // Only the interface between the stages can be partial, which excludes POSITION below.
+        let interstage = (file = (if vertex then File.Out else File.In))
+        check (mask.Length = 4 || interstage) "partial register declaration"
         for i in first..last do
-            check (registers.TryAdd(struct(file,i),Array.create 4 Lane.Unwritten)) "duplicate register declaration"
+            let lanes = Array.create 4 Lane.Undeclared
+            for lane in mask do lanes[lane] <- Lane.Unwritten
+            check (registers.TryAdd(struct(file,i),lanes)) "duplicate register declaration"
+        /// Load the declared lanes, which are packed in increasing order.
         let load register location name =
             check (inputs.TrueForAll(fun d -> d.Index <> location)) "duplicate input semantic"
-            inputs.Add { Index=location; Ty=float4; Name=name }
-            let v = value (fun v -> Instr.LoadInput(v,float4,location))
+            let width = mask.Length
+            inputs.Add { Index=location; Ty=floats width; Name=name }
+            let v = value (fun v -> Instr.LoadInput(v,floats width,location))
             let lanes = registers[struct(file,register)]
-            for i in mask do lanes[i] <- Lane.Component(v,4,i)
+            mask |> Array.iteri (fun channel lane -> lanes[lane] <- Lane.Component(v,width,channel))
         match file with
         | File.In when vertex -> for i in first..last do load i i ("ATTRIBUTE" + string i)
         | File.In ->
@@ -284,12 +313,25 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
             charge 1u // interpolation
             s.Comma()
             check (s.Word() = "PERSPECTIVE") "unsupported interpolation"
-            load first location (varyingName location)
+            load first location (varyingName location mask)
         | File.Out ->
             let location = semantic s file
+            check (mask.Length = 4 || location <> positionLocation) "partial position declaration"
             check (not (outputs.ContainsKey location)) "duplicate output semantic"
             outputs.Add(location,first)
         | _ -> if s.More() then check (s.Word() = "LOCAL") "unsupported temporary qualifier"
+    let declare (s:Scanner) =
+        charge 2u // declaration and range
+        s.Space()
+        match s.Word() with
+        | "SAMP" -> declareSlots s samplers
+        | "SVIEW" ->
+            charge 1u // target and return types
+            declareSlots s views
+            scan2D s
+            s.Comma()
+            check (s.Word() = "FLOAT") "unsupported texture return type"
+        | word -> declareRegister s (fileOf word)
         s.Done()
     let mutable immediates = 0
     let immediate (s:Scanner) index =
@@ -319,7 +361,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
     /// A source or destination operand: one word, including its modifiers.
     let register (s:Scanner) =
         charge 1u
-        let file = scanFile s
+        let file = fileOf (s.Word())
         s.Expect('[')
         let index = s.Nat(lastIndex file)
         s.Expect(']')
@@ -333,13 +375,30 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         let struct(_,lanes) = register s
         let swizzle = s.Swizzle()
         let x = mask |> Array.map (fun i -> lanes[swizzle[i]])
-        check (not (Array.contains Lane.Unwritten x)) "read of an undeclared or unwritten component"
+        check (x |> Array.forall (fun lane -> lane <> Lane.Undeclared && lane <> Lane.Unwritten)) "read of an undeclared or unwritten component"
         if negated then negate x else x
+    /// All four lanes of a texel, sampled at the xy of the swizzled source.
+    let sample (s:Scanner) : Lane[] =
+        check (not vertex) "textures are only supported in fragment shaders"
+        charge 2u // texture token and sampler operand
+        let coordinates = source s [|0;1|]
+        s.Comma()
+        check (s.Word() = "SAMP") "expected a sampler"
+        s.Expect('[')
+        let slot = s.Nat(lastSlot)
+        s.Expect(']')
+        scan2D s
+        // SAMP and SVIEW declare the same slots, as checked before any instruction.
+        check (samplers.Value &&& (1u <<< slot) <> 0u) "undeclared sampler"
+        sampled.Value <- sampled.Value ||| (1u <<< slot)
+        let uv = gather coordinates
+        components (value (fun v -> Instr.SampleTexture(v,float4,slot,uv))) 4
     let instruction (s:Scanner) opcode =
         s.Space()
         let struct(file,target) = register s
         check (file = File.Out || file = File.Temp) "register file is not writable"
         let mask = s.Mask()
+        check (mask |> Array.forall (fun lane -> target[lane] <> Lane.Undeclared)) "write to an undeclared component"
         let result =
             match opcode with
             | "MOV" -> source s mask
@@ -352,6 +411,9 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
                 let y = source s mask
                 let z = source s mask
                 bin BinOp.Add (bin BinOp.Mul x y) z
+            | "TEX" ->
+                let texel = sample s
+                mask |> Array.map (fun i -> texel[i])
             | _ -> reject "unsupported instruction"
         s.Done()
         // Every source is read by now, so MOV TEMP[0].xy, TEMP[0].yxzw swaps.
@@ -382,7 +444,9 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
             check (next >= section && (next = 2 || not labelled)) "misplaced line"
             if next = 2 then
                 charge 1u // instruction or END, without operands
-                if section < 2 then labels <- labelled
+                if section < 2 then
+                    labels <- labelled
+                    check (samplers.Value = views.Value) "samplers and sampler views do not match"
                 check (labelled = labels) "inconsistent instruction labels"
             section <- next
             match keyword with
@@ -416,11 +480,18 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
             let position = value (fun v -> Instr.Compose(v,float4,[x;y;z;w]))
             builder.Emit(Instr.StoreBuiltin(Builtin.Position,position))
         else
-            results.Add { Index=location; Ty=float4; Name=(if vertex then varyingName location else "COLOR0") }
-            builder.Emit(Instr.StoreOutput(location,gather lanes))
+            // Undeclared lanes are never written, so the rest are the declared mask.
+            let mask = allLanes |> Array.filter (fun lane -> lanes[lane] <> Lane.Undeclared)
+            results.Add { Index=location; Ty=floats mask.Length; Name=(if vertex then varyingName location mask else "COLOR0") }
+            builder.Emit(Instr.StoreOutput(location,gather (mask |> Array.map (fun lane -> lanes[lane]))))
 
+    let textures : TextureDecl list =
+        [ if sampled.Value <> 0u then
+            for slot in 0..lastSlot do
+                if sampled.Value &&& (1u <<< slot) <> 0u then
+                    { Binding=slot; Name="SAMP" + string slot } ]
     { Name="main"; Stage=stage; Inputs=List.ofSeq inputs; Outputs=List.ofSeq results
-      Uniforms=[]; Buffers=[]; Textures=[]; Body=builder.Take(); NextId=builder.NextId; SharedBytes=0 }
+      Uniforms=[]; Buffers=[]; Textures=textures; Body=builder.Take(); NextId=builder.NextId; SharedBytes=0 }
 
 let private translate stage flipY capacity text : Result<Kernel,string> =
     try

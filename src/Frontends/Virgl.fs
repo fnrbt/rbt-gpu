@@ -5,6 +5,7 @@ module Rbt.Gpu.Frontends.Virgl
 // Streams are fully decoded and validated by VirglState before any of them executes.
 // Resources are initialized to zero when created, so nothing can read stale memory.
 // Every submission is waited for, so host writes and destruction never race with it.
+// Samplers and bind groups last for one submission, so none outlives what it refers to.
 
 open System
 open System.Collections.Generic
@@ -64,6 +65,13 @@ type Context(device: IGpuDevice) =
     let pipelines = Dictionary<PipelineKey, GpuRenderPipeline>()
     /// Shaders that have at least one module.
     let compiled = HashSet<Shader>()
+    /// Set 0 of every sampled pipeline. Created when first used and kept until disposal.
+    let mutable sampleLayout: GpuBindGroupLayout voption = ValueNone
+    // Used while a stream executes, and empty between streams.
+    let samplers = Dictionary<SamplerDescriptor, GpuSampler>()
+    let groups = Dictionary<Sample, GpuBindGroup>()
+    /// Textures already prepared for the current render pass.
+    let prepared = HashSet<GpuTexture>()
     let mutable totalBytes = 0UL
     let mutable session = emptySession
     let mutable disposed = false
@@ -93,8 +101,11 @@ type Context(device: IGpuDevice) =
                 device.WriteBuffer(buffer, offset, (if left >= uint64 zeros.Length then zeros else Array.zeroCreate (int left)))
             Storage.Buffer buffer)
 
-    let createTarget (width: uint32) (height: uint32) =
-        let usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+    /// Always a render attachment, since that is how it is zeroed.
+    let createTarget (width: uint32) (height: uint32) (sampled: bool) =
+        let usage =
+            TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+            ||| (if sampled then TextureUsage.TextureBinding else TextureUsage.None)
         let image: TextureDescriptor =
             { Width = width; Height = height; DepthOrArrayLayers = 1u; MipLevelCount = 1u
               Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm; Usage = usage; Label = "virgl-target" }
@@ -158,12 +169,23 @@ type Context(device: IGpuDevice) =
             compiled.Add shader |> ignore
             created
 
+    let getSampleLayout () =
+        match sampleLayout with
+        | ValueSome existing -> existing
+        | ValueNone ->
+            let entry: BindGroupLayoutEntry =
+                { Binding = 0u; Visibility = ShaderStage.Fragment; Type = BindingType.CombinedImageSampler }
+            let description: BindGroupLayoutDescriptor = { Entries = [| entry |]; Label = "virgl-sample-layout" }
+            let created = device.CreateBindGroupLayout description
+            sampleLayout <- ValueSome created
+            created
+
     let createPipeline (key: PipelineKey) =
-        let target: ColorTargetState = { Format = TextureFormat.RGBA8Unorm; Blend = Option.None; WriteMask = key.Mask }
+        let target: ColorTargetState = { Format = TextureFormat.RGBA8Unorm; Blend = key.Blend; WriteMask = key.Mask }
         let vertex = shaderModule key.Vertex key.Kernel
         let fragment = shaderModule key.Fragment 0
         let description: RenderPipelineDescriptor =
-            { BindGroupLayouts = [||]
+            { BindGroupLayouts = (if key.Sampled then [| getSampleLayout () |] else [||])
               VertexShader = vertex
               VertexEntryPoint = key.Vertex.Kernels[key.Kernel].Name
               VertexBuffers = key.Layouts
@@ -175,11 +197,61 @@ type Context(device: IGpuDevice) =
               Label = "virgl-pipeline" }
         pipelines.Add(key, accept (device.CreateRenderPipeline description))
 
+    // --- samples ---
+
+    let stageSampler (description: SamplerDescriptor) =
+        match samplers.TryGetValue description with
+        | true, existing -> existing
+        | _ ->
+            let created = device.CreateSampler description
+            samplers.Add(description, created)
+            created
+
+    /// Create one bind group for each distinct sample, and one sampler for each distinct descriptor.
+    let stageSamples (operations: ResizeArray<Operation>) =
+        for operation in operations do
+            match operation with
+            | Operation.Draw { Sample = ValueSome sample } when not (groups.ContainsKey sample) ->
+                let binding = BindGroupResource.CombinedImageSamplerBinding(sample.View, stageSampler sample.Sampler)
+                let entry: BindGroupEntry = { Binding = 0u; Resource = binding }
+                let description: BindGroupDescriptor =
+                    { Layout = getSampleLayout (); Entries = [| entry |]; Label = "virgl-sample" }
+                groups.Add(sample, device.CreateBindGroup description)
+            | _ -> ()
+
+    /// Destroy whatever was staged, groups before the samplers they use.
+    let releaseSamples () =
+        try
+            try for group in groups.Values do device.DestroyBindGroup group
+            finally groups.Clear()
+        finally
+            try for sampler in samplers.Values do device.DestroySampler sampler
+            finally samplers.Clear()
+
     // --- execution ---
+
+    /// Prepare each distinct texture that the draws of the pass starting here sample.
+    /// This must be recorded before the pass begins.
+    let prepareSamples (encoder: IGpuCommandEncoder) (operations: ResizeArray<Operation>) start (target: GpuTextureView) =
+        prepared.Clear()
+        let mutable at = start
+        let mutable scanning = true
+        while scanning do
+            match operations[at] with
+            | Operation.Draw call when call.Target = target ->
+                match call.Sample with
+                | ValueSome sample -> if prepared.Add sample.Texture then encoder.PrepareSampledTexture sample.Texture
+                | ValueNone -> ()
+                at <- at + 1
+                scanning <- at < operations.Count
+            | _ -> scanning <- false
 
     let drawInto (pass: IGpuRenderPass) (call: DrawCall) =
         let area = call.Area
         pass.SetPipeline(pipelines[call.Pipeline])
+        match call.Sample with
+        | ValueSome sample -> pass.SetBindGroup(0u, groups[sample])
+        | ValueNone -> ()
         pass.SetViewport(area.X, area.Y, area.W, area.H, area.Near, area.Far)
         call.Buffers |> Array.iteri (fun slot (struct (buffer, offset)) -> pass.SetVertexBuffer(uint32 slot, buffer, offset))
         pass.Draw(call.Count, 1u, call.First, 0u)
@@ -193,6 +265,7 @@ type Context(device: IGpuDevice) =
                 clearView encoder view color
                 at <- at + 1
             | Operation.Draw first ->
+                prepareSamples encoder operations at first.Target
                 let pass = beginPass encoder first.Target LoadOp.Load transparent
                 let mutable drawing = true
                 while drawing do
@@ -209,11 +282,14 @@ type Context(device: IGpuDevice) =
             let missing = staged.Pipelines |> Seq.filter (pipelines.ContainsKey >> not) |> Seq.toArray
             if pipelines.Count + missing.Length > MaxPipelines then removePipelines (staged.Pipelines.Contains >> not)
             for key in missing do createPipeline key
-            submit (record staged.Operations)
+            try
+                stageSamples staged.Operations
+                submit (record staged.Operations)
+            finally
+                releaseSamples ()
 
-    /// Create a zeroed resource: a byte buffer for vertices, or an RGBA8 render target.
-    /// Targets may also declare the sampler view binding, as Mesa does for any texture;
-    /// commands that would sample them are rejected.
+    /// Create a zeroed resource: a byte buffer for vertices, or an RGBA8 texture that is
+    /// bound as a render target, a sampler view or both.
     member _.CreateResource
         (id: uint32, target: uint32, format: uint32, bind: uint32, width: uint32, height: uint32, depth: uint32,
          arraySize: uint32, lastLevel: uint32, nrSamples: uint32, flags: uint32) : Result<unit, string> =
@@ -228,13 +304,15 @@ type Context(device: IGpuDevice) =
                 check (format = 64u && bind = 16u && height = 1u) "Unsupported buffer resource"
                 check (uint64 width <= MaxBufferBytes) "Buffer is too large"
             else
-                check (target = 2u && format = 67u && (bind = 2u || bind = 10u)) "Unsupported texture resource"
+                // VIRGL_BIND_RENDER_TARGET is 2 and VIRGL_BIND_SAMPLER_VIEW is 8.
+                check (target = 2u && format = 67u && (bind = 2u || bind = 8u || bind = 10u)) "Unsupported texture resource"
                 check (width <= MaxTextureExtent && height <= MaxTextureExtent) "Texture is too large"
             let bytes = if isBuffer then uint64 width else uint64 width * uint64 height * 4UL
             check (bytes <= MaxResourceBytes) "Resource is too large"
             check (bytes <= MaxTotalBytes - totalBytes) "Resource memory limit exceeded"
-            let storage = if isBuffer then createBuffer bytes else createTarget width height
-            let resource: Resource = { Id = id; Width = width; Height = height; Bytes = bytes; Storage = storage }
+            let storage = if isBuffer then createBuffer bytes else createTarget width height ((bind &&& 8u) <> 0u)
+            let resource: Resource =
+                { Id = id; Bind = bind; Width = width; Height = height; Bytes = bytes; Storage = storage }
             resources.Add(id, resource)
             totalBytes <- totalBytes + bytes)
 
@@ -276,7 +354,7 @@ type Context(device: IGpuDevice) =
             session <- next
             if compiled.Count > 0 then collect ())
 
-    /// The whole of a render target: tightly packed RGBA8, first row first.
+    /// The whole of a texture: tightly packed RGBA8, first row first.
     member _.Readback(id: uint32) : Result<byte[], string> =
         guarded (fun () ->
             let resource = find resources id
@@ -311,6 +389,8 @@ type Context(device: IGpuDevice) =
             disposed <- true
             session <- emptySession
             removePipelines (fun _ -> true)
+            sampleLayout |> ValueOption.iter device.DestroyBindGroupLayout
+            sampleLayout <- ValueNone
             for shader in compiled do destroyModules shader
             compiled.Clear()
             for resource in resources.Values do destroyStorage resource.Storage

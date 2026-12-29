@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Capture unmodified Mesa virpipe into triangle.json and triangle-alt.json.
+"""Capture unmodified Mesa virpipe into triangle*.json and window*.json.
 
 Mesa's virgl driver talks to a small vtest v0 server in this file, backed by the
 installed libvirglrenderer on llvmpipe. Payloads are recorded verbatim. The files
-are written only if, for both cases, virgl readback, the host's copy of the target
-and a separate llvmpipe render all match exactly.
+are written only if, for every case, virgl readback, the host's copy of the target
+and a separate llvmpipe render all match exactly and show the expected image.
 
-Regenerate from the repository root with:
+The window cases draw an opaque background texture, then a premultiplied window texture
+blended over it. window-alt.json changes only the window's texels: their color channels
+are rotated and alpha is kept. Every pixel must equal src + dst * (255 - src_alpha) / 255,
+which the chosen texels make an exact integer, so no rounding tolerance is needed.
+
+Regenerate all four files from the repository root with:
     python3 -I -B tests/virgl-input/capture.py
 Needs Python 3 on little-endian Linux, Mesa EGL/GLES2 with virpipe and llvmpipe, and
 libvirglrenderer. Observed working with Mesa 25.2.8 and libvirglrenderer 1.0.0.
@@ -39,7 +44,53 @@ def case(sign, red, green):
             bytes((255 * red, 255 * green, 0, 255)))
 
 
-CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1)}
+SAMPLED_VERTEX_SHADER = (b"attribute vec4 p; attribute vec4 uv; varying highp vec4 tc; "
+                         b"void main(){gl_Position=p;tc=uv;}")
+SAMPLED_FRAGMENT_SHADER = (b"precision highp float; varying highp vec4 tc; "
+                           b"uniform highp sampler2D image; "
+                           b"void main(){gl_FragColor=texture2D(image,tc.xy);}")
+TEXELS = 4  # Sampled textures are TEXELS x TEXELS, bottom row first.
+
+
+def quad(x, y, u0, u1):
+    """Two CCW triangles over [-x,x] x [-y,y]: interleaved vec4 position, vec4 uv."""
+    corners = [(-x, -y, u0, 0), (x, -y, u1, 0), (x, y, u1, 1), (-x, y, u0, 1)]
+    return b"".join(struct.pack("<8f", px, py, 0, 1, u, v, 0, 1)
+                    for px, py, u, v in (corners[i] for i in (0, 1, 2, 0, 2, 3)))
+
+
+def window_case(alternate):
+    """Return (vertices, fragment shader, None, (background, premultiplied window))."""
+    background, window = bytearray(), bytearray()
+    for y in range(TEXELS):
+        for x in range(TEXELS):
+            background += bytes((30 + 45 * x, 60 + 30 * y, 15 + 15 * (x + y), 255))
+            a = 85 * ((x + y) % 4)
+            window += bytes((a * y // 3, a, a * x // 3, a) if alternate
+                            else (a, a * x // 3, a * y // 3, a))
+    # Full screen, then pixels [4,28) x [6,18) with U mirrored.
+    return (quad(1, 1, 0, 1) + quad(0.75, 0.5, 1, 0), SAMPLED_FRAGMENT_SHADER, None,
+            (bytes(background), bytes(window)))
+
+
+def composite(background, window):
+    """Return the exact window image, computed with integers only."""
+    image = bytearray()
+    for y in range(HEIGHT):
+        for x in range(WIDTH):
+            at = 4 * (y // 6 * TEXELS + x // 8)
+            pixel = background[at:at + 4]
+            if 4 <= x < 28 and 6 <= y < 18:
+                at = 4 * ((y - 6) // 3 * TEXELS + 3 - (x - 4) // 6)
+                source = window[at:at + 4]
+                # Alpha is a multiple of 85 and the background of 3, so this is exact.
+                pixel = bytes(s + d * (255 - source[3]) // 255 for s, d in zip(source, pixel))
+            image += pixel
+    return bytes(image)
+
+
+CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1),
+         "window.json": window_case(False), "window-alt.json": window_case(True)}
 
 TIMEOUT = 60
 MAX_PAYLOAD = 64 << 10
@@ -52,15 +103,14 @@ FORK = multiprocessing.get_context("fork")
 GET_CAPS, CREATE, UNREF, GET, PUT, SUBMIT, BUSY_WAIT, CREATE_RENDERER, GET_CAPS2, PING = range(1, 11)
 NAMES = dict(enumerate(
     "GET_CAPS CREATE UNREF GET PUT SUBMIT BUSY_WAIT CREATE_RENDERER GET_CAPS2 PING".split(), 1))
-# PUT is an 11-dword header plus the 48 vertex bytes.
-FIXED_DWORDS = {GET_CAPS: 0, CREATE: 10, UNREF: 1, GET: 11, PUT: 11 + 12, BUSY_WAIT: 2,
-                GET_CAPS2: 0, PING: 0}
+# PUT is an 11-dword header plus one of the case's uploads; serve() checks its length.
+FIXED_DWORDS = {GET_CAPS: 0, CREATE: 10, UNREF: 1, GET: 11, BUSY_WAIT: 2, GET_CAPS2: 0, PING: 0}
 CREATE_FIELDS = ("handle target format bind width height depth array_size "
                  "last_level nr_samples flags").split()
 TRANSFER_FIELDS = "handle level stride layer_stride x y z width height depth size".split()
 
 PIPE_BUFFER, PIPE_TEXTURE_2D = 0, 2
-BIND_RENDER_TARGET = 1 << 1
+BIND_RENDER_TARGET, BIND_SAMPLER_VIEW = 1 << 1, 1 << 3
 FORMAT_R8G8B8A8_UNORM = 67
 USE_EGL, USE_SURFACELESS = 1 << 0, 1 << 3
 CONTEXT = 1
@@ -158,8 +208,13 @@ def receive(connection, size, eof_ok=False):
     return bytes(data)
 
 
-def serve(vertices, listener, client_pid):
-    """Serve one Mesa client; return (target handle, target pixels, events)."""
+def serve(uploads, listener, client_pid):
+    """Serve one Mesa client; return (target handle, target pixels, events).
+
+    uploads is the vertex data, then any sampled textures; each must be PUT exactly once.
+    """
+    sampled, pending = len(uploads) > 1, list(uploads)
+    put_lengths = {11 + len(data) // 4 for data in uploads}
     backend = Backend()
     listener.settimeout(TIMEOUT)
     connection, _ = listener.accept()
@@ -181,7 +236,8 @@ def serve(vertices, listener, client_pid):
         length, command = struct.unpack("<2I", header)
         name = NAMES.get(command)
         require(name, f"unsupported vtest command {command}")
-        require(length == FIXED_DWORDS.get(command, length), f"bad {name} length {length}")
+        require(length in put_lengths if command == PUT
+                else length == FIXED_DWORDS.get(command, length), f"bad {name} length {length}")
         require((command == CREATE_RENDERER) != ready, f"{name} out of order")
         require(pixels is None or command not in (CREATE, GET, PUT), f"{name} after readback")
         size = length if command == CREATE_RENDERER else length * 4
@@ -235,16 +291,36 @@ def serve(vertices, listener, client_pid):
             shape = tuple(resource[key] for key in ("target", "width", "height", "depth"))
             if command == PUT:
                 data = payload[44:]
-                require(data == vertices and data_size == len(vertices), "PUT is not the vertices")
+                require(data in pending and data_size == len(data),
+                        f"PUT is not an expected upload: {fields}, size {data_size}")
+                pending.remove(data)
+                texture = data != uploads[0]
+                whole = ((PIPE_TEXTURE_2D, TEXELS, TEXELS, 1) if texture
+                         else (PIPE_BUFFER, data_size, 1, 1))
                 box = {"level": 0, "x": 0, "y": 0, "z": 0,
-                       "width": data_size, "height": 1, "depth": 1}
-                require(shape == (PIPE_BUFFER, data_size, 1, 1) and box.items() <= fields.items(),
-                        f"PUT is not a whole buffer: {fields}")
+                       "width": whole[1], "height": whole[2], "depth": 1}
+                require(shape == whole and box.items() <= fields.items(),
+                        f"PUT is not a whole resource: {fields} into {resource}")
+                if sampled:
+                    require(fields["stride"] == data_size // whole[2]
+                            and fields["layer_stride"] == 0,
+                            f"PUT has unexpected strides: {fields}")
+                    require(not any(event["op"] == "put" and event["handle"] == handle
+                                    for event in events), f"second PUT to handle {handle}")
+                if texture:
+                    require(resource["format"] == FORMAT_R8G8B8A8_UNORM
+                            and resource["bind"] & BIND_SAMPLER_VIEW
+                            and resource["last_level"] == 0,
+                            f"PUT is not to a sampled RGBA8 texture: {resource}")
                 backend.transfer("write", fields, data)
                 events.append({"op": "put", **fields, "data": data.hex()})
             else:
-                require([event["op"] for event in events] == ["create", "create", "put", "submit"],
-                        "unexpected commands before readback")
+                ops = [event["op"] for event in events]
+                if sampled:  # Target, vertices and textures, in any order, then one submit.
+                    ops[:-1] = sorted(ops[:-1])
+                expected = ["create"] * (len(uploads) + 1) + ["put"] * len(uploads) + ["submit"]
+                require(ops == expected, "unexpected commands before readback: " + ", ".join(
+                    f"{event['op']} {event.get('handle', '')}".strip() for event in events))
                 require(shape == (PIPE_TEXTURE_2D, WIDTH, HEIGHT, 1)
                         and resource["format"] == FORMAT_R8G8B8A8_UNORM
                         and resource["bind"] & BIND_RENDER_TARGET, "GET is not of the RGBA8 target")
@@ -263,8 +339,8 @@ def serve(vertices, listener, client_pid):
 
 # ---- GLES2 client ----
 
-def render(vertices, fragment_shader, listener=None):
-    """Draw the triangle; return (RGBA8 bottom row first, GL_RENDERER, GL_VERSION)."""
+def render(vertices, fragment_shader, textures, listener=None):
+    """Draw one case; return (RGBA8 bottom row first, GL_RENDERER, GL_VERSION)."""
     if listener:
         listener.close()
     egl, gl = C.CDLL("libEGL.so.1"), C.CDLL("libGLESv2.so.2")
@@ -311,7 +387,8 @@ def render(vertices, fragment_shader, listener=None):
 
     status = integer()
     program = gl.glCreateProgram()
-    for kind, source in ((0x8B31, VERTEX_SHADER), (0x8B30, fragment_shader)):
+    vertex_shader = SAMPLED_VERTEX_SHADER if textures else VERTEX_SHADER
+    for kind, source in ((0x8B31, vertex_shader), (0x8B30, fragment_shader)):
         shader = gl.glCreateShader(kind)
         gl.glShaderSource(shader, 1, C.byref(C.c_char_p(source)), None)
         gl.glCompileShader(shader)
@@ -319,6 +396,8 @@ def render(vertices, fragment_shader, listener=None):
         require(status.value, "shader compilation failed")
         gl.glAttachShader(program, shader)
     gl.glBindAttribLocation(program, 0, b"p")
+    if textures:
+        gl.glBindAttribLocation(program, 1, b"uv")
     gl.glLinkProgram(program)
     gl.glGetProgramiv(program, 0x8B82, C.byref(status))  # LINK_STATUS
     require(status.value, "program link failed")
@@ -326,15 +405,21 @@ def render(vertices, fragment_shader, listener=None):
 
     texture_2d, framebuffer, array_buffer = 0x0DE1, 0x8D40, 0x8892
     rgba, unsigned_byte = 0x1908, 0x1401
-    texture = generate("glGenTextures")
-    gl.glBindTexture(texture_2d, texture)
-    for parameter, value in ((0x2801, 0x2600), (0x2800, 0x2600),   # MIN/MAG_FILTER=NEAREST
-                             (0x2802, 0x812F), (0x2803, 0x812F)):  # WRAP_S/T=CLAMP_TO_EDGE
-        gl.glTexParameteri(texture_2d, parameter, value)
-    gl.glTexImage2D(texture_2d, 0, rgba, WIDTH, HEIGHT, 0, rgba, unsigned_byte, None)
+
+    def create_texture(width, height, data):
+        texture = generate("glGenTextures")
+        gl.glBindTexture(texture_2d, texture)
+        for parameter, value in ((0x2801, 0x2600), (0x2800, 0x2600),   # MIN/MAG_FILTER=NEAREST
+                                 (0x2802, 0x812F), (0x2803, 0x812F)):  # WRAP_S/T=CLAMP_TO_EDGE
+            gl.glTexParameteri(texture_2d, parameter, value)
+        gl.glTexImage2D(texture_2d, 0, rgba, width, height, 0, rgba, unsigned_byte, data)
+        return texture
+
+    target = create_texture(WIDTH, HEIGHT, None)
     gl.glBindFramebuffer(framebuffer, generate("glGenFramebuffers"))
-    gl.glFramebufferTexture2D(framebuffer, 0x8CE0, texture_2d, texture, 0)  # COLOR_ATTACHMENT0
+    gl.glFramebufferTexture2D(framebuffer, 0x8CE0, texture_2d, target, 0)  # COLOR_ATTACHMENT0
     require(gl.glCheckFramebufferStatus(framebuffer) == 0x8CD5, "framebuffer incomplete")
+    sampled = [create_texture(TEXELS, TEXELS, data) for data in textures]
 
     gl.glViewport(0, 0, WIDTH, HEIGHT)
     gl.glDisable(0x0BD0)  # DITHER
@@ -343,8 +428,23 @@ def render(vertices, fragment_shader, listener=None):
     gl.glBindBuffer(array_buffer, generate("glGenBuffers"))
     gl.glBufferData(array_buffer, C.c_ssize_t(len(vertices)), vertices, 0x88E4)  # STATIC_DRAW
     gl.glEnableVertexAttribArray(0)
-    gl.glVertexAttribPointer(0, 4, 0x1406, 0, 16, None)  # FLOAT
-    gl.glDrawArrays(4, 0, 3)  # TRIANGLES
+    gl.glVertexAttribPointer(0, 4, 0x1406, 0, 32 if textures else 16, None)  # FLOAT
+    if textures:
+        gl.glEnableVertexAttribArray(1)
+        gl.glVertexAttribPointer(1, 4, 0x1406, 0, 32, pointer(16))
+        location = gl.glGetUniformLocation(program, b"image")
+        require(location >= 0, "no image uniform")
+        gl.glUniform1i(location, 0)
+        background, window = sampled
+        gl.glDisable(0x0BE2)  # BLEND
+        gl.glBindTexture(texture_2d, background)
+        gl.glDrawArrays(4, 0, 6)  # TRIANGLES
+        gl.glBindTexture(texture_2d, window)
+        gl.glEnable(0x0BE2)
+        gl.glBlendFunc(1, 0x0303)  # ONE, ONE_MINUS_SRC_ALPHA
+        gl.glDrawArrays(4, 6, 6)
+    else:
+        gl.glDrawArrays(4, 0, 3)  # TRIANGLES
     pixels = C.create_string_buffer(WIDTH * HEIGHT * 4)
     gl.glReadPixels(0, 0, WIDTH, HEIGHT, rgba, unsigned_byte, pixels)
     error = gl.glGetError()
@@ -397,7 +497,7 @@ def finish(process, receiver):
     return result
 
 
-def capture(vertices, fragment_shader, color):
+def capture(vertices, fragment_shader, color, textures=()):
     """Render one case in fresh processes; return its checked JSON document."""
     children = []
     try:
@@ -408,13 +508,14 @@ def capture(vertices, fragment_shader, color):
                 listener.listen(1)
                 # The client starts first, so the server knows which PID to accept.
                 client = start(children, "virgl client", "virpipe", render, vertices,
-                               fragment_shader, listener, socket_path=path)
-                server = start(children, "vtest server", "llvmpipe", serve, vertices,
-                               listener, client[0].pid)
+                               fragment_shader, textures, listener, socket_path=path)
+                server = start(children, "vtest server", "llvmpipe", serve,
+                               (vertices, *textures), listener, client[0].pid)
             rgba, renderer, version = finish(*client)
             target, host_rgba, events = finish(*server)
         baseline, baseline_renderer, baseline_version = finish(
-            *start(children, "llvmpipe baseline", "llvmpipe", render, vertices, fragment_shader))
+            *start(children, "llvmpipe baseline", "llvmpipe", render, vertices, fragment_shader,
+                   textures))
     finally:
         for process in children:
             if process.is_alive():
@@ -432,9 +533,16 @@ def capture(vertices, fragment_shader, color):
     require(rgba == host_rgba, "glReadPixels differs from the host target")
     require(rgba == baseline, "virgl differs from llvmpipe")
     pixels = [rgba[i:i + 4] for i in range(0, len(rgba), 4)]
-    require(set(pixels) == {color, BLUE}, f"image is not a {color.hex()} triangle on blue")
-    require(pixels.count(color) == TRIANGLE_PIXELS,
-            f"triangle covers {pixels.count(color)} pixels, expected {TRIANGLE_PIXELS}")
+    if textures:
+        image = composite(*textures)
+        for i, pixel in enumerate(pixels):
+            wanted = image[4 * i:4 * i + 4]
+            require(pixel == wanted, f"pixel ({i % WIDTH},{i // WIDTH}) is {pixel.hex()}, "
+                                     f"expected {wanted.hex()}")
+    else:
+        require(set(pixels) == {color, BLUE}, f"image is not a {color.hex()} triangle on blue")
+        require(pixels.count(color) == TRIANGLE_PIXELS,
+                f"triangle covers {pixels.count(color)} pixels, expected {TRIANGLE_PIXELS}")
 
     return {
         "width": WIDTH,
@@ -451,6 +559,19 @@ def capture(vertices, fragment_shader, color):
             "baseline_version": baseline_version,
         },
     }
+
+
+def check_window_pair(documents):
+    """Require the window cases to differ only in the window texture's bytes and the image."""
+    first, second = documents["window.json"], documents["window-alt.json"]
+    old, new = (CASES[name][3][1].hex() for name in ("window.json", "window-alt.json"))
+    events = [{**event, "data": new} if event["op"] == "put" and event["data"] == old else event
+              for event in first["events"]]
+    require(len(events) == len(second["events"]), "window cases have different event counts")
+    differing = [i for i, pair in enumerate(zip(events, second["events"])) if pair[0] != pair[1]]
+    require(not differing, f"window cases also differ in events {differing}")
+    require({**first, "events": None, "rgba": None} == {**second, "events": None, "rgba": None},
+            "window cases have different metadata")
 
 
 def write(path, text):
@@ -476,6 +597,7 @@ def main():
     for name, arguments in CASES.items():
         print(f"== {name}", file=sys.stderr)
         documents[name] = capture(*arguments)
+    check_window_pair(documents)
     for name, document in documents.items():
         write(Path(__file__).resolve().with_name(name), json.dumps(document, indent=1) + "\n")
         print(f"wrote {name}: {len(document['events'])} events, target {document['target']}",
