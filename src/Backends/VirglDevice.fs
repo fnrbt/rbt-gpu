@@ -296,6 +296,17 @@ type VirglDevice(transport: IVirglTransport) =
             | Some da -> surface da.View.Id
             | Option.None -> 0u
 
+        // CLEAR has one color for all the buffers it names, and hosts differ in whether
+        // they clear only those. So clear each of several targets while it alone is bound.
+        let several = cbufHandles.Count > 1
+        if several && rpDesc.ColorAttachments |> Array.exists (fun ca -> ca.LoadOp = LoadOp.Clear) then
+            cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
+            rpDesc.ColorAttachments |> Array.iteri (fun i ca ->
+                if ca.LoadOp = LoadOp.Clear then
+                    let cv = ca.ClearValue
+                    cb.SetFramebufferState(0u, [| cbufHandles.[i] |])
+                    cb.Clear(Pipe.ClearColor0, cv.R, cv.G, cv.B, cv.A, 1.0, 0u))
+
         cb.SetFramebufferState(zHandle, cbufHandles.ToArray())
 
         // Default full-target viewport
@@ -319,12 +330,12 @@ type VirglDevice(transport: IVirglTransport) =
                     cb.SetViewportCorrection(scaleX, scaleY, offsetX, offsetY)
         cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
 
-        // Clears
+        // Clears of depth, stencil and a single color target
         let mutable clearMask = 0u
         let mutable cr, cg, cb_, ca_ = 0.0f, 0.0f, 0.0f, 0.0f
         let mutable cd = 1.0
         let mutable cs = 0u
-        if rpDesc.ColorAttachments.Length > 0 && rpDesc.ColorAttachments.[0].LoadOp = LoadOp.Clear then
+        if rpDesc.ColorAttachments.Length = 1 && rpDesc.ColorAttachments.[0].LoadOp = LoadOp.Clear then
             let cv = rpDesc.ColorAttachments.[0].ClearValue
             clearMask <- clearMask ||| Pipe.ClearColor0
             cr <- cv.R; cg <- cv.G; cb_ <- cv.B; ca_ <- cv.A
@@ -722,6 +733,10 @@ type VirglDevice(transport: IVirglTransport) =
                 not (desc.VertexBuffers |> Array.exists (fun vb ->
                     vb.Attributes |> Array.exists (fun a -> a.ShaderLocation = uint32 location)))) ->
                 Error "missing VirGL vertex input"
+            // CreateBlend encodes one state for all targets.
+            | true, _ when desc.Targets |> Array.exists (fun t ->
+                t.WriteMask <> desc.Targets.[0].WriteMask || t.Blend <> desc.Targets.[0].Blend) ->
+                Error "VirGL color targets must share their blend state and write mask"
             | true, vs ->
                 let fsOpt = desc.FragmentShader |> Option.map (fun fm -> shaders.[fm.Id])
                 retainShader vs

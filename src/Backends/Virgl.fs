@@ -305,7 +305,8 @@ type VirglCommandBuffer() =
     member this.Cmd0(cmd: int, objType: int, lenWords: int) =
         buf.Add(virglCmd0 cmd objType lenWords)
 
-    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_BLEND (size = 11)
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_BLEND (size = 11). Without
+    /// independent_blend, the state and mask in rt[0] apply to every color target.
     member this.CreateBlend(handle: uint32, colorMask: ColorWriteMask, blend: BlendState option) =
         this.Cmd0(ContextCmd.CreateObject, ObjectType.Blend, Pipe.MaxColorBufs + 3)
         buf.Add handle

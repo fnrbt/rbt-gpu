@@ -169,7 +169,7 @@ let private createResource desc format size =
 /// In image mode rendering never reads attachments back. A texture's first use as an
 /// attachment moves it to persistent GPU storage. From then on color, depth and
 /// stencil can be loaded, sampled or partly updated by any later call, and a submission
-/// can render to several targets in turn. Downloading from a rendered 8-bit color
+/// can render to several targets in turn, or to two at once. Downloading from a rendered 8-bit color
 /// texture copies just that region on the GPU and reads the copy back. It keeps no
 /// CPU pixels and changes neither the texture nor whether it can be exported.
 /// ExportImage copies its color into a new image that later work cannot change.
@@ -287,7 +287,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
         let emitted = HashSet<uint32>()
         let ids = List<uint32>()
         let stream = List<uint32>()
-        let mutable color = 0u
+        // Resources of the bound color attachments: one, or in image mode up to two.
+        let mutable colors = Array.empty<uint32>
         let mutable depth = 0u
         let cleared = HashSet<uint32>()
         // Textures used so far, and those whose first use was a color clear,
@@ -349,27 +350,33 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 match p.Cmd with
                 | c when c = ContextCmd.BindShader -> bind (at 1)
                 | c when c = ContextCmd.SetFramebufferState ->
-                    if at 1 <> 1u then invalidOp "Gpu/1 requires one color attachment"
+                    let count = int (at 1)
+                    if count = 0 || (not imageMode && count <> 1) then invalidOp "Gpu/1 requires one color attachment"
+                    if count > 2 then unsupported.Add "Gpu/1 supports at most two color attachments"
                     bind (at 2)
-                    bind (at 3)
+                    for i in 0 .. count - 1 do bind (at (3 + i))
                     depth <- if at 2 = 0u then 0u else objects.[at 2].[2]
-                    let target = objects.[at 3].[2]
-                    if not imageMode && color <> 0u && color <> target then
+                    let targets = Array.init count (fun i -> objects.[at (3 + i)].[2])
+                    if not imageMode && colors.Length > 0 && colors.[0] <> targets.[0] then
                         invalidOp "Gpu/1 cannot export multiple color targets in one submission"
-                    color <- target
+                    if count > 1 && (Array.distinct targets).Length <> count then
+                        unsupported.Add "Gpu/1 color attachments must be distinct textures"
+                    colors <- targets
                     if imageMode then
-                        for id in [| color; depth |] do
+                        for id in Array.append colors [| depth |] do
                             if id <> 0u then
                                 attachments.Add id |> ignore
                                 if resources.[id].Desc.Bind &&& (Pipe.BindRenderTarget ||| Pipe.BindDepthStencil) = 0u then
                                     unsupported.Add "Gpu/1 image mode requires render attachment usage"
                 | c when c = ContextCmd.Clear ->
                     if at 1 &&& Pipe.ClearDepth <> 0u then cleared.Add depth |> ignore
-                    if at 1 &&& Pipe.ClearColor0 <> 0u && touched.Add color then discarded.Add color |> ignore
+                    for i in 0 .. colors.Length - 1 do
+                        if at 1 &&& (Pipe.ClearColor0 <<< i) <> 0u && touched.Add colors.[i] then
+                            discarded.Add colors.[i] |> ignore
                 | c when c = ContextCmd.DrawVbo ->
                     if not imageMode && depth <> 0u && not (cleared.Contains depth) then
                         invalidOp "Gpu/1 requires a depth clear before drawing"
-                    touched.Add color |> ignore
+                    for id in colors do touched.Add id |> ignore
                 | c when c = ContextCmd.SetVertexBuffers ->
                     for i in 3 .. 3 .. p.PayloadLen do resource (at i)
                 | c when c = ContextCmd.SetIndexBuffer -> resource (at 1)
@@ -384,7 +391,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                             touched.Add id |> ignore
                             // VirglDevice sets views for every draw that samples,
                             // so views left over from another pass don't matter.
-                            if id = color || id = depth then
+                            if Array.contains id colors || id = depth then
                                 unsupported.Add "Gpu/1 image mode cannot sample a bound attachment"
                             elif r.Key = 0 && r.Data.Length = 0 && not (attachments.Contains id) then
                                 unsupported.Add "Gpu/1 image mode cannot sample a texture that was never uploaded or rendered"
@@ -393,10 +400,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, submit: uint32[]
                 | _ -> ()
                 for i = 0 to p.PayloadLen do stream.Add(at i)
         if stream.Count > 0 then
-            if color = 0u || ids.Count > 16 || emitted.Count > 128 || stream.Count > 16376 then
+            if colors.Length = 0 || ids.Count > 16 || emitted.Count > 128 || stream.Count > 16376 then
                 invalidOp "Gpu/1 submission exceeds native limits or lacks a color target"
             if unsupported.Count > 0 then invalidOp unsupported.[0]
-            let target = color
+            let target = colors.[0] // Only used outside image mode, where it is the only one.
             let bindings =
                 [| for id in ids do
                        let r = resources.[id]
