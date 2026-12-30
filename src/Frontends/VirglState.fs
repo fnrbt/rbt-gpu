@@ -28,7 +28,8 @@ let MaxShaderTokens = 65536u
 /// over their kernels. The largest shader TgsiReader accepts (256 MADs of negated, mixed
 /// operands, about 20 instructions each) costs about 21000 with both vertex kernels.
 let MaxShaderUnits = 32768
-/// The same cost for every shader one stream creates, including those it destroys again.
+/// The same cost for every shader one stream creates, including those it destroys again
+/// and the pipeline variants needed for non-identity sampler views.
 /// Enough to replace all shaders of a full sub-context.
 let MaxStreamShaderUnits = 65536
 /// Distinct pipelines one stream may use, and the size of the pipeline cache.
@@ -185,7 +186,7 @@ type Object =
     | DepthStencilAlpha of stencil: StencilState option * twoSided: bool
     | Shader of Shader
     | VertexElements of VertexElement[]
-    | SamplerView of Resource * GpuTexture * GpuTextureView
+    | SamplerView of Resource * GpuTexture * GpuTextureView * swizzle: uint32
     | SamplerState of SamplerDescriptor
     | Surface of Resource * GpuTextureView
 
@@ -255,6 +256,8 @@ type PipelineKey =
     { Vertex: Shader
       Kernel: int
       Fragment: Shader
+      /// Effective component mappings by set 0 binding. Empty for ordinary RGBA samples.
+      Swizzles: uint32[]
       Layouts: VertexBufferLayout[]
       Mask: ColorWriteMask
       Blend: BlendState option
@@ -265,6 +268,63 @@ type PipelineKey =
       /// Bit n is set if a shader needs set 0 binding n: combined images and samplers at 0
       /// to 7 (fragment) and 8 to 15 (vertex), constants at 16 (fragment) and 17 (vertex).
       Bindings: uint32 }
+
+/// Gallium maps each component of a filtered texel to R, G, B, A, zero or one.
+/// A view does not change the stored texture, its uploads, or other views of it.
+module Swizzle =
+    open Gpu.Ir
+
+    let identity = 0x688u
+    let private selector (word: uint32) lane = int ((word >>> (3 * lane)) &&& 7u)
+
+    let decode format word =
+        check (word >>> 12 = 0u) "Invalid sampler view swizzle padding"
+        for lane = 0 to 3 do
+            check (selector word lane <= 5) "Invalid sampler view swizzle selector"
+        // The alpha component in the device storage of an X format is already one.
+        if isOpaque format && word = 0xA88u then identity else word
+
+    let private needed (words: uint32[]) (kernel: Kernel) =
+        words.Length <> 0 && kernel.Textures |> List.exists (fun t -> words[t.Binding] <> identity)
+
+    /// Charge each variant once per distinct pipeline before making any device objects.
+    let units (words: uint32[]) (kernel: Kernel) =
+        if not (needed words kernel) then 0
+        else
+            let mutable cost = kernel.NextId
+            for instr in kernel.Body.Instrs do
+                cost <- cost + 1
+                match instr with
+                // The sample and four scalars need fresh IDs; Compose keeps the old ID.
+                | Instr.SampleTexture(_, _, slot, _) when words[slot] <> identity -> cost <- cost + 10
+                | _ -> ()
+            cost
+
+    /// TgsiReader emits straight-line code with float4 samples. Keeping each original
+    /// result ID applies the view before any TGSI source swizzle or arithmetic.
+    let specialize (words: uint32[]) (kernel: Kernel) =
+        if not (needed words kernel) then kernel
+        else
+            let body = ResizeArray<Instr>()
+            let mutable next = kernel.NextId
+            let value make =
+                let id = next
+                next <- id + 1
+                body.Add(make id)
+                id
+            for instr in kernel.Body.Instrs do
+                match instr with
+                | Instr.SampleTexture(id, ty, slot, uv) when words[slot] <> identity ->
+                    let sample = value (fun v -> Instr.SampleTexture(v, ty, slot, uv))
+                    let channel i =
+                        let source = selector words[slot] i
+                        if source < 4 then value (fun v -> Instr.Extract(v, Scalar F32, sample, source))
+                        else value (fun v -> Instr.Const(v, Scalar F32, CF32 (float32 (source - 4))))
+                    body.Add(Instr.Compose(id, ty, List.init 4 channel))
+                | _ -> body.Add instr
+            let mapped = { kernel with Body = { Instrs = List.ofSeq body }; NextId = next }
+            accept (Validate.kernel mapped)
+            mapped
 
 /// Float32 components that a vertex shader input of this format fetches.
 let private vertexComponents format : int =
@@ -570,10 +630,9 @@ let private createSamplerView resources (p: Packet) =
     // The rest is the format, which cannot be reinterpreted.
     check (p[2] = resource.Format || p[2] = (resource.Format ||| (2u <<< 24))) "Unsupported sampler view format or target"
     check (p[3] = 0u && p[4] = 0u) "Unsupported sampler view layers or levels"
-    // RGBA or, where alpha is always one anyway, RGB1.
-    check (p[5] = 0x688u || (isOpaque resource.Format && p[5] = 0xA88u)) "Unsupported sampler view swizzle"
+    let swizzle = Swizzle.decode resource.Format p[5]
     match resource.Storage with
-    | Storage.Target(texture, view) -> Object.SamplerView(resource, texture, view)
+    | Storage.Target(texture, view) -> Object.SamplerView(resource, texture, view, swizzle)
     | Storage.Buffer _ -> reject "Sampler view of a buffer"
 
 let private createSamplerState (p: Packet) =
@@ -719,7 +778,7 @@ let private setSamplerViews resources (state: State) (p: Packet) : State =
     for i in 2 .. p.Length - 1 do
         if p[i] <> 0u then
             match lookup state 6u p[i] with
-            | Object.SamplerView(resource, _, _) when isLive resources resource -> ()
+            | Object.SamplerView(resource, _, _, _) when isLive resources resource -> ()
             | _ -> reject "Sampler view of a destroyed resource"
     { state with SamplerViews = replaceSlots state.SamplerViews p }
 
@@ -932,12 +991,16 @@ let private noBindings: DrawBindings = { Samples = [||]; Fragment = ValueNone; V
 
 /// What the shaders read of the bound textures, samplers and constants. Whatever else is
 /// bound has no effect.
-let private resolveBindings (target: Resource) (state: State) (vertex: Shader) (fragment: Shader) : DrawBindings =
+let private resolveBindings (target: Resource) (state: State) (vertex: Shader) (fragment: Shader) =
     let used = vertex.Bindings ||| fragment.Bindings
+    let mutable swizzles = Array.empty<uint32>
     let sample slot : Sample =
         match lookup state 6u state.SamplerViews[slot], lookup state 7u state.SamplerStates[slot] with
-        | Object.SamplerView(source, texture, view), Object.SamplerState sampler ->
+        | Object.SamplerView(source, texture, view, swizzle), Object.SamplerState sampler ->
             check (not (obj.ReferenceEquals(source, target))) "Draw samples its own color buffer"
+            if swizzle <> Swizzle.identity then
+                if swizzles.Length = 0 then swizzles <- Array.create SamplerSlots Swizzle.identity
+                swizzles[slot] <- swizzle
             { Binding = uint32 slot; Texture = texture; View = view; Sampler = sampler }
         | _ -> reject "No texture or sampler is bound"
     let constants (shader: Shader) (bound: Constants voption) : Constants voption =
@@ -948,13 +1011,15 @@ let private resolveBindings (target: Resource) (state: State) (vertex: Shader) (
                 check (block.Bytes.Length >= shader.ConstantBytes) "Constant buffer is too small for the shader"
                 bound
             | ValueNone -> reject "No constant buffer is bound"
-    if used = 0u then noBindings
-    else
-        { Samples =
-            (if used &&& ((1u <<< SamplerSlots) - 1u) = 0u then noBindings.Samples
-             else [| for slot in 0 .. SamplerSlots - 1 do if used &&& (1u <<< slot) <> 0u then sample slot |])
-          Fragment = constants fragment state.FragmentConstants
-          Vertex = constants vertex state.VertexConstants }
+    let bindings =
+        if used = 0u then noBindings
+        else
+            { Samples =
+                (if used &&& ((1u <<< SamplerSlots) - 1u) = 0u then noBindings.Samples
+                 else [| for slot in 0 .. SamplerSlots - 1 do if used &&& (1u <<< slot) <> 0u then sample slot |])
+              Fragment = constants fragment state.FragmentConstants
+              Vertex = constants vertex state.VertexConstants }
+    struct (bindings, swizzles)
 
 let private draw (staged: Staged) (state: State) (p: Packet) =
     p.Exactly 12
@@ -1029,7 +1094,7 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
         | Object.Shader shader -> shader
         | _ -> reject "No shader is bound"
     let vertex, fragment = shader state.VertexShader, shader state.FragmentShader
-    let drawBindings = resolveBindings resource state vertex fragment
+    let struct (drawBindings, swizzles) = resolveBindings resource state vertex fragment
     let elements =
         match lookup state 5u state.VertexElements with
         | Object.VertexElements elements -> elements
@@ -1087,11 +1152,15 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
                 let finish = uint64 binding.Offset + last * layout.ArrayStride + attribute.Offset + vertexBytes attribute.Format
                 check (finish <= binding.Source.Bytes) "Draw exceeds a vertex buffer") bindings layouts
     let key: PipelineKey =
-        { Vertex = vertex; Kernel = viewport.Kernel; Fragment = fragment; Layouts = layouts
+        { Vertex = vertex; Kernel = viewport.Kernel; Fragment = fragment; Layouts = layouts; Swizzles = swizzles
           Mask = mask; Blend = blend; HasDepth = depth.IsSome; Stencil = stencil
           Bindings = vertex.Bindings ||| fragment.Bindings }
     if staged.Pipelines.Add key then
         check (staged.Pipelines.Count <= MaxPipelines) "Stream uses too many pipelines"
+        if swizzles.Length <> 0 then
+            let cost = Swizzle.units swizzles vertex.Kernels[viewport.Kernel] + Swizzle.units swizzles fragment.Kernels[0]
+            staged.ShaderUnits <- staged.ShaderUnits + cost
+            check (staged.ShaderUnits <= MaxStreamShaderUnits) "Stream creates too many large shaders"
         accept (Gpu.TgsiReader.link vertex.Kernels[viewport.Kernel] fragment.Kernels[0])
     let visible =
         match scissor with
@@ -1245,7 +1314,7 @@ let unbindResource (resource: Resource) (session: Session) : Session =
         let sampled =
             state.SamplerViews |> Array.map (fun handle ->
                 match state.Objects.TryGetValue handle with
-                | true, Object.SamplerView(source, _, _) when obj.ReferenceEquals(source, resource) -> 0u
+                | true, Object.SamplerView(source, _, _, _) when obj.ReferenceEquals(source, resource) -> 0u
                 | _ -> handle)
         let buffers =
             state.VertexBuffers |> Array.map (fun bound ->

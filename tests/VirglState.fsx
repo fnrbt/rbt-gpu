@@ -729,7 +729,7 @@ let samplingRejections () =
               "view last level", badView 4 0x0100u
               "view first level", badView 4 0x0101u
               "view swizzle selector", badView 5 0x68Fu
-              "view swizzle order", badView 5 0x60Au
+              "view reserved alpha selector", badView 5 0xC88u
               "view swizzle padding", badView 5 0x1688u
               "sampler compare", packet 1u 7u (patched goodSampler 1 (goodSampler.[1] ||| (1u <<< 15)))
               // each differs from a blend state or shader accepted below in one field
@@ -1493,10 +1493,49 @@ let formatSampling () =
             bad "surface format with a target" (surfaceOf (format ||| 0x02000000u) 40u 4u)
             for target in [ 1u; 3u; 0x82u ] do
                 bad (sprintf "view target %d" target) (viewOf (format ||| (target <<< 24)) 0x688u 40u 4u)
-            // Reordered, with an alpha of zero, padded, and RGB1 where alpha is real.
-            for swizzle in [ 0x60Au; 0xA0Au; 0x888u; 0x1688u; 0x1A88u ] @ (if hasX format then [] else [ 0xA88u ]) do
+            // Reserved selectors in each channel, or padding above the four selectors.
+            for swizzle in [ 0x68Eu; 0x6B8u; 0x788u; 0xE88u; 0x1688u; 0x1A88u ] do
                 bad (sprintf "view swizzle 0x%x" swizzle) (viewOf format swizzle 40u 4u)
+            // These all sample the same storage with the same shader. Switching back
+            // to the default view must not reuse a specialized pipeline.
+            let r, g, b, a = canonical.[0], canonical.[1], canonical.[2], canonical.[3]
+            for word, color in [ 0x60Au, [| b; g; r; a |]; 0xA0Au, [| b; g; r; 255uy |]
+                                 0x888u, [| r; g; b; 0uy |]; 0xA88u, [| r; g; b; 255uy |]
+                                 0u, [| r; r; r; r |]; 0x688u, canonical ] do
+                let label = sprintf "%s mapping %x" name word
+                submit ctx ([ viewOf format word 30u 4u; setViews 30u ] @ clearAndDraw transparent
+                            @ [ packet 3u 6u [| 30u |] ]) |> accept label
+                expect label ctx 1u (solid color)
             ctx.DestroyResource 4u |> accept "destroy texture")
+
+/// The same texture, sampled through two different views in slot zero of each stage.
+let stageSwizzles () =
+    test "view swizzles belong to individual shader bindings" 1 (fun _ contexts ->
+        let ctx = contexts.[0]
+        samplingScene ctx texelsA
+        boundTexture ctx 4u 8u 1u 1u [| 32uy; 64uy; 96uy; 255uy |]
+        let sample = "DCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n"
+        let vertex =
+            "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n" + sample
+            + "MOV OUT[0], IN[0]\nTEX OUT[1], IN[0].xyyy, SAMP[0], 2D\nEND\n"
+        // Red comes from the vertex sample; the other channels from the fragment sample.
+        let fragment =
+            "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n" + sample
+            + "TEX OUT[0], IN[0].xyyy, SAMP[0], 2D\nMOV OUT[0].x, IN[0].xxxx\nEND\n"
+        let vertexView id = setViewsAt 0u 0u [| id |]
+        submit ctx
+            [ shader 31u 0u vertex; packet 31u 0u [| 31u; 0u |]
+              shader 32u 1u fragment; useFragment 32u
+              viewOf 67u 0x60Au 33u 4u; viewOf 67u 0xA01u 34u 4u
+              setSamplersAt 0u 0u [| 21u |] ] |> accept "samplers in both stages"
+        let check label changes color =
+            submit ctx (changes @ clearAndDraw transparent) |> accept label
+            expect label ctx 1u (solid color)
+        check "BGRA and GRR1" [ vertexView 33u; setViews 34u ] [| 96uy; 32uy; 32uy; 255uy |]
+        check "GRR1 and BGRA" [ vertexView 34u; setViews 33u ] [| 64uy; 64uy; 32uy; 255uy |]
+        transfer ctx 4u [| 0u; 0u; 0u; 0u; 1u; 1u; 1u; 0u; 0u |] [| 10uy; 20uy; 30uy; 255uy |]
+        |> accept "replace shared texel"
+        check "cached BGRA and GRR1" [ vertexView 33u; setViews 34u ] [| 30uy; 10uy; 10uy; 255uy |])
 
 let formatRendering () =
     test "drawing keeps X opaque" 1 (fun _ contexts ->
@@ -1858,6 +1897,7 @@ fans ()
 formatDescriptors ()
 formatTransfers ()
 formatSampling ()
+stageSwizzles ()
 formatRendering ()
 indexedDraws ()
 indexedRejections ()

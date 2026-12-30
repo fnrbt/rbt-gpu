@@ -10,6 +10,8 @@ The window cases draw an opaque background texture, then a premultiplied window 
 blended over it. window-alt.json changes only the window's texels: their color channels
 are rotated and alpha is kept. Every pixel must equal src + dst * (255 - src_alpha) / 255,
 which the chosen texels make an exact integer, so no rounding tolerance is needed.
+window-swizzle.json keeps the uploads unchanged but samples the overlay as BGRA
+using GLES texture swizzles. The background keeps its default RGBA view.
 
 uniform.json changes a uniform between two draws. stencil.json marks the triangle in a
 D24S8 renderbuffer, then fills through it, so its image must equal triangle.json's.
@@ -18,7 +20,7 @@ samplers into a color renderbuffer. uniform-high.json is uniform.json's scene co
 element 255 of a 256-vec4 uniform array in each stage, multiplied through a varying.
 combined.json is mixed.json with each stage's texture sum scaled by its own element 255.
 
-Regenerate all ten files from the repository root with:
+Regenerate all eleven files from the repository root with:
     python3 -I -B tests/virgl-input/capture.py
 Needs Python 3 on little-endian Linux, Mesa EGL/GLES2 with virpipe and llvmpipe, and
 libvirglrenderer. Observed working with Mesa 25.2.8 and libvirglrenderer 1.0.0.
@@ -98,7 +100,7 @@ def composite(background, window):
 
 # Workloads beyond the plain triangle and window: (vertex bytes, texture count).
 WORKLOADS = {"uniform": (192, 0), "stencil": (96, 0), "eight": (96, 8), "mixed": (96, 16),
-             "uniform-high": (192, 0), "combined": (96, 16)}
+             "uniform-high": (192, 0), "combined": (96, 16), "window-swizzle": (384, 2)}
 HALVES = ("uniform", "uniform-high")  # These draw a red left half, then a green right half.
 SUMS = ("eight", "mixed", "combined")  # These add up 1x1 textures and draw to a renderbuffer.
 HIGH = ("uniform-high", "combined")  # These read element 255 of a uniform array in each stage.
@@ -110,9 +112,10 @@ OVERSIZED = (-1, -1), (3, -1), (-1, 3)  # One triangle covering the whole target
 def check_workload(workload, vertices, textures):
     """Require a named workload to have exactly its own inputs; None is triangle or window."""
     if workload is not None:
+        size = TEXELS * TEXELS * 4 if workload == "window-swizzle" else 4
         require(WORKLOADS.get(workload) == (len(vertices), len(textures))
                 and len(set(textures)) == len(textures)
-                and all(len(data) == 4 for data in textures), f"bad inputs for workload {workload}")
+                and all(len(data) == size for data in textures), f"bad inputs for workload {workload}")
 
 
 def positions(*corners):
@@ -200,6 +203,7 @@ def sum_case(workload, color):
 # Arguments of capture().
 CASES = {"triangle.json": case(1, 1, 0), "triangle-alt.json": case(-1, 0, 1),
          "window.json": window_case(False), "window-alt.json": window_case(True),
+         "window-swizzle.json": (*window_case(False), "window-swizzle"),
          "uniform.json": uniform_case(), "stencil.json": stencil_case(),
          "eight.json": sum_case("eight", "246408ff"), "mixed.json": sum_case("mixed", "888810ff"),
          "uniform-high.json": uniform_high_case(), "combined.json": sum_case("combined", "646410ff")}
@@ -640,6 +644,9 @@ def render(vertices, fragment_shader, textures, listener=None, workload=None):
         gl.glBindTexture(texture_2d, background)
         gl.glDrawArrays(4, 0, 6)  # TRIANGLES
         gl.glBindTexture(texture_2d, window)
+        if workload == "window-swizzle":
+            gl.glTexParameteri(texture_2d, 0x8E42, 0x1905)  # SWIZZLE_R = BLUE
+            gl.glTexParameteri(texture_2d, 0x8E44, 0x1903)  # SWIZZLE_B = RED
         gl.glEnable(0x0BE2)
         gl.glBlendFunc(1, 0x0303)  # ONE, ONE_MINUS_SRC_ALPHA
         gl.glDrawArrays(4, 6, 6)
@@ -736,6 +743,10 @@ def capture(vertices, fragment_shader, color, textures=(), workload=None):
         check_uniform_high(events)
     pixels = [rgba[i:i + 4] for i in range(0, len(rgba), 4)]
     if textures or workload in HALVES:
+        if workload == "window-swizzle":
+            overlay = bytearray(textures[1])
+            overlay[::4], overlay[2::4] = overlay[2::4], overlay[::4]
+            textures = textures[0], bytes(overlay)
         image = (color * (WIDTH * HEIGHT) if workload in SUMS
                  else (RED * 16 + GREEN * 16) * HEIGHT if workload in HALVES
                  else composite(*textures))

@@ -292,10 +292,9 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
     do if isNull (box device) then nullArg "device"
 
     let resources = Dictionary<uint32, Resource>()
-    /// Each with the specialized vertex module that only it uses, if any, which is destroyed
-    /// with it. Every other module is shared, in Shader.Modules.
-    let pipelines = Dictionary<PipelineKey, struct (GpuRenderPipeline * GpuShaderModule voption)>()
-    /// Shaders that have at least one shared module. Includes every pipeline's fragment shader.
+    /// Each pipeline owns its specialized modules. Others are shared in Shader.Modules.
+    let pipelines = Dictionary<PipelineKey, struct (GpuRenderPipeline * GpuShaderModule list)>()
+    /// Shaders that have at least one shared module.
     let compiled = HashSet<Shader>()
     /// Set 0 for each nonzero binding mask, shared by the pipelines that have it and destroyed
     /// after the last of them.
@@ -445,7 +444,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             let struct (pipeline, owned) = pipelines[key]
             pipelines.Remove key |> ignore
             try device.DestroyRenderPipeline pipeline
-            finally owned |> ValueOption.iter device.DestroyShaderModule
+            finally owned |> List.iter device.DestroyShaderModule
         if bindLayouts.Count > 0 then
             let used = pipelines.Keys |> Seq.map (fun key -> key.Bindings) |> HashSet<uint32>
             for mask in bindLayouts.Keys |> Seq.filter (used.Contains >> not) |> Seq.toArray do
@@ -489,16 +488,15 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             bindLayouts.Add(mask, created)
             created
 
-    let buildPipeline (key: PipelineKey) (vertex: GpuShaderModule) (vertexEntry: string) : GpuRenderPipeline =
+    let buildPipeline (key: PipelineKey) (vertex: GpuShaderModule) (fragment: GpuShaderModule) : GpuRenderPipeline =
         let target: ColorTargetState = { Format = TextureFormat.RGBA8Unorm; Blend = key.Blend; WriteMask = key.Mask }
         // Depth tests are rejected, so depth is attached but has no effect.
         let depthStencil: DepthStencilState =
             { Format = TextureFormat.Depth24PlusStencil8; DepthWriteEnabled = false; DepthCompare = CompareFunction.Always }
-        let fragment = shaderModule key.Fragment 0
         let description: RenderPipelineDescriptor =
             { BindGroupLayouts = (if key.Bindings = 0u then [||] else [| bindLayout key.Bindings |])
               VertexShader = vertex
-              VertexEntryPoint = vertexEntry
+              VertexEntryPoint = key.Vertex.Kernels[key.Kernel].Name
               VertexBuffers = key.Layouts
               FragmentShader = Some fragment
               FragmentEntryPoint = key.Fragment.Kernels[0].Name
@@ -513,18 +511,21 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             accept ((box device :?> IStencilDevice).CreateStencilRenderPipeline(description, state))
         | Option.None -> accept (device.CreateRenderPipeline description)
 
-    /// Create and cache a pipeline that is not cached yet. If its vertex formats need a
-    /// specialized vertex shader, the pipeline owns that module.
+    /// A different layout or view mapping can require a private module in either stage.
     let createPipeline (key: PipelineKey) =
-        let kernel = specializedVertex key
-        if obj.ReferenceEquals(kernel, key.Vertex.Kernels[key.Kernel]) then
-            let pipeline = buildPipeline key (shaderModule key.Vertex key.Kernel) kernel.Name
-            pipelines.Add(key, struct (pipeline, ValueNone))
-        else
-            let owned = createModule kernel
-            orUndo (fun () -> device.DestroyShaderModule owned) (fun () ->
-                let pipeline = buildPipeline key owned kernel.Name
-                pipelines.Add(key, struct (pipeline, ValueSome owned)))
+        let mutable owned = []
+        let stage (shader: Shader) index kernel =
+            let specialized = Swizzle.specialize key.Swizzles kernel
+            if obj.ReferenceEquals(specialized, shader.Kernels[index]) then shaderModule shader index
+            else
+                let created = createModule specialized
+                owned <- created :: owned
+                created
+        orUndo (fun () -> List.iter device.DestroyShaderModule owned) (fun () ->
+            let vertex = stage key.Vertex key.Kernel (specializedVertex key)
+            let fragment = stage key.Fragment 0 key.Fragment.Kernels[0]
+            let pipeline = buildPipeline key vertex fragment
+            pipelines.Add(key, struct (pipeline, owned)))
 
     // --- bindings ---
 

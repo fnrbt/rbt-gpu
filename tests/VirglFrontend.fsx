@@ -669,7 +669,15 @@ let triangleCase render =
 
 let windowCase render =
     let first, second = windows.Force()
-    assertSameDraws (render first.Fixture (runWindow (Some second) first)) (render second.Fixture (runWindow Option.None second))
+    let original = render first.Fixture (runWindow (Some second) first)
+    assertSameDraws original (render second.Fixture (runWindow Option.None second))
+    // GLES changes only how the overlay is sampled. Neither upload is reordered;
+    // using the original shader for both draws would leave the old image intact.
+    let mapped = { first with Fixture = loadFixture "window-swizzle.json" }
+    ensure "Swizzle did not affect the window image" (mapped.Fixture.Rgba <> first.Fixture.Rgba)
+    let actual = render mapped.Fixture (runWindow Option.None mapped)
+    ensure "Swizzle changed the background shader" (original.[0].Fragment = actual.[0].Fragment)
+    ensure "Window sampler mapping absent from RGIR" (original.[1].Fragment <> actual.[1].Fragment)
 
 // Every case runs, so one failure cannot hide another.
 let failures =
