@@ -149,6 +149,7 @@ type Instr =
     | Return
     // Keep new cases last: union tags follow declaration order.
     | MatrixTimesVector of ValueId * Ty * ValueId list * ValueId // (columns in order, weights) -> sum of column[i] * weights[i]
+    | SampleCubeWithSampler of ValueId * Ty * texBinding: int * sampBinding: int * direction: ValueId
 
 and Block = { Instrs: Instr list }
 
@@ -203,6 +204,30 @@ let rec internal containsMatrixProduct (instrs: Instr list) : bool =
     | Instr.Loop body :: rest ->
         containsMatrixProduct body.Instrs || containsMatrixProduct rest
     | _ :: rest -> containsMatrixProduct rest
+
+// --- texture usage ----------------------------------------------------------
+
+/// Texture dimensionality is a property of use: a binding is a cube iff some
+/// SampleCubeWithSampler names it as its texture.
+module TextureOps =
+
+    // Threads one accumulator through nested blocks, so it allocates only on a cube sample.
+    let rec private collectCubes (acc: Set<int * int>) (instrs: Instr list) : Set<int * int> =
+        match instrs with
+        | [] -> acc
+        | Instr.SampleCubeWithSampler(_, _, tb, sb, _) :: rest -> collectCubes (Set.add (tb, sb) acc) rest
+        | Instr.If(_, t, e) :: rest ->
+            collectCubes (collectCubes (collectCubes acc t.Instrs) e.Instrs) rest
+        | Instr.Loop body :: rest -> collectCubes (collectCubes acc body.Instrs) rest
+        | _ :: rest -> collectCubes acc rest
+
+    /// Every (texture, sampler) binding pair used by a cube sample, including in nested blocks.
+    let cubeSamples (k: Kernel) : Set<int * int> = collectCubes Set.empty k.Body.Instrs
+
+    /// Texture bindings used as cubes.
+    let cubeBindings (k: Kernel) : Set<int> =
+        let samples = cubeSamples k
+        if samples.IsEmpty then Set.empty else Set.map fst samples
 
 // --- builder----------------------------------------------------------------
 
@@ -375,6 +400,8 @@ module Print =
         | Instr.MatrixTimesVector(v, t, columns, weights) ->
             let args = columns |> List.map (sprintf "%%%d") |> String.concat ", "
             line (sprintf "%%%d : %s = matrix_times_vector [%s] %%%d" v (ty t) args weights)
+        | Instr.SampleCubeWithSampler(v, t, tb, sb, direction) ->
+            line (sprintf "%%%d : %s = sample_cube tex[%d] smp[%d] %%%d" v (ty t) tb sb direction)
 
     let kernel (k: Kernel) : string =
         let sb = System.Text.StringBuilder()
@@ -406,21 +433,23 @@ module Validate =
     /// Check invariants: every SSA value is defined before use, no redefinitions,
     /// referenced bindings/slots exist, locals target AllocLocal, stage-specific
     /// builtins/ops match the kernel stage, and Break/Continue appear inside a Loop.
-    /// Kernels containing MatrixTimesVector are additionally held to block scoping
-    /// and to ids in 0..NextId-1, and must leave enough ids to expand every product;
-    /// Lower.matrixProducts relies on all three.
+    /// Kernels containing MatrixTimesVector or SampleCubeWithSampler are additionally
+    /// held to block scoping and to ids in 0..NextId-1. Matrix kernels must also leave
+    /// enough ids to expand every product; Lower.matrixProducts relies on all three.
+    /// A texture binding sampled as a cube anywhere may not be used by any 2D operation.
     let kernel (k: Kernel) : Result<unit, string> =
         let bufBindings = k.Buffers |> List.map (fun b -> b.Binding) |> Set.ofList
         let imgBindings = k.Textures |> List.map (fun b -> b.Binding) |> Set.ofList
         let uniBindings = k.Uniforms |> List.map (fun u -> u.Set, u.Binding) |> Set.ofList
         let inputSlots = k.Inputs |> List.map (fun d -> d.Index) |> Set.ofList
         let outputSlots = k.Outputs |> List.map (fun d -> d.Index) |> Set.ofList
-        let hasMatrix = containsMatrixProduct k.Body.Instrs
+        let cubes = TextureOps.cubeBindings k
+        let strictSsa = not cubes.IsEmpty || containsMatrixProduct k.Body.Instrs
         // Every definition so far with its type (Ptr for local slots). Entries are
         // never removed, so ids stay unique across sibling blocks.
         let defined = System.Collections.Generic.Dictionary<ValueId, Ty>()
         let locals = System.Collections.Generic.HashSet<ValueId>()
-        // Block scoping; both stay empty for matrix-free kernels.
+        // Block scoping; both stay empty unless strictSsa.
         let inScope = System.Collections.Generic.Stack<ValueId>()
         let expired = System.Collections.Generic.HashSet<ValueId>()
         // NextId after lowering the matrix products seen so far; int64 so it cannot wrap.
@@ -436,13 +465,13 @@ module Validate =
                 fail (sprintf "use of undefined %%%d" v)
             checkScope v
         let define v t =
-            if hasMatrix && (v < 0 || v >= k.NextId) then
+            if strictSsa && (v < 0 || v >= k.NextId) then
                 fail (sprintf "id %%%d is outside 0..NextId-1 (NextId = %d)" v k.NextId)
             if defined.ContainsKey v then
                 fail (sprintf "redefinition of %%%d" v)
             else
                 defined.[v] <- t
-                if hasMatrix then inScope.Push v
+                if strictSsa then inScope.Push v
         let checkOperandTy role expected v =
             useVal v
             match defined.TryGetValue v with
@@ -452,9 +481,31 @@ module Validate =
         let checkBuffer b =
             if not (Set.contains b bufBindings) then
                 fail (sprintf "unknown buffer binding %d" b)
+        // Every caller is a 2D operation; cube samples go through checkCube.
         let checkImage b =
             if not (Set.contains b imgBindings) then
                 fail (sprintf "unknown image/texture binding %d" b)
+            if Set.contains b cubes then
+                fail (sprintf "texture binding %d is used as both cube and 2D" b)
+        let checkSampler2D sb =
+            if Set.contains sb cubes then
+                fail (sprintf "sampler binding %d is a cube texture" sb)
+        let checkCube tb sb =
+            if tb < 0 || sb < 0 then
+                fail (sprintf "negative cube binding (texture %d, sampler %d)" tb sb)
+            if tb = sb then
+                fail (sprintf "cube texture and sampler share binding %d" tb)
+            if not (Set.contains tb imgBindings) then
+                fail (sprintf "unknown cube texture binding %d" tb)
+            if Set.contains sb imgBindings then
+                fail (sprintf "cube sampler binding %d is a declared texture" sb)
+            let checkFree role b =
+                if Set.contains (0, b) uniBindings then
+                    fail (sprintf "cube %s binding %d collides with a set 0 uniform" role b)
+                if Set.contains b bufBindings then
+                    fail (sprintf "cube %s binding %d collides with a buffer" role b)
+            checkFree "texture" tb
+            checkFree "sampler" sb
         let checkUniform s b =
             if not (Set.contains (s, b) uniBindings) then
                 fail (sprintf "unknown uniform binding (%d,%d)" s b)
@@ -520,8 +571,8 @@ module Validate =
                 | Instr.Select(v, t, c, x, y)      -> useVal c; useVal x; useVal y; define v t
                 | Instr.SampleTexture(v, t, b, uv) -> checkImage b; useVal uv; define v t
                 | Instr.SampleTextureLod(v, t, b, uv, lod) -> checkImage b; useVal uv; useVal lod; define v t
-                | Instr.SampleTextureWithSampler(v, t, tb, _, uv) -> checkImage tb; useVal uv; define v t
-                | Instr.SampleTextureLodWithSampler(v, t, tb, _, uv, lod) -> checkImage tb; useVal uv; useVal lod; define v t
+                | Instr.SampleTextureWithSampler(v, t, tb, sb, uv) -> checkImage tb; checkSampler2D sb; useVal uv; define v t
+                | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) -> checkImage tb; checkSampler2D sb; useVal uv; useVal lod; define v t
                 | Instr.TexelFetch(v, t, b, c, lod) -> checkImage b; useVal c; useVal lod; define v t
                 | Instr.TextureSize(v, t, b, lod)  -> checkImage b; useVal lod; define v t
                 | Instr.Dfdx(v, t, x) ->
@@ -550,6 +601,13 @@ module Validate =
                     else
                         fail (sprintf "invalid matrix product shape: result %s with %d columns" (Print.ty t) count)
                     define v t
+                | Instr.SampleCubeWithSampler(v, t, tb, sb, direction) ->
+                    if k.Stage <> Fragment then fail "SampleCubeWithSampler is only valid in Fragment stage"
+                    if t <> Vec (F32, 4) then
+                        fail (sprintf "cube sample result has type %s, expected f32<4>" (Print.ty t))
+                    checkCube tb sb
+                    checkOperandTy "cube direction" (Vec (F32, 3)) direction
+                    define v t
         and nested (loopDepth: int) (b: Block) =
             let outer = inScope.Count
             block loopDepth b
@@ -559,6 +617,10 @@ module Validate =
         | Compute (x, y, z) when x <= 0 || y <= 0 || z <= 0 ->
             fail (sprintf "invalid compute localSize (%d,%d,%d)" x y z)
         | _ -> ()
+        for b in cubes do
+            let declarations = k.Textures |> List.filter (fun d -> d.Binding = b) |> List.length
+            if declarations > 1 then
+                fail (sprintf "cube texture binding %d is declared %d times" b declarations)
         if err.IsNone then
             block 0 k.Body
         match err with Some msg -> Error msg | None -> Ok ()
@@ -605,6 +667,7 @@ module Optimize =
         | Instr.Loop body -> Instr.Loop (blk body)
         | Instr.MatrixTimesVector(v, t, columns, weights) ->
             Instr.MatrixTimesVector(v, t, List.map f columns, f weights)
+        | Instr.SampleCubeWithSampler(v, t, tb, sb, direction) -> Instr.SampleCubeWithSampler(v, t, tb, sb, f direction)
 
     let cse (k: Kernel) : Kernel =
         let canonical = System.Collections.Generic.Dictionary<string, ValueId>()
@@ -654,6 +717,7 @@ module Optimize =
             | Instr.SampleTextureLod(v, _, _, _, _)
             | Instr.SampleTextureWithSampler(v, _, _, _, _)
             | Instr.SampleTextureLodWithSampler(v, _, _, _, _, _)
+            | Instr.SampleCubeWithSampler(v, _, _, _, _)
             | Instr.TexelFetch(v, _, _, _, _)
             | Instr.TextureSize(v, _, _, _)
             | Instr.Dfdx(v, _, _)
@@ -917,6 +981,8 @@ module Interp =
             | Instr.Return                     -> ()
             | Instr.MatrixTimesVector _ ->
                 failwith "interp: MatrixTimesVector is not supported by the scalar-only interpreter"
+            | Instr.SampleCubeWithSampler _ ->
+                failwith "interp: SampleCubeWithSampler is not supported by the scalar-only interpreter"
             | _ -> failwithf "interp: %A not yet supported" i
 
     let rec runCompute

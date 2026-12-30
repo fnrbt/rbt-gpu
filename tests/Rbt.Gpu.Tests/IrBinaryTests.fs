@@ -355,7 +355,128 @@ let private testMatrixOperandRemap () =
     if actual = expected then Ok ()
     else Error (sprintf "operand remap: expected %A, got %A" expected actual)
 
+let private vec4 = Vec(F32, 4)
+
+let private cube id texture sampler direction =
+    Instr.SampleCubeWithSampler(id, vec4, texture, sampler, direction)
+
+/// Shared operands use ids 0..8; tests define results from 9 up to NextId = 13.
+let private cubeKernel (instrs: Instr list) : Kernel =
+    let operands = [
+        Instr.Const(0, Scalar F32, CF32 1.0f)
+        Instr.Const(1, Scalar F32, CF32 2.0f)
+        Instr.Compose(2, vec3, [ 0; 1; 0 ])
+        Instr.Compose(3, vec2, [ 0; 1 ])
+        Instr.Bin(4, Scalar Bool, BinOp.Lt, 0, 1)
+        Instr.AllocLocal(5, vec3)
+        Instr.Const(6, Scalar I32, CI32 1)
+        Instr.Compose(7, Vec(I32, 3), [ 6; 6; 6 ])
+        Instr.Compose(8, vec4, [ 0; 1; 0; 1 ]) ]
+    { Name = "cube_sample"
+      Stage = Fragment
+      Inputs = []; Outputs = []; Uniforms = []; Buffers = []
+      Textures = [
+          { Binding = 0; Name = "cubeA" }
+          { Binding = 1; Name = "flat" }
+          { Binding = 2; Name = "cubeB" } ]
+      SharedBytes = 0
+      Body = { Instrs = operands @ instrs @ [ Instr.Return ] }
+      NextId = 13 }
+
+let private testCubeNested () =
+    // Sampler 7 is shared by both cubes and the D2 texture bound between them.
+    let k =
+        cubeKernel [
+            Instr.Loop { Instrs = [
+                Instr.If(4,
+                    { Instrs = [ cube 9 2 7 2 ] },
+                    { Instrs = [
+                        Instr.If(4,
+                            { Instrs = [ cube 10 0 8 2 ] },
+                            { Instrs = [ cube 11 0 7 2 ] }) ] })
+                Instr.SampleTextureWithSampler(12, vec4, 1, 7, 3)
+                Instr.Break ] } ]
+    let same label expected actual =
+        if actual = expected then Ok ()
+        else Error (sprintf "%s: expected %A, got %A" label expected actual)
+    allOk [
+        roundTrip k
+        same "cube samples" (Set.ofList [ 0, 7; 0, 8; 2, 7 ]) (TextureOps.cubeSamples k)
+        same "cube bindings" (Set.ofList [ 0; 2 ]) (TextureOps.cubeBindings k)
+    ]
+
+let private testCubeValidation () =
+    let rejects label instrs = expectErr label (Validate.kernel (cubeKernel instrs))
+    let valid = cubeKernel [ cube 9 0 7 2 ]
+    let flat id = Instr.SampleTexture(id, vec4, 0, 3)
+    allOk [
+        Validate.kernel valid
+        for id in [ -1; 2; 13 ] do
+            rejects (sprintf "cube result id %d" id) [ cube id 0 7 2 ]
+        // Bad ids, self reference, scalar, vec2, slot, integer vec3, vec4.
+        for direction in [ -1; 13; 9; 0; 3; 5; 7; 8 ] do
+            rejects (sprintf "cube direction id %d" direction) [ cube 9 0 7 direction ]
+        for ty in [ Scalar F32; vec3; Vec(I32, 4) ] do
+            rejects (sprintf "cube result type %A" ty) [ Instr.SampleCubeWithSampler(9, ty, 0, 7, 2) ]
+        rejects "cube forward direction" [ cube 9 0 7 10; Instr.Compose(10, vec3, [ 0; 1; 0 ]) ]
+        rejects "cube direction branch escape" [
+            Instr.If(4, { Instrs = [ Instr.Compose(10, vec3, [ 0; 1; 0 ]) ] }, { Instrs = [] })
+            cube 9 0 7 10 ]
+        for stage in [ Vertex; Compute (1, 1, 1) ] do
+            expectErr (sprintf "cube in %A" stage) (Validate.kernel { valid with Stage = stage })
+        for texture in [ -1; 3 ] do
+            rejects (sprintf "cube texture %d" texture) [ cube 9 texture 7 2 ]
+        expectErr "cube texture declared twice"
+            (Validate.kernel { valid with Textures = List.head valid.Textures :: valid.Textures })
+        for sampler in [ -1; 0 ] do
+            rejects (sprintf "cube sampler %d" sampler) [ cube 9 0 sampler 2 ]
+        rejects "cube sampler is another declared texture" [ cube 9 0 1 2 ]
+        rejects "D2 sampler is a cube texture" [
+            cube 9 0 7 2
+            Instr.SampleTextureWithSampler(10, vec4, 1, 0, 3) ]
+        rejects "D2 before cube on one slot" [ flat 9; cube 10 0 7 2 ]
+        rejects "cube before D2 on one slot" [ cube 9 0 7 2; flat 10 ]
+        rejects "cube and D2 in opposite branches" [
+            Instr.If(4, { Instrs = [ cube 9 0 7 2 ] }, { Instrs = [ flat 10 ] }) ]
+    ]
+
+let private testCubeWireRejections () =
+    let bytes = encode (cubeKernel [ cube 9 0 7 2 ])
+    // tag, result @1, type @5, texture @8, sampler @12, direction @16
+    let size = 20
+    let isCube i =
+        bytes.[i] = 40uy
+        && [ 1, 9; 8, 0; 12, 7; 16, 2 ]
+           |> List.forall (fun (offset, value) -> System.BitConverter.ToInt32(bytes, i + offset) = value)
+    match Seq.tryFind isCube (seq { 0 .. bytes.Length - size }) with
+    | None -> Error "cube sample not found with the expected v1 layout"
+    | Some start ->
+        let rejects label data = expectErr label (decode data |> Result.map ignore)
+        allOk [
+            for label, offset, values in
+                [ "result", 1, [ -1; 2; 99 ]
+                  "texture", 8, [ -1; 99 ]
+                  "sampler", 12, [ -1; 0 ]
+                  "direction", 16, [ -1; 3; 9; 99 ] ] do
+                for value in values do
+                    let copy = Array.copy bytes
+                    Array.blit (System.BitConverter.GetBytes value) 0 copy (start + offset) 4
+                    rejects (sprintf "wire cube %s = %d" label value) copy
+            for length in 1 .. size - 1 do
+                rejects (sprintf "cube truncated to %d bytes" length) bytes.[0 .. start + length - 1]
+        ]
+
+let private testCubeOperandRemap () =
+    let actual = Optimize.mapInstr (fun id -> id + 100) (cube 9 0 7 2)
+    let expected = cube 9 0 7 102
+    if actual = expected then Ok ()
+    else Error (sprintf "cube remap: expected %A, got %A" expected actual)
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
+    "irbinary_nested_cube_samples_roundtrip_and_collect", testCubeNested
+    "validator_rejects_invalid_cube_samples", testCubeValidation
+    "irbinary_cube_sample_rejects_malformed_bytes", testCubeWireRejections
+    "optimize_cube_sample_remaps_only_direction", testCubeOperandRemap
     "irbinary_roundtrip_compute_vertex_fragment", testRoundTrips
     "irbinary_and_validator_reject_invalid", testRejections
     "irbinary_matrix_product_roundtrip", testMatrixRoundTrips

@@ -52,6 +52,9 @@ let pipeline (desc:RenderPipelineDescriptor) layouts vs fs =
     | Some f ->
         require (f.Kernel.Stage = Fragment) "Expected fragment shader"
         validateLayout layouts desc.FragmentEntryPoint f
+        // Only fragment shaders can sample cubes.
+        for struct(t,_) in f.CubeSamples do
+            require (not (Array.contains t vs.FlatTextures)) "Texture binding is 2D in the vertex shader and cube in the fragment shader"
         for i in f.Kernel.Inputs do
             require (vs.Kernel.Outputs |> List.exists (fun o -> o.Index = i.Index && o.Ty = i.Ty)) "Mismatched vertex/fragment interface"
         for o in f.Kernel.Outputs do require (o.Index < desc.Targets.Length && kind o.Ty = F32) "Invalid fragment target"

@@ -20,6 +20,7 @@ let private withoutSrgb = function
 
 type private Commands = { Dependencies: HashSet<uint64>; Steps: ResizeArray<unit -> unit> }
 type private Group = { Layout: GpuBindGroupLayout; Values: BindGroupEntry[] }
+type private Texels = Plane of Image | Faces of Image[]
 
 // Handles are device-specific. Destroying a buffer/image invalidates all outstanding references,
 // including those reached indirectly through views and bind groups.
@@ -30,7 +31,7 @@ type private Device() =
     let mutable disposed = false
     let alive = HashSet<uint64>()
     let buffers = Dictionary<uint64,BufferUsage * byte[]>()
-    let textures = Dictionary<uint64,TextureUsage * Image>()
+    let textures = Dictionary<uint64,TextureDescriptor * Texels>()
     let views = Dictionary<uint64,struct (GpuTexture * TextureFormat)>()
     let samplers = Dictionary<uint64,SamplerDescriptor>()
     let shaders = Dictionary<uint64,Shader>()
@@ -60,11 +61,13 @@ type private Device() =
         require (u &&& usage = usage) "Incorrect buffer usage"
         data
     let texture (t:GpuTexture) usage =
-        let u,image = get textures t.Id
-        require (u &&& usage = usage) "Incorrect texture usage"
-        image
+        let d,texels = get textures t.Id
+        require (d.Usage &&& usage = usage) "Incorrect texture usage"
+        texels
+    let plane t usage =
+        match texture t usage with Plane image -> image | Faces _ -> invalidOp "Expected a non-cube texture"
     // Shares the texture's bytes, but reads and writes them in the view's format.
-    let viewed t format usage : Image = { texture t usage with Image.Format=format }
+    let viewed t format usage : Image = { plane t usage with Image.Format=format }
     let layoutEntries(ls:GpuBindGroupLayout[]) = Array.map (fun (l:GpuBindGroupLayout) -> get layouts l.Id) ls
     let resolve track expected resource =
         let view (v:GpuTextureView) usage =
@@ -79,7 +82,12 @@ type private Device() =
             range data.Length off size
             Storage { Bytes=data; Start=int off; Size=int size }
         | Sampler,SamplerBinding s -> Filter (get samplers s.Id)
-        | SampledTexture,TextureViewBinding v -> Texture(view v TextureUsage.TextureBinding,Option.None)
+        | SampledTexture,TextureViewBinding v ->
+            let struct (t,format) = get views v.Id
+            track t.Id
+            match texture t TextureUsage.TextureBinding with
+            | Plane image -> Texture({ image with Image.Format=format },Option.None)
+            | Faces faces -> CubeMap faces
         | StorageTexture,TextureViewBinding v -> Texture(view v TextureUsage.StorageBinding,Option.None)
         | CombinedImageSampler,CombinedImageSamplerBinding(v,s) -> Texture(view v TextureUsage.TextureBinding,Some (get samplers s.Id))
         | _ -> invalidOp "Resource does not match bind group layout"
@@ -126,7 +134,7 @@ type private Device() =
             data
         let copyTexture t usage =
             idle ()
-            let image = texture t usage
+            let image = plane t usage
             track t.Id
             image
         { new IGpuCommandEncoder with
@@ -143,6 +151,7 @@ type private Device() =
                         | Option.None -> invalidOp "No compute pipeline set"
                         | Some (ls,p) ->
                             let b = resources ls
+                            validateTextures p b
                             if x <> 0u && y <> 0u && z <> 0u then cmd.Steps.Add(fun () -> Execution.dispatch p b (int x) (int y) (int z))
                     member _.End() = finish () }
             member _.BeginRenderPass desc =
@@ -206,6 +215,8 @@ type private Device() =
                             indices
                         | Option.None -> invalidOp "Missing index buffer"
                     let bindings = resources p.Desc.BindGroupLayouts
+                    validateTextures p.VS bindings
+                    match p.FS with Some fs -> validateTextures fs bindings | Option.None -> ()
                     for r in bindings.Values do
                         match r with
                         | Texture(t,_) ->
@@ -242,7 +253,10 @@ type private Device() =
                     member _.Draw(n,m,v,i) = record false n m v 0 i
                     member _.DrawIndexed(n,m,v,b,i) = record true n m v b i
                     member _.End() = finish (); cmd.Steps.AddRange discard }
-            member _.PrepareSampledTexture t = copyTexture t TextureUsage.TextureBinding |> ignore
+            member _.PrepareSampledTexture t =
+                idle ()
+                texture t TextureUsage.TextureBinding |> ignore
+                track t.Id
             member _.CopyBufferToBuffer(src,a,dst,b,n) =
                 let s,d = copyBuffer src BufferUsage.CopySrc,copyBuffer dst BufferUsage.CopyDst
                 range s.Length a n
@@ -283,13 +297,18 @@ type private Device() =
         member _.CreateTexture d =
             check ()
             require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u) "Invalid texture usage"
-            { Id=add textures (d.Usage,image d) }
+            let texels = if d.Dimension = TextureDimension.Cube then Faces (cubeFaces d) else Plane (image d)
+            { Id=add textures (d,texels) }
         member _.DestroyTexture t = remove textures t.Id
-        member _.WriteTexture(t,data,pitch,w,h) = transfer true (texture t TextureUsage.CopyDst) 0u 0u w h data 0UL pitch ()
+        member _.WriteTexture(t,data,pitch,w,h) = transfer true (plane t TextureUsage.CopyDst) 0u 0u w h data 0UL pitch ()
         member _.CreateTextureView(t,d) =
-            let img = texture t TextureUsage.None
-            let format = defaultArg d.Format img.Format
-            require (d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && withoutSrgb format = withoutSrgb img.Format) "Unsupported view range or format"
+            let desc,texels = get textures t.Id
+            let format = defaultArg d.Format desc.Format
+            let valid =
+                match texels with
+                | Faces _ -> CubeRules.validView desc d
+                | Plane _ -> d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && withoutSrgb format = withoutSrgb desc.Format
+            require valid "Unsupported view range or format"
             { Id=add views (struct (t,format)) }
         member _.DestroyTextureView v = remove views v.Id
         member _.CreateSampler s =
@@ -359,5 +378,13 @@ type private Device() =
             graphics.Clear()
             compute.Clear()
             commands.Clear()
+
+    interface ITextureLayerWriter with
+        member _.WriteTextureLayer(t,layer,data,offset,pitch,x,y,w,h) =
+            match get textures t.Id with
+            | desc,Faces faces ->
+                require (CubeRules.validWrite desc layer (uint64 data.Length) offset pitch x y w h) "Invalid cube texture write"
+                transfer true faces[int layer] x y w h data offset pitch ()
+            | _ -> invalidOp "Expected a cube texture"
 
 let create () : Result<IGpuDevice,string> = Ok (new Device() :> IGpuDevice)

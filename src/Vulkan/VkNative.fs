@@ -87,6 +87,9 @@ let VK_IMAGE_USAGE_STORAGE_BIT = 0x8u
 let VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x10u
 let VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x20u
 
+// Image create flags
+let VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT = 0x10u
+
 // Image layouts
 let VK_IMAGE_LAYOUT_UNDEFINED = 0u
 let VK_IMAGE_LAYOUT_GENERAL = 1u
@@ -178,6 +181,7 @@ let VK_IMAGE_TYPE_3D = 2u
 let VK_IMAGE_VIEW_TYPE_1D = 0u
 let VK_IMAGE_VIEW_TYPE_2D = 1u
 let VK_IMAGE_VIEW_TYPE_3D = 2u
+let VK_IMAGE_VIEW_TYPE_CUBE = 3u
 let VK_IMAGE_TILING_OPTIMAL = 0u
 let VK_SAMPLE_COUNT_1_BIT = 1u
 let VK_POLYGON_MODE_FILL = 0u
@@ -221,6 +225,16 @@ type VkQueueFamilyProperties =
     val mutable minImageTransferGranularityWidth: uint32
     val mutable minImageTransferGranularityHeight: uint32
     val mutable minImageTransferGranularityDepth: uint32
+
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type VkImageFormatProperties =
+    val mutable maxWidth: uint32
+    val mutable maxHeight: uint32
+    val mutable maxDepth: uint32
+    val mutable maxMipLevels: uint32
+    val mutable maxArrayLayers: uint32
+    val mutable sampleCounts: uint32
+    val mutable maxResourceSize: uint64
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type VkDeviceQueueCreateInfo =
@@ -795,6 +809,9 @@ extern void vkGetPhysicalDeviceMemoryProperties(nativeint physicalDevice, native
 extern void vkGetPhysicalDeviceQueueFamilyProperties(nativeint physicalDevice, uint32& pQueueFamilyPropertyCount, nativeint pQueueFamilyProperties)
 
 [<DllImport(LibVulkan)>]
+extern int vkGetPhysicalDeviceImageFormatProperties(nativeint physicalDevice, uint32 format, uint32 imageType, uint32 tiling, uint32 usage, uint32 flags, VkImageFormatProperties& pImageFormatProperties)
+
+[<DllImport(LibVulkan)>]
 extern int vkCreateDevice(nativeint physicalDevice, VkDeviceCreateInfo& pCreateInfo, nativeint pAllocator, nativeint& pDevice)
 
 [<DllImport(LibVulkan)>]
@@ -979,6 +996,9 @@ extern void vkCmdCopyImageToBuffer(nativeint commandBuffer, uint64 srcImage, uin
 
 [<DllImport(LibVulkan)>]
 extern void vkCmdCopyImage(nativeint commandBuffer, uint64 srcImage, uint32 srcImageLayout, uint64 dstImage, uint32 dstImageLayout, uint32 regionCount, VkImageCopy& pRegions)
+
+[<DllImport(LibVulkan)>]
+extern void vkCmdClearColorImage(nativeint commandBuffer, uint64 image, uint32 imageLayout, VkClearValue& pColor, uint32 rangeCount, VkImageSubresourceRange& pRanges)
 
 [<DllImport(LibVulkan)>]
 extern int vkCreateFence(nativeint device, VkFenceCreateInfo& pCreateInfo, nativeint pAllocator, uint64& pFence)

@@ -167,14 +167,48 @@ let private vkImageUsageFlags (fmt: TextureFormat) (u: TextureUsage) =
 // --- tracked internal objects -----------------------------------------------
 
 type private BufObj = { Handle: uint64; Memory: uint64; Size: uint64 }
-type private TexObj = { Handle: uint64; Memory: uint64; Format: TextureFormat; Width: uint32; Height: uint32; Depth: uint32; Mips: uint32; Layers: uint32; mutable Layout: uint32 }
-type private ViewObj = { Handle: uint64; TextureId: uint64; Format: TextureFormat; Width: uint32; Height: uint32 }
-type private LayoutObj = { Handle: uint64; BindingTypes: Dictionary<uint32, uint32> }
-type private GroupObj = { Handle: uint64; SampledTextures: uint64 list }
+type private TexObj = { Handle: uint64; Memory: uint64; Format: TextureFormat; Width: uint32; Height: uint32; Depth: uint32; Mips: uint32; Layers: uint32; mutable Layout: uint32; Desc: TextureDescriptor }
+type private ViewObj = { Handle: uint64; TextureId: uint64; Format: TextureFormat; Width: uint32; Height: uint32; IsCube: bool }
+type private SamplerObj = { Handle: uint64; CubeEligible: bool }
+/// CubePairs: (texture, sampler) slots of cube samples. FlatTextures: every other declared texture slot.
+type private ShaderObj = { Handle: uint64; CubePairs: (struct (uint32 * uint32))[]; FlatTextures: uint32[] }
+type private LayoutObj = { Handle: uint64; BindingTypes: Dictionary<uint32, uint32>; BindingStages: Dictionary<uint32, uint32> }
+/// CubeSlots: slots holding cube views. CubeSamplers: slots holding samplers valid for cubes.
+type private GroupObj = { Handle: uint64; SampledTextures: uint64 list; CubeSlots: uint32[]; CubeSamplers: uint32[] }
 type private ComputePipeObj = { Pipeline: uint64; Layout: uint64 }
-type private RenderPipeObj = { Pipeline: uint64; Layout: uint64; RenderPass: uint64 }
+/// The slot arrays are owned by the pipeline, so its shader modules may be destroyed first.
+type private RenderPipeObj = { Pipeline: uint64; Layout: uint64; RenderPass: uint64; CubePairs: (struct (uint32 * uint32))[]; FlatTextures: uint32[] }
 type private CmdBufObj = { Handle: nativeint; OwnedFramebuffers: uint64 list; OwnedRenderPasses: uint64 list }
 type private FenceObj = { Handle: uint64; Cmds: CmdBufObj list }
+
+// Initial render pass state: nothing bound.
+let private noGroup : GroupObj = { Handle = 0UL; SampledTextures = []; CubeSlots = [||]; CubeSamplers = [||] }
+let private noPipe : RenderPipeObj = { Pipeline = 0UL; Layout = 0UL; RenderPass = 0UL; CubePairs = [||]; FlatTextures = [||] }
+
+// --- cube validation --------------------------------------------------------
+
+let private VK_ERROR_FORMAT_NOT_SUPPORTED = -11
+
+let private isCube (t: TexObj) = t.Desc.Dimension = TextureDimension.Cube
+
+let private rejectCube (what: string) (cube: bool) =
+    if cube then invalidArg "texture" (sprintf "%s does not support cube textures" what)
+
+let private hasFragmentBinding (lo: LayoutObj) (slot: uint32) (descriptorType: uint32) : bool =
+    match lo.BindingTypes.TryGetValue slot with
+    | true, t -> t = descriptorType && (lo.BindingStages.[slot] &&& VK_SHADER_STAGE_FRAGMENT_BIT) <> 0u
+    | _ -> false
+
+/// Match the bound set 0 against the pipeline's texture dimensions. Allocation-free on success.
+let private checkCubeBindings (pipe: RenderPipeObj) (group: GroupObj) =
+    for struct (tb, sb) in pipe.CubePairs do
+        if not (Array.contains tb group.CubeSlots) then
+            invalidArg "bindGroup" (sprintf "set 0 binding %d must be a cube texture view" tb)
+        if not (Array.contains sb group.CubeSamplers) then
+            invalidArg "bindGroup" (sprintf "set 0 binding %d must be a nearest, clamped, non-comparison sampler" sb)
+    for slot in group.CubeSlots do
+        if Array.contains slot pipe.FlatTextures then
+            invalidArg "bindGroup" (sprintf "set 0 binding %d is a cube texture view, but the shader expects a non-cube texture" slot)
 
 let private layoutStageAndAccess (layout: uint32) =
     match layout with
@@ -186,32 +220,59 @@ let private layoutStageAndAccess (layout: uint32) =
     | l when l = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT ||| VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT ||| VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
     | _ -> VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT ||| VK_ACCESS_SHADER_WRITE_BIT
 
+/// All mips of a layer range.
+let private layerRange (tex: TexObj) (baseLayer: uint32) (layerCount: uint32) : VkImageSubresourceRange =
+    let mutable range = Unchecked.defaultof<VkImageSubresourceRange>
+    range.aspectMask <- aspectMask tex.Format
+    range.baseMipLevel <- 0u
+    range.levelCount <- tex.Mips
+    range.baseArrayLayer <- baseLayer
+    range.layerCount <- layerCount
+    range
+
+/// Record a layout transition of a layer range. Does not touch the tracked tex.Layout.
+let private layerBarrier (cmd: nativeint) (tex: TexObj) (oldLayout: uint32) (newLayout: uint32) (baseLayer: uint32) (layerCount: uint32) =
+    let srcStage, srcAccess = layoutStageAndAccess oldLayout
+    let dstStage, dstAccess = layoutStageAndAccess newLayout
+    let mutable barrier = Unchecked.defaultof<VkImageMemoryBarrier>
+    barrier.sType <- VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    barrier.srcAccessMask <- srcAccess
+    barrier.dstAccessMask <- dstAccess
+    barrier.oldLayout <- oldLayout
+    barrier.newLayout <- newLayout
+    barrier.srcQueueFamilyIndex <- VK_QUEUE_FAMILY_IGNORED
+    barrier.dstQueueFamilyIndex <- VK_QUEUE_FAMILY_IGNORED
+    barrier.image <- tex.Handle
+    barrier.subresourceRange <- layerRange tex baseLayer layerCount
+    let h = GCHandle.Alloc(barrier, GCHandleType.Pinned)
+    try
+        vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0u, 0u, 0n, 0u, 0n, 1u, h.AddrOfPinnedObject())
+    finally
+        h.Free()
+
 let private transitionImage (cmd: nativeint) (tex: TexObj) (newLayout: uint32) =
     if tex.Layout <> newLayout then
-        let srcStage, srcAccess = layoutStageAndAccess tex.Layout
-        let dstStage, dstAccess = layoutStageAndAccess newLayout
-        let mutable barrier = Unchecked.defaultof<VkImageMemoryBarrier>
-        barrier.sType <- VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-        barrier.srcAccessMask <- srcAccess
-        barrier.dstAccessMask <- dstAccess
-        barrier.oldLayout <- tex.Layout
-        barrier.newLayout <- newLayout
-        barrier.srcQueueFamilyIndex <- VK_QUEUE_FAMILY_IGNORED
-        barrier.dstQueueFamilyIndex <- VK_QUEUE_FAMILY_IGNORED
-        barrier.image <- tex.Handle
-        let mutable range = Unchecked.defaultof<VkImageSubresourceRange>
-        range.aspectMask <- aspectMask tex.Format
-        range.baseMipLevel <- 0u
-        range.levelCount <- tex.Mips
-        range.baseArrayLayer <- 0u
-        range.layerCount <- tex.Layers
-        barrier.subresourceRange <- range
-        let h = GCHandle.Alloc(barrier, GCHandleType.Pinned)
-        try
-            vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0u, 0u, 0n, 0u, 0n, 1u, h.AddrOfPinnedObject())
-        finally
-            h.Free()
+        layerBarrier cmd tex tex.Layout newLayout 0u tex.Layers
         tex.Layout <- newLayout
+
+/// Copy a buffer (first texel at offset 0) to a region of one layer already in TRANSFER_DST.
+let private copyBufferToLayer (cmd: nativeint) (buffer: uint64) (tex: TexObj) (rowTexels: uint32) (layer: uint32) (x: uint32) (y: uint32) (width: uint32) (height: uint32) =
+    let mutable region = Unchecked.defaultof<VkBufferImageCopy>
+    region.bufferOffset <- 0UL
+    region.bufferRowLength <- rowTexels
+    region.bufferImageHeight <- height
+    let mutable sub = Unchecked.defaultof<VkImageSubresourceLayers>
+    sub.aspectMask <- aspectMask tex.Format
+    sub.mipLevel <- 0u
+    sub.baseArrayLayer <- layer
+    sub.layerCount <- 1u
+    region.imageSubresource <- sub
+    region.offsetX <- int32 x
+    region.offsetY <- int32 y
+    region.extentW <- width
+    region.extentH <- height
+    region.extentD <- 1u
+    vkCmdCopyBufferToImage(cmd, buffer, tex.Handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region)
 
 let private pinArray<'T when 'T : unmanaged> (arr: 'T[]) : GCHandle * nativeint =
     if arr.Length = 0 then Unchecked.defaultof<GCHandle>, 0n
@@ -231,8 +292,8 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
     let buffers = Dictionary<uint64, BufObj>()
     let textures = Dictionary<uint64, TexObj>()
     let views = Dictionary<uint64, ViewObj>()
-    let samplers = Dictionary<uint64, uint64>()
-    let shaders = Dictionary<uint64, uint64>()
+    let samplers = Dictionary<uint64, SamplerObj>()
+    let shaders = Dictionary<uint64, ShaderObj>()
     let layouts = Dictionary<uint64, LayoutObj>()
     let groups = Dictionary<uint64, GroupObj>()
     let computePipes = Dictionary<uint64, ComputePipeObj>()
@@ -275,11 +336,17 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
         ci.sharingMode <- VK_SHARING_MODE_EXCLUSIVE
         let mutable buf = 0UL
         checkVk "vkCreateBuffer" (vkCreateBuffer(device, &ci, 0n, &buf))
-        let mutable reqs = Unchecked.defaultof<VkMemoryRequirements>
-        vkGetBufferMemoryRequirements(device, buf, &reqs)
-        let mem = allocMemory reqs memPreferred (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-        checkVk "vkBindBufferMemory" (vkBindBufferMemory(device, buf, mem, 0UL))
-        { Handle = buf; Memory = mem; Size = max 1UL size }
+        let mutable mem = 0UL
+        try
+            let mutable reqs = Unchecked.defaultof<VkMemoryRequirements>
+            vkGetBufferMemoryRequirements(device, buf, &reqs)
+            mem <- allocMemory reqs memPreferred (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            checkVk "vkBindBufferMemory" (vkBindBufferMemory(device, buf, mem, 0UL))
+            { Handle = buf; Memory = mem; Size = max 1UL size }
+        with _ ->
+            vkDestroyBuffer(device, buf, 0n)
+            if mem <> 0UL then vkFreeMemory(device, mem, 0n)
+            reraise ()
 
     let runOneShot (record: nativeint -> unit) =
         let mutable ai = Unchecked.defaultof<VkCommandBufferAllocateInfo>
@@ -289,30 +356,48 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
         ai.commandBufferCount <- 1u
         let mutable cmd = 0n
         checkVk "vkAllocateCommandBuffers(oneshot)" (vkAllocateCommandBuffers(device, &ai, &cmd))
-        let mutable bi = Unchecked.defaultof<VkCommandBufferBeginInfo>
-        bi.sType <- VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
-        bi.flags <- VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-        checkVk "vkBeginCommandBuffer(oneshot)" (vkBeginCommandBuffer(cmd, &bi))
-        record cmd
-        checkVk "vkEndCommandBuffer(oneshot)" (vkEndCommandBuffer(cmd))
-        let mutable fci = Unchecked.defaultof<VkFenceCreateInfo>
-        fci.sType <- VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
         let mutable fence = 0UL
-        checkVk "vkCreateFence(oneshot)" (vkCreateFence(device, &fci, 0n, &fence))
-        let cmdH = GCHandle.Alloc([| cmd |], GCHandleType.Pinned)
         try
-            let mutable si = Unchecked.defaultof<VkSubmitInfo>
-            si.sType <- VK_STRUCTURE_TYPE_SUBMIT_INFO
-            si.commandBufferCount <- 1u
-            si.pCommandBuffers <- cmdH.AddrOfPinnedObject()
-            checkVk "vkQueueSubmit(oneshot)" (vkQueueSubmit(queue, 1u, &si, fence))
+            let mutable bi = Unchecked.defaultof<VkCommandBufferBeginInfo>
+            bi.sType <- VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+            bi.flags <- VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+            checkVk "vkBeginCommandBuffer(oneshot)" (vkBeginCommandBuffer(cmd, &bi))
+            record cmd
+            checkVk "vkEndCommandBuffer(oneshot)" (vkEndCommandBuffer(cmd))
+            let mutable fci = Unchecked.defaultof<VkFenceCreateInfo>
+            fci.sType <- VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
+            checkVk "vkCreateFence(oneshot)" (vkCreateFence(device, &fci, 0n, &fence))
+            let cmdH = GCHandle.Alloc([| cmd |], GCHandleType.Pinned)
+            try
+                let mutable si = Unchecked.defaultof<VkSubmitInfo>
+                si.sType <- VK_STRUCTURE_TYPE_SUBMIT_INFO
+                si.commandBufferCount <- 1u
+                si.pCommandBuffers <- cmdH.AddrOfPinnedObject()
+                checkVk "vkQueueSubmit(oneshot)" (vkQueueSubmit(queue, 1u, &si, fence))
+            finally
+                cmdH.Free()
+            let waited = vkWaitForFences(device, 1u, &fence, VK_TRUE, UInt64.MaxValue)
+            // The caller frees its resources on failure, so do not leave the submission pending.
+            if waited <> VK_SUCCESS then vkDeviceWaitIdle(device) |> ignore
+            checkVk "vkWaitForFences(oneshot)" waited
         finally
-            cmdH.Free()
-        let mutable fRef = fence
-        checkVk "vkWaitForFences(oneshot)" (vkWaitForFences(device, 1u, &fRef, VK_TRUE, UInt64.MaxValue))
-        vkDestroyFence(device, fence, 0n)
-        let mutable cRef = cmd
-        vkFreeCommandBuffers(device, cmdPool, 1u, &cRef)
+            if fence <> 0UL then vkDestroyFence(device, fence, 0n)
+            vkFreeCommandBuffers(device, cmdPool, 1u, &cmd)
+
+    /// Fill a temporary staging buffer, then record and run a copy from it.
+    let uploadStaging (size: uint64) (fill: nativeint -> unit) (record: uint64 -> nativeint -> unit) =
+        let staging = createBufInternal size VK_BUFFER_USAGE_TRANSFER_SRC_BIT (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        try
+            let mutable ptr = 0n
+            checkVk "vkMapMemory(staging)" (vkMapMemory(device, staging.Memory, 0UL, size, 0u, &ptr))
+            try
+                fill ptr
+            finally
+                vkUnmapMemory(device, staging.Memory)
+            runOneShot (record staging.Handle)
+        finally
+            vkDestroyBuffer(device, staging.Handle, 0n)
+            vkFreeMemory(device, staging.Memory, 0n)
 
     let buildRenderPass (colorFmts: (uint32 * uint32 * uint32 * uint32 * uint32)[]) (depthFmt: (uint32 * uint32 * uint32 * uint32 * uint32 * uint32) option) : uint64 =
         // Each color entry: (vkFmt, loadOp, storeOp, initialLayout, finalLayout)
@@ -590,10 +675,13 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             vkUnmapMemory(device, obj.Memory)
 
         member _.CreateTexture(desc: TextureDescriptor) =
+            let cube = desc.Dimension = TextureDimension.Cube
+            if cube && not (CubeRules.validTexture desc) then
+                invalidArg "desc" "Unsupported cube texture descriptor"
             let imgType =
                 match desc.Dimension with
                 | D1 -> VK_IMAGE_TYPE_1D
-                | D2 -> VK_IMAGE_TYPE_2D
+                | D2 | TextureDimension.Cube -> VK_IMAGE_TYPE_2D
                 | D3 -> VK_IMAGE_TYPE_3D
             let mutable ci = Unchecked.defaultof<VkImageCreateInfo>
             ci.sType <- VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
@@ -606,23 +694,55 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             ci.arrayLayers <- if desc.Dimension = D3 then 1u else max 1u desc.DepthOrArrayLayers
             ci.samples <- VK_SAMPLE_COUNT_1_BIT
             ci.tiling <- VK_IMAGE_TILING_OPTIMAL
-            ci.usage <- vkImageUsageFlags desc.Format desc.Usage
+            ci.usage <- if cube then VK_IMAGE_USAGE_SAMPLED_BIT ||| VK_IMAGE_USAGE_TRANSFER_DST_BIT else vkImageUsageFlags desc.Format desc.Usage
             ci.sharingMode <- VK_SHARING_MODE_EXCLUSIVE
             ci.initialLayout <- VK_IMAGE_LAYOUT_UNDEFINED
+            if cube then
+                ci.flags <- VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
+                let mutable props = Unchecked.defaultof<VkImageFormatProperties>
+                let r = vkGetPhysicalDeviceImageFormatProperties(physDev, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &props)
+                if r = VK_ERROR_FORMAT_NOT_SUPPORTED then
+                    invalidArg "desc" "Cube texture format is not supported by this Vulkan device"
+                checkVk "vkGetPhysicalDeviceImageFormatProperties" r
+                // Dividing the limit avoids overflow: width * height alone always fits in uint64.
+                let maxTexelsPerFace = props.maxResourceSize / (6UL * uint64 (bytesPerPixel desc.Format))
+                if ci.width > props.maxWidth || ci.height > props.maxHeight || ci.depth > props.maxDepth
+                   || ci.mipLevels > props.maxMipLevels || ci.arrayLayers > props.maxArrayLayers
+                   || (props.sampleCounts &&& ci.samples) = 0u
+                   || uint64 ci.width * uint64 ci.height > maxTexelsPerFace then
+                    invalidArg "desc" "Cube texture exceeds the limits of this Vulkan device"
             let mutable img = 0UL
             checkVk "vkCreateImage" (vkCreateImage(device, &ci, 0n, &img))
-            let mutable reqs = Unchecked.defaultof<VkMemoryRequirements>
-            vkGetImageMemoryRequirements(device, img, &reqs)
-            let mem = allocMemory reqs VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-            checkVk "vkBindImageMemory" (vkBindImageMemory(device, img, mem, 0UL))
-            let id = allocId ()
-            textures.[id] <- {
-                Handle = img; Memory = mem; Format = desc.Format
-                Width = ci.width; Height = ci.height; Depth = ci.depth
-                Mips = ci.mipLevels; Layers = ci.arrayLayers
-                Layout = VK_IMAGE_LAYOUT_UNDEFINED
-            }
-            { Id = id }
+            let mutable mem = 0UL
+            try
+                let mutable reqs = Unchecked.defaultof<VkMemoryRequirements>
+                vkGetImageMemoryRequirements(device, img, &reqs)
+                mem <- allocMemory reqs VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                checkVk "vkBindImageMemory" (vkBindImageMemory(device, img, mem, 0UL))
+                let obj : TexObj = {
+                    Handle = img; Memory = mem; Format = desc.Format
+                    Width = ci.width; Height = ci.height; Depth = ci.depth
+                    Mips = ci.mipLevels; Layers = ci.arrayLayers
+                    Layout = VK_IMAGE_LAYOUT_UNDEFINED
+                    Desc = desc
+                }
+                if cube then
+                    // Zero every face, so partial uploads never expose undefined texels.
+                    // From here on a cube is always SHADER_READ_ONLY between submissions.
+                    runOneShot (fun cmd ->
+                        layerBarrier cmd obj VK_IMAGE_LAYOUT_UNDEFINED VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL 0u obj.Layers
+                        let mutable zero = Unchecked.defaultof<VkClearValue>
+                        let mutable range = layerRange obj 0u obj.Layers
+                        vkCmdClearColorImage(cmd, obj.Handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1u, &range)
+                        layerBarrier cmd obj VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL 0u obj.Layers)
+                    obj.Layout <- VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                let id = allocId ()
+                textures.[id] <- obj
+                { Id = id }
+            with _ ->
+                vkDestroyImage(device, img, 0n)
+                if mem <> 0UL then vkFreeMemory(device, mem, 0n)
+                reraise ()
 
         member _.DestroyTexture(tex: GpuTexture) =
             match textures.TryGetValue tex.Id with
@@ -634,40 +754,26 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
         member _.WriteTexture(tex: GpuTexture, data: byte[], bytesPerRow: uint32, width: uint32, height: uint32) =
             let t = textures.[tex.Id]
+            rejectCube "WriteTexture" (isCube t)
             let bpp = bytesPerPixel t.Format
             let rowBytes = if bytesPerRow = 0u then width * bpp else bytesPerRow
-            let staging = createBufInternal (uint64 data.Length) VK_BUFFER_USAGE_TRANSFER_SRC_BIT (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ||| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-            let mutable ptr = 0n
-            checkVk "vkMapMemory(staging)" (vkMapMemory(device, staging.Memory, 0UL, uint64 data.Length, 0u, &ptr))
-            Marshal.Copy(data, 0, ptr, data.Length)
-            vkUnmapMemory(device, staging.Memory)
-            runOneShot (fun cmd ->
-                transitionImage cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-                let mutable region = Unchecked.defaultof<VkBufferImageCopy>
-                region.bufferOffset <- 0UL
-                region.bufferRowLength <- rowBytes / bpp
-                region.bufferImageHeight <- height
-                let mutable sub = Unchecked.defaultof<VkImageSubresourceLayers>
-                sub.aspectMask <- aspectMask t.Format
-                sub.mipLevel <- 0u
-                sub.baseArrayLayer <- 0u
-                sub.layerCount <- 1u
-                region.imageSubresource <- sub
-                region.extentW <- width
-                region.extentH <- height
-                region.extentD <- 1u
-                vkCmdCopyBufferToImage(cmd, staging.Handle, t.Handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region)
-                transitionImage cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-            vkDestroyBuffer(device, staging.Handle, 0n)
-            vkFreeMemory(device, staging.Memory, 0n)
+            uploadStaging (uint64 data.Length)
+                (fun ptr -> Marshal.Copy(data, 0, ptr, data.Length))
+                (fun buffer cmd ->
+                    transitionImage cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                    copyBufferToLayer cmd buffer t (rowBytes / bpp) 0u 0u 0u width height
+                    transitionImage cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 
         member _.CreateTextureView(tex: GpuTexture, desc: TextureViewDescriptor) =
             let t = textures.[tex.Id]
+            let cube = isCube t
+            if cube && not (CubeRules.validView t.Desc desc) then
+                invalidArg "desc" "Cube texture views must cover the whole cube in its own format"
             let fmt = defaultArg desc.Format t.Format
             let mutable ci = Unchecked.defaultof<VkImageViewCreateInfo>
             ci.sType <- VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
             ci.image <- t.Handle
-            ci.viewType <- if t.Depth > 1u then VK_IMAGE_VIEW_TYPE_3D else VK_IMAGE_VIEW_TYPE_2D
+            ci.viewType <- if cube then VK_IMAGE_VIEW_TYPE_CUBE elif t.Depth > 1u then VK_IMAGE_VIEW_TYPE_3D else VK_IMAGE_VIEW_TYPE_2D
             ci.format <- vkFormat fmt
             let mutable range = Unchecked.defaultof<VkImageSubresourceRange>
             range.aspectMask <- aspectMask fmt
@@ -679,7 +785,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             let mutable view = 0UL
             checkVk "vkCreateImageView" (vkCreateImageView(device, &ci, 0n, &view))
             let id = allocId ()
-            views.[id] <- { Handle = view; TextureId = tex.Id; Format = fmt; Width = t.Width; Height = t.Height }
+            views.[id] <- { Handle = view; TextureId = tex.Id; Format = fmt; Width = t.Width; Height = t.Height; IsCube = cube }
             { Id = id }
 
         member _.DestroyTextureView(view: GpuTextureView) =
@@ -708,14 +814,14 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             let mutable s = 0UL
             checkVk "vkCreateSampler" (vkCreateSampler(device, &ci, 0n, &s))
             let id = allocId ()
-            samplers.[id] <- s
+            samplers.[id] <- { Handle = s; CubeEligible = CubeRules.validSampler desc }
             { Id = id }
 
         member _.DestroySampler(s: GpuSampler) =
             match samplers.TryGetValue s.Id with
-            | true, h ->
+            | true, obj ->
                 samplers.Remove s.Id |> ignore
-                vkDestroySampler(device, h, 0n)
+                vkDestroySampler(device, obj.Handle, 0n)
             | _ -> ()
 
         member _.CreateShaderModule(desc: ShaderModuleDescriptor) =
@@ -729,6 +835,13 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 match Gpu.SpirV.emit k with
                 | Error e -> Error e
                 | Ok words ->
+                    let cubes = Gpu.Ir.TextureOps.cubeSamples k
+                    let cubePairs = cubes |> Set.toArray |> Array.map (fun (tb, sb) -> struct (uint32 tb, uint32 sb))
+                    let flatTextures =
+                        k.Textures
+                        |> List.filter (fun t -> not (cubes |> Set.exists (fun (tb, _) -> tb = t.Binding)))
+                        |> List.map (fun t -> uint32 t.Binding)
+                        |> Array.ofList
                     let hWords, pWords = pinArray words
                     try
                         let mutable ci = Unchecked.defaultof<VkShaderModuleCreateInfo>
@@ -741,30 +854,33 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                             Error (sprintf "vkCreateShaderModule failed (%d)" r)
                         else
                             let id = allocId ()
-                            shaders.[id] <- sm
+                            shaders.[id] <- { Handle = sm; CubePairs = cubePairs; FlatTextures = flatTextures }
                             Ok { Id = id }
                     finally
                         freePin hWords
 
         member _.DestroyShaderModule(sm: GpuShaderModule) =
             match shaders.TryGetValue sm.Id with
-            | true, h ->
+            | true, obj ->
                 shaders.Remove sm.Id |> ignore
-                vkDestroyShaderModule(device, h, 0n)
+                vkDestroyShaderModule(device, obj.Handle, 0n)
             | _ -> ()
 
         member _.CreateBindGroupLayout(desc: BindGroupLayoutDescriptor) =
             let bTypes = Dictionary<uint32, uint32>()
+            let bStages = Dictionary<uint32, uint32>()
             let bindings =
                 desc.Entries
                 |> Array.map (fun e ->
                     let dt = vkDescriptorType e.Type
+                    let stages = vkShaderStageFlags e.Visibility
                     bTypes.[e.Binding] <- dt
+                    bStages.[e.Binding] <- stages
                     let mutable b = Unchecked.defaultof<VkDescriptorSetLayoutBinding>
                     b.binding <- e.Binding
                     b.descriptorType <- dt
                     b.descriptorCount <- 1u
-                    b.stageFlags <- vkShaderStageFlags e.Visibility
+                    b.stageFlags <- stages
                     b)
             let hB, pB = pinArray bindings
             try
@@ -775,7 +891,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 let mutable layout = 0UL
                 checkVk "vkCreateDescriptorSetLayout" (vkCreateDescriptorSetLayout(device, &ci, 0n, &layout))
                 let id = allocId ()
-                layouts.[id] <- { Handle = layout; BindingTypes = bTypes }
+                layouts.[id] <- { Handle = layout; BindingTypes = bTypes; BindingStages = bStages }
                 { Id = id }
             finally
                 freePin hB
@@ -789,6 +905,22 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
         member _.CreateBindGroup(desc: BindGroupDescriptor) =
             let lo = layouts.[desc.Layout.Id]
+            let cubeSlots = List<uint32>()
+            let cubeSamplers = List<uint32>()
+            for e in desc.Entries do
+                // Descriptor writes apply in order, so a repeated binding replaces the earlier one.
+                cubeSlots.Remove e.Binding |> ignore
+                cubeSamplers.Remove e.Binding |> ignore
+                match e.Resource with
+                | TextureViewBinding v when views.[v.Id].IsCube ->
+                    if not (hasFragmentBinding lo e.Binding VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) then
+                        invalidArg "desc" (sprintf "binding %d: a cube view needs a fragment-visible SampledTexture binding" e.Binding)
+                    cubeSlots.Add e.Binding
+                | CombinedImageSamplerBinding(v, _) when views.[v.Id].IsCube ->
+                    invalidArg "desc" (sprintf "binding %d: cube views cannot be used as combined image samplers" e.Binding)
+                | SamplerBinding s when samplers.[s.Id].CubeEligible && hasFragmentBinding lo e.Binding VK_DESCRIPTOR_TYPE_SAMPLER ->
+                    cubeSamplers.Add e.Binding
+                | _ -> ()
             let mutable lRef = lo.Handle
             let hL = GCHandle.Alloc([| lRef |], GCHandleType.Pinned)
             let mutable set = 0UL
@@ -826,7 +958,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                         w.pBufferInfo <- h.AddrOfPinnedObject()
                     | SamplerBinding s ->
                         let mutable ii = Unchecked.defaultof<VkDescriptorImageInfo>
-                        ii.sampler <- samplers.[s.Id]
+                        ii.sampler <- samplers.[s.Id].Handle
                         let h = GCHandle.Alloc([| ii |], GCHandleType.Pinned)
                         imgInfos.Add h
                         w.descriptorType <- VK_DESCRIPTOR_TYPE_SAMPLER
@@ -845,7 +977,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                         let vo = views.[v.Id]
                         sampledTexIds.Add vo.TextureId
                         let mutable ii = Unchecked.defaultof<VkDescriptorImageInfo>
-                        ii.sampler <- samplers.[s.Id]
+                        ii.sampler <- samplers.[s.Id].Handle
                         ii.imageView <- vo.Handle
                         ii.imageLayout <- VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                         let h = GCHandle.Alloc([| ii |], GCHandleType.Pinned)
@@ -865,7 +997,10 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 for h in imgInfos do freePin h
 
             let id = allocId ()
-            groups.[id] <- { Handle = set; SampledTextures = List.ofSeq sampledTexIds }
+            groups.[id] <- {
+                Handle = set; SampledTextures = List.ofSeq sampledTexIds
+                CubeSlots = cubeSlots.ToArray(); CubeSamplers = cubeSamplers.ToArray()
+            }
             { Id = id }
 
         member _.DestroyBindGroup(bg: GpuBindGroup) =
@@ -878,6 +1013,9 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
         member _.CreateComputePipeline(desc: ComputePipelineDescriptor) =
             try
+                let shader = shaders.[desc.Shader.Id]
+                if shader.CubePairs.Length > 0 then
+                    invalidArg "desc" "cube textures can only be sampled in the fragment stage"
                 let setLayouts = desc.BindGroupLayouts |> Array.map (fun l -> layouts.[l.Id].Handle)
                 let hSL, pSL = pinArray setLayouts
                 let mutable pipeLayout = 0UL
@@ -895,7 +1033,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                     let mutable stage = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
                     stage.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
                     stage.stage <- VK_SHADER_STAGE_COMPUTE_BIT
-                    stage.``module`` <- shaders.[desc.Shader.Id]
+                    stage.``module`` <- shader.Handle
                     stage.pName <- entryPtr
                     let mutable cpci = Unchecked.defaultof<VkComputePipelineCreateInfo>
                     cpci.sType <- VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
@@ -925,6 +1063,26 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
         member _.CreateRenderPipeline(desc: RenderPipelineDescriptor) =
             try
+                let vertex = shaders.[desc.VertexShader.Id]
+                let fragment = desc.FragmentShader |> Option.map (fun m -> shaders.[m.Id])
+                let cubePairs, flatTextures =
+                    match fragment with
+                    | Some f -> f.CubePairs, Array.append vertex.FlatTextures f.FlatTextures
+                    | Option.None -> [||], vertex.FlatTextures
+                if vertex.CubePairs.Length > 0 then
+                    invalidArg "desc" "cube textures can only be sampled in the fragment stage"
+                if cubePairs.Length > 0 then
+                    if desc.BindGroupLayouts.Length = 0 then
+                        invalidArg "desc" "cube sampling needs a bind group layout for set 0"
+                    let set0 = layouts.[desc.BindGroupLayouts.[0].Id]
+                    for struct (tb, sb) in cubePairs do
+                        if not (hasFragmentBinding set0 tb VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) then
+                            invalidArg "desc" (sprintf "cube texture binding %d must be a fragment-visible SampledTexture in set 0" tb)
+                        if not (hasFragmentBinding set0 sb VK_DESCRIPTOR_TYPE_SAMPLER) then
+                            invalidArg "desc" (sprintf "cube sampler binding %d must be a fragment-visible Sampler in set 0" sb)
+                        if Array.contains tb vertex.FlatTextures || Array.contains sb vertex.FlatTextures then
+                            invalidArg "desc" (sprintf "cube bindings %d and %d conflict with a vertex shader texture" tb sb)
+
                 let setLayouts = desc.BindGroupLayouts |> Array.map (fun l -> layouts.[l.Id].Handle)
                 let hSL, pSL = pinArray setLayouts
                 let mutable pipeLayout = 0UL
@@ -951,15 +1109,15 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                     let mutable vs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
                     vs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
                     vs.stage <- VK_SHADER_STAGE_VERTEX_BIT
-                    vs.``module`` <- shaders.[desc.VertexShader.Id]
+                    vs.``module`` <- vertex.Handle
                     vs.pName <- vsEntry
                     stages.Add vs
-                    match desc.FragmentShader with
-                    | Some fsm ->
+                    match fragment with
+                    | Some f ->
                         let mutable fs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
                         fs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
                         fs.stage <- VK_SHADER_STAGE_FRAGMENT_BIT
-                        fs.``module`` <- shaders.[fsm.Id]
+                        fs.``module`` <- f.Handle
                         fs.pName <- fsEntry
                         stages.Add fs
                     | Option.None -> ()
@@ -1088,7 +1246,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                                 Error (sprintf "vkCreateGraphicsPipelines failed (%d)" r)
                             else
                                 let id = allocId ()
-                                renderPipes.[id] <- { Pipeline = pipe; Layout = pipeLayout; RenderPass = rp }
+                                renderPipes.[id] <- { Pipeline = pipe; Layout = pipeLayout; RenderPass = rp; CubePairs = cubePairs; FlatTextures = flatTextures }
                                 Ok { Id = id }
                         finally
                             freePin hVi; freePin hIa; freePin hVp; freePin hRs; freePin hMs; freePin hDss; freePin hCb; freePin hDyn
@@ -1127,6 +1285,12 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
             { new IGpuCommandEncoder with
                 member _.BeginRenderPass(rpDesc: RenderPassDescriptor) =
+                    // Reject cubes before recording anything
+                    for ca in rpDesc.ColorAttachments do
+                        rejectCube "A color attachment" views.[ca.View.Id].IsCube
+                    match rpDesc.DepthStencilAttachment with
+                    | Some da -> rejectCube "A depth-stencil attachment" views.[da.View.Id].IsCube
+                    | Option.None -> ()
                     // Transition attachments before render pass
                     let mutable w = 1u
                     let mutable h = 1u
@@ -1201,16 +1365,29 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                     sc.x <- 0; sc.y <- 0; sc.width <- w; sc.height <- h
                     vkCmdSetScissor(cmd, 0u, 1u, &sc)
 
-                    let mutable boundLayout = 0UL
+                    let mutable boundPipe = noPipe
+                    let mutable boundGroup0 = noGroup
+                    // Checked at draw time: a pipeline and its set 0 may be changed one after the other.
+                    let mutable cubesChecked = false
+                    let checkCubes () =
+                        if not cubesChecked then
+                            checkCubeBindings boundPipe boundGroup0
+                            cubesChecked <- true
                     { new IGpuRenderPass with
                         member _.SetPipeline(p) =
                             let po = renderPipes.[p.Id]
-                            boundLayout <- po.Layout
+                            boundPipe <- po
+                            cubesChecked <- false
                             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, po.Pipeline)
                         member _.SetBindGroup(slot, bg) =
                             let go = groups.[bg.Id]
+                            if slot = 0u then
+                                boundGroup0 <- go
+                                cubesChecked <- false
+                            elif go.CubeSlots.Length > 0 then
+                                invalidArg "slot" "cube textures are only supported in set 0"
                             let mutable ds = go.Handle
-                            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundLayout, slot, 1u, &ds, 0u, 0n)
+                            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, boundPipe.Layout, slot, 1u, &ds, 0u, 0n)
                         member _.SetVertexBuffer(slot, buf, off) =
                             let mutable bh = buffers.[buf.Id].Handle
                             let mutable bo = off
@@ -1231,8 +1408,10 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                         member _.SetStencilReference(refVal) =
                             vkCmdSetStencilReference(cmd, 3u, refVal)
                         member _.Draw(vertCount, instCount, firstVert, firstInst) =
+                            checkCubes ()
                             vkCmdDraw(cmd, vertCount, instCount, firstVert, firstInst)
                         member _.DrawIndexed(idxCount, instCount, firstIdx, baseVert, firstInst) =
+                            checkCubes ()
                             vkCmdDrawIndexed(cmd, idxCount, instCount, firstIdx, baseVert, firstInst)
                         member _.End() =
                             vkCmdEndRenderPass(cmd) }
@@ -1246,6 +1425,8 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, po.Pipeline)
                         member _.SetBindGroup(slot, bg) =
                             let go = groups.[bg.Id]
+                            if go.CubeSlots.Length > 0 then
+                                invalidArg "bg" "cube textures are not supported in compute passes"
                             for tid in go.SampledTextures do
                                 transitionImage cmd textures.[tid] VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                             let mutable ds = go.Handle
@@ -1264,6 +1445,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
                 member _.CopyBufferToTexture(src, srcOff, bytesPerRow, dst, x, y, w, h) =
                     let t = textures.[dst.Id]
+                    rejectCube "CopyBufferToTexture" (isCube t)
                     let bpp = bytesPerPixel t.Format
                     transitionImage cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                     let mutable r = Unchecked.defaultof<VkBufferImageCopy>
@@ -1279,6 +1461,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
                 member _.CopyTextureToBuffer(src, x, y, w, h, dst, dstOff, bytesPerRow) =
                     let t = textures.[src.Id]
+                    rejectCube "CopyTextureToBuffer" (isCube t)
                     let bpp = bytesPerPixel t.Format
                     transitionImage cmd t VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                     let mutable r = Unchecked.defaultof<VkBufferImageCopy>
@@ -1294,6 +1477,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 member _.CopyTextureToTexture(src, dst, w, h) =
                     let st = textures.[src.Id]
                     let dt = textures.[dst.Id]
+                    rejectCube "CopyTextureToTexture" (isCube st || isCube dt)
                     transitionImage cmd st VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                     transitionImage cmd dt VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                     let mutable r = Unchecked.defaultof<VkImageCopy>
@@ -1369,9 +1553,9 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 computePipes.Clear()
                 for kv in layouts do vkDestroyDescriptorSetLayout(device, kv.Value.Handle, 0n)
                 layouts.Clear()
-                for kv in shaders do vkDestroyShaderModule(device, kv.Value, 0n)
+                for kv in shaders do vkDestroyShaderModule(device, kv.Value.Handle, 0n)
                 shaders.Clear()
-                for kv in samplers do vkDestroySampler(device, kv.Value, 0n)
+                for kv in samplers do vkDestroySampler(device, kv.Value.Handle, 0n)
                 samplers.Clear()
                 for kv in views do vkDestroyImageView(device, kv.Value.Handle, 0n)
                 views.Clear()
@@ -1387,6 +1571,30 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 vkDestroyCommandPool(device, cmdPool, 0n)
                 vkDestroyDevice(device, 0n)
                 vkDestroyInstance(instance, 0n)
+
+    interface ITextureLayerWriter with
+        member _.WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height) =
+            let t =
+                match textures.TryGetValue texture.Id with
+                | true, t -> t
+                | _ -> invalidArg "texture" "Unknown texture"
+            if isNull data || not (CubeRules.validWrite t.Desc layer (uint64 data.LongLength) offset pitch x y width height) then
+                invalidArg "data" "Invalid cube texture layer write"
+            // validWrite bounds the region by the array length, so these fit in int.
+            let start = int offset
+            let rowBytes = int width * 4
+            let size = rowBytes * int height
+            uploadStaging (uint64 size)
+                (fun ptr ->
+                    if height = 1u || pitch = uint32 rowBytes then
+                        Marshal.Copy(data, start, ptr, size)
+                    else
+                        for row in 0 .. int height - 1 do
+                            Marshal.Copy(data, start + row * int pitch, ptr + nativeint (row * rowBytes), rowBytes))
+                (fun buffer cmd ->
+                    layerBarrier cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL layer 1u
+                    copyBufferToLayer cmd buffer t width layer x y width height
+                    layerBarrier cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL layer 1u)
 
 let create () : Result<IGpuDevice, string> =
     VulkanDevice.Create() |> Result.map (fun d -> d :> IGpuDevice)

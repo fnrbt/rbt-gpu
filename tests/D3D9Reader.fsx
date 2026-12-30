@@ -578,6 +578,104 @@ let testVertexTexture () =
     equal "vertex texldl" (row 10) (sampled vertexKernel).Position
     equal "pixel texldl" (row 40) (sampled pixelKernel).Outputs[0]
 
+/// Pixel-shader cube maps: plain texld only, with every declared cube sampled.
+let testCube () =
+    let flat,cube,volume = 0x90000000u,0x98000000u,0xa0000000u
+    let dclS kind index = dcl kind (full sampler index)
+    let s0,r1 = all sampler 0,full temp 1
+    let texld target coord state = op 66 [target;coord;state]
+
+    // Red and green identify the column and row; blue is constant over an image and identifies it.
+    let image id =
+        let data =
+            [|for y in 0..3 do
+                for x in 0..3 do
+                    yield! [|10+60*x+8*id+y;20+50*y+3*id;30*(id+1);255-16*x-4*y-id|]|]
+            |> Array.map byte
+        { Width=4; Height=4; Format=Rbt.Gpu.Device.TextureFormat.RGBA8Unorm; Data=data }
+    let faces = Array.init 6 image // +X,-X,+Y,-Y,+Z,-Z
+    let flatImage = image 6
+    let nearestClamp : Rbt.Gpu.Device.SamplerDescriptor =
+        let clamp,nearest = Rbt.Gpu.Device.AddressMode.ClampToEdge,Rbt.Gpu.Device.FilterMode.Nearest
+        { AddressModeU=clamp; AddressModeV=clamp; AddressModeW=clamp
+          MagFilter=nearest; MinFilter=nearest; MipmapFilter=nearest; MaxAnisotropy=1f; Compare=Option.None }
+    /// Run a quad of equal lanes, because texld takes implicit derivatives.
+    let sampled bytes textures (value:Vector4) =
+        let shader = Shader.compile (load bytes)
+        let bindings = Bindings()
+        textures |> List.iteri (fun i texture ->
+            bindings[struct(0,8+i)] <- texture
+            bindings[struct(0,136+i)] <- Filter nearestClamp)
+        let lanes = Array.init 4 (fun _ -> Lane shader)
+        for l in lanes do l.Inputs[0] <- value
+        run shader bindings Unchecked.defaultof<Slice> lanes
+        lanes[0].Outputs[0]
+
+    // --- ps_2_0: dcl t0.xyz; dcl_cube s0; texld r0, t0, s0 ---
+    let ps2 mask kind = program ps20 [dcl 0u (dst address 0 mask);dclS kind 0;texld r0 (all address 0) s0;finish]
+    // The major axis is 2, so skipping the division would select other texels.
+    for what,face,(x,y,z),(column,row) in
+        ["+X",0,( 2f,  -1.5f, 0.5f),(1,3)
+         "-X",1,(-2f,  -1.5f, 0.5f),(2,3)
+         "+Y",2,(-1.5f, 2f,   0.5f),(0,2)
+         "-Y",3,(-1.5f,-2f,   0.5f),(0,1)
+         "+Z",4,( 0.5f, 1.5f, 2f),  (2,0)
+         "-Z",5,( 0.5f, 1.5f,-2f),  (1,0)] do // same x and y as +Z
+        sampled (ps2 "xyz" cube) [CubeMap faces] (Vector4(x,y,z,-7f))
+        |> equal ("cube texel " + what) (faces[face].Read(column,row))
+    // An exact axis lies between the four central texels, so only identify the face.
+    for face,(x,y,z) in [0,(1f,0f,0f);1,(-1f,0f,0f);2,(0f,1f,0f);3,(0f,-1f,0f);4,(0f,0f,1f);5,(0f,0f,-1f)] do
+        let texel = sampled (ps2 "xyz" cube) [CubeMap faces] (Vector4(x,y,z,-7f))
+        equal (sprintf "cube axis, face %d" face) (faces[face].Read(0,0).Z) texel.Z
+
+    // --- ps_3_0 ---
+    // The 2D lookup uses (0.875,0.375); the cube lookup uses v0.zyx = (1,0.375,0.875), on +X.
+    let combined =
+        ps [dclS flat 0;dclS cube 1
+            texld r0 v0 s0
+            texld r1 (src input 0 "zyxw") (src sampler 1 "zyxw")
+            add r0 r0s (all temp 1);finish]
+    let a,b = flatImage.Read(3,1),faces[0].Read(0,1)
+    sampled combined [Texture(flatImage,Option.None);CubeMap faces] (Vector4(0.875f,0.375f,1f,0.5f))
+    |> equal "2D and swizzled cube" (a+Vector4(b.Z,b.Y,b.X,b.W))
+    // One cube twice: v0 is on -Z and v0.zyx on -X. Keep red and green of each.
+    let repeated =
+        ps [dclS cube 0;texld r0 v0 s0;texld r1 (src input 0 "zyxw") s0
+            mov (dst temp 0 "zw") (src temp 1 "xxxy");finish]
+    let a,b = faces[5].Read(1,0),faces[1].Read(2,0)
+    sampled repeated [CubeMap faces] (Vector4(0.5f,1.5f,-2f,1f))
+    |> equal "repeated cube texld" (Vector4(a.X,a.Y,b.X,b.Y))
+
+    // --- rejections; where a 2D sampler makes the same shader valid, check that too ---
+    let onlyFlat what shader =
+        load (shader flat) |> ignore
+        reject what (shader cube)
+    for what,instruction in
+        ["texldp",compare 66 1 [r0;v0;s0]
+         "texldb",compare 66 2 [r0;v0;s0]
+         "texldd",op 93 [r0;v0;s0;v0;v0]
+         "texldl",op 95 [r0;v0;s0]] do
+        onlyFlat ("cube " + what) (fun kind -> ps [dclS kind 0;instruction;finish])
+    onlyFlat "vertex cube" (fun kind -> vs [dclS kind 0;op 95 [r0;v0;s0];mov (full output 0) r0s])
+    onlyFlat "cube coordinate without z" (ps2 "xy")
+
+    let plain declarations = ps (declarations @ [texld r0 v0 s0;finish])
+    load (plain [dclS cube 0]) |> ignore
+    for what,declarations in
+        ["volume",[dclS volume 0]
+         "cube dcl with a usage",[dclS (cube ||| 5u) 0]
+         "cube dcl with a usage index",[dclS (cube ||| 0x10000u) 0]
+         "cube dcl without its marker",[op 31 [cube &&& 0x7fffffffu;full sampler 0]]
+         "partial cube dcl mask",[dcl cube (dst sampler 0 "xyz")]
+         "saturated cube dcl",[dcl cube (saturate (full sampler 0))]
+         "duplicate cube",[dclS cube 0;dclS cube 0]
+         "2D then cube",[dclS flat 0;dclS cube 0]
+         "cube then 2D",[dclS cube 0;dclS flat 0]
+         "unused cube beside a sampled cube",[dclS cube 0;dclS cube 1]
+         "unused cube beside a sampled 2D texture",[dclS flat 0;dclS cube 1]] do
+        reject what (plain declarations)
+    reject "unused cube" (ps [dclS cube 0;mov color v0])
+
 /// texldd and texldb, observed through point minification and linear magnification.
 let testLod () =
     let dclS = dcl 0x10000000u (full sampler 0)
@@ -1359,6 +1457,7 @@ testPredicate()
 testCalls()
 testRelative()
 testVertexTexture()
+testCube()
 testLod()
 testPacked()
 testFog()

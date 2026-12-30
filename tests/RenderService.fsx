@@ -380,6 +380,143 @@ let quotas () =
     quotaMatrix ()
     printfn "PASS: live memory quotas"
 
+// --- cube textures ------------------------------------------------------------
+
+let cubeDescriptor: TextureDescriptor =
+    { Width = 4u; Height = 4u; DepthOrArrayLayers = 6u; MipLevelCount = 1u; Dimension = TextureDimension.Cube
+      Format = BGRA8Unorm; Usage = TextureUsage.TextureBinding ||| TextureUsage.CopyDst; Label = "" }
+let fullCube: TextureViewDescriptor =
+    { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 6u }
+let cubePair id =
+    [| Cmd.CreateTexture(texture id, cubeDescriptor)
+       Cmd.CreateTextureView({ Id = id + 1UL }, texture id, fullCube) |]
+
+let cubePolicy () =
+    let cube, flat = texture 2UL, texture 5UL
+    let setup = cubePair 2UL
+    // Two 8-byte rows, 11 bytes apart from byte 1, end exactly at byte 20.
+    let region n = Array.init 20 (fun at -> byte (20 * n + at))
+    let regions count = Array.init count region
+    let write layer grant = Cmd.WriteTextureLayer(cube, layer, grant, 1UL, 11u, 1u, 1u, 2u, 2u)
+    let writeBuffer grant = Cmd.WriteBuffer(buffer 4UL, 0UL, grant)
+    let createFlat =
+        Cmd.CreateTexture(flat, { cubeDescriptor with Dimension = D2; DepthOrArrayLayers = 1u })
+    let faces = Array.append setup (Array.init 6 (fun face -> write (uint32 face) face))
+
+    use s = session (software ())
+    submit s 1UL (frame faces (regions 6) 0u) |> expect "six faces" Service.Done
+    // Grant indices restart with each batch. The two regions share texel (2,2).
+    let overlapping = [| write 0u 0; Cmd.WriteTextureLayer(cube, 0u, 1, 1UL, 11u, 2u, 2u, 2u, 2u) |]
+    submit s 2UL (frame overlapping (regions 2) 0u) |> expect "overlapping updates" Service.Done
+    let mixed =
+        [| createBuffer 4UL 32UL; createFlat
+           writeBuffer 0; write 5u 1; Cmd.WriteTexture(flat, 2, 8u, 2u, 2u); write 5u 3 |]
+    submit s 3UL (frame mixed (regions 4) 0u) |> expect "layer and legacy writes" Service.Done
+
+    // Planning accepts this sampler but the backend refuses it. As the first command, it
+    // fails any batch that starts executing, so another error means nothing was executed.
+    let attempt commands grants check =
+        let device = software ()
+        use s = session device
+        let commands = Array.append [| Cmd.CreateSampler({ Id = 1UL }, nearest (Some Less)) |] commands
+        check (submit s 1UL (frame commands grants 0u))
+        ensure "Failed cube batch left the device alive" (isDisposed device)
+    let reachedBackend (message: string) = message.Contains "samplers are unsupported"
+    attempt faces (regions 6) (function
+        | Error message when reachedBackend message -> ()
+        | other -> failwithf "Valid cube batch: expected a backend error, got %A" other)
+    let reject label commands grants =
+        attempt commands grants (function
+            | Error message when not (reachedBackend message) -> ()
+            | other -> failwithf "%s: expected a planning error, got %A" label other)
+
+    let sampled, copied = TextureUsage.TextureBinding, TextureUsage.CopyDst
+    for label, bad in
+        [ "not square", { cubeDescriptor with Height = 3u }
+          "zero extent", { cubeDescriptor with Width = 0u; Height = 0u }
+          "two mips", { cubeDescriptor with MipLevelCount = 2u }
+          "no mips", { cubeDescriptor with MipLevelCount = 0u }
+          "one layer", { cubeDescriptor with DepthOrArrayLayers = 1u }
+          "five layers", { cubeDescriptor with DepthOrArrayLayers = 5u }
+          "cube array", { cubeDescriptor with DepthOrArrayLayers = 12u }
+          "sRGB", { cubeDescriptor with Format = BGRA8UnormSrgb }
+          "one channel", { cubeDescriptor with Format = R8Unorm }
+          "depth", { cubeDescriptor with Format = Depth32Float }
+          "not sampled", { cubeDescriptor with Usage = copied }
+          "not writable", { cubeDescriptor with Usage = sampled }
+          "copy source", { cubeDescriptor with Usage = sampled ||| copied ||| TextureUsage.CopySrc }
+          "render target", { cubeDescriptor with Usage = sampled ||| copied ||| TextureUsage.RenderAttachment } ] do
+        reject ("cube texture: " + label) [| Cmd.CreateTexture(cube, bad) |] [||]
+
+    for first, count in [ 0u, 1u; 0u, 5u; 1u, 5u; 5u, 1u; 0u, 7u ] do
+        let view = { fullCube with BaseArrayLayer = first; ArrayLayerCount = count }
+        reject (sprintf "cube view of %d layers from %d" count first)
+            [| setup.[0]; Cmd.CreateTextureView({ Id = 3UL }, cube, view) |] [||]
+
+    // Each case differs from the accepted write in one respect.
+    let top = UInt32.MaxValue
+    for label, layer, offset, pitch, (x, y, w, h) in
+        [ "layer 6", 6u, 1UL, 11u, (1u, 1u, 2u, 2u)
+          "largest layer", top, 1UL, 11u, (1u, 1u, 2u, 2u)
+          "past the right edge", 0u, 1UL, 11u, (3u, 1u, 2u, 2u)
+          "past the bottom edge", 0u, 1UL, 11u, (1u, 3u, 2u, 2u)
+          "wrapping x", 0u, 1UL, 11u, (top, 1u, 2u, 2u)
+          "wrapping y", 0u, 1UL, 11u, (1u, top, 2u, 2u)
+          "no width", 0u, 1UL, 11u, (1u, 1u, 0u, 2u)
+          "no height", 0u, 1UL, 11u, (1u, 1u, 2u, 0u)
+          "pitch below the row", 0u, 1UL, 7u, (1u, 1u, 2u, 2u)
+          "source one byte late", 0u, 2UL, 11u, (1u, 1u, 2u, 2u)
+          "largest offset", 0u, UInt64.MaxValue, 11u, (1u, 1u, 2u, 2u)
+          // Adding the 19 source bytes wraps this to zero.
+          "wrapping offset", 0u, UInt64.MaxValue - 18UL, 11u, (1u, 1u, 2u, 2u)
+          // Truncated to 32 bits, this would be the valid offset 1.
+          "high offset bits", 0u, 0x100000001UL, 11u, (1u, 1u, 2u, 2u) ] do
+        reject ("cube write: " + label)
+            (Array.append setup [| Cmd.WriteTextureLayer(cube, layer, 0, offset, pitch, x, y, w, h) |]) (regions 1)
+    reject "last row one byte short" (Array.append setup [| write 0u 0 |]) [| (region 0).[.. 18] |]
+    reject "layer write to a 2D texture"
+        [| createFlat; Cmd.WriteTextureLayer(flat, 0u, 0, 1UL, 11u, 1u, 1u, 2u, 2u) |] (regions 1)
+    reject "layerless write to a cube"
+        (Array.append setup [| Cmd.WriteTexture(cube, 0, 8u, 2u, 2u) |]) (regions 1)
+
+    // Every write consumes exactly one grant, in order, whichever command it is.
+    let target = Array.append setup [| createBuffer 4UL 32UL |]
+    for label, writes, count in
+        [ "adjacent repeat", [| write 0u 0; write 1u 0 |], 1
+          "adjacent repeat with a spare grant", [| write 0u 0; write 1u 0 |], 2
+          "nonadjacent repeat", [| write 0u 0; write 1u 1; write 2u 0 |], 2
+          "skipped grant", [| write 0u 0; write 1u 2 |], 3
+          "skipped first grant", [| write 0u 1 |], 2
+          "missing grant", [| write 0u 0; write 1u 1 |], 1
+          "unused grant", [| write 0u 0 |], 2
+          "layer write repeats a buffer write", [| writeBuffer 0; write 0u 0 |], 1
+          "buffer write repeats a layer write", [| write 0u 0; writeBuffer 0 |], 1
+          "repeat across a buffer write", [| write 0u 0; writeBuffer 1; write 1u 0 |], 2 ] do
+        reject ("cube grants: " + label) (Array.append target writes) (regions count)
+
+let cubeQuota () =
+    let run (s: Service.Session) serial commands = submit s serial (frame commands [||] 0u)
+    // Six 4x4 faces of four-byte texels, then unlabelled texture and view metadata.
+    let quota = 384UL + 256UL + 256UL
+    let _, short = limited (quota - 1UL)
+    use short = short
+    run short 1UL (cubePair 1UL) |> overQuota "cube one byte over"
+    let retained () =
+        let _, s = limited quota
+        run s 1UL (cubePair 1UL) |> expect "cube fills the quota" Service.Done
+        run s 2UL [| Cmd.DestroyTexture(texture 1UL) |] |> expect "destroy viewed cube" Service.Done
+        s
+    use held = retained ()
+    run held 3UL [| Cmd.CreateTexture(texture 3UL, cubeDescriptor) |] |> overQuota "view retains its cube"
+    use freed = retained ()
+    run freed 3UL [| Cmd.DestroyTextureView { Id = 2UL } |] |> expect "destroy cube view" Service.Done
+    run freed 4UL (cubePair 3UL) |> expect "cube reuses the quota" Service.Done
+
+let cubes () =
+    cubePolicy ()
+    cubeQuota ()
+    printfn "PASS: cube upload policy and quota"
+
 // --- persistent frames --------------------------------------------------------
 
 type Ins = Gpu.Ir.Instr
@@ -895,6 +1032,7 @@ envelope ()
 wideEnvelope ()
 sessions ()
 quotas ()
+cubes ()
 multiframe ()
 depthStencilClears ()
 softwarePresentation ()

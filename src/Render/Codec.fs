@@ -365,6 +365,7 @@ let private writeTextureDimension (w: Writer) (v: TextureDimension) : unit =
         | TextureDimension.D1 -> 0uy
         | TextureDimension.D2 -> 1uy
         | TextureDimension.D3 -> 2uy
+        | TextureDimension.Cube -> 3uy
     w.U8(tag)
 
 let private readTextureDimension (r: Reader) : TextureDimension =
@@ -372,6 +373,7 @@ let private readTextureDimension (r: Reader) : TextureDimension =
     | 0uy -> TextureDimension.D1
     | 1uy -> TextureDimension.D2
     | 2uy -> TextureDimension.D3
+    | 3uy -> TextureDimension.Cube
     | t -> badTag "texture dimension" t
 
 let private writeVertexFormat (w: Writer) (v: VertexFormat) : unit =
@@ -734,7 +736,8 @@ and private measureInstr (b: IrBudget) (depth: int) (instr: Gpu.Ir.Instr) : unit
     | Gpu.Ir.Instr.LoadUniformOffset(_, t, _, _, _)
     | Gpu.Ir.Instr.SampleTextureLod(_, t, _, _, _)
     | Gpu.Ir.Instr.TexelFetch(_, t, _, _, _)
-    | Gpu.Ir.Instr.SampleTextureWithSampler(_, t, _, _, _) -> measureTyped b t 17
+    | Gpu.Ir.Instr.SampleTextureWithSampler(_, t, _, _, _)
+    | Gpu.Ir.Instr.SampleCubeWithSampler(_, t, _, _, _) -> measureTyped b t 17
     | Gpu.Ir.Instr.AtomicBuffer(_, t, _, _, _, _) -> measureTyped b t 18
     | Gpu.Ir.Instr.SampleTextureLodWithSampler(_, t, _, _, _, _) -> measureTyped b t 21
     | Gpu.Ir.Instr.StoreBuiltin _ -> b.Add(6)
@@ -1347,6 +1350,17 @@ let private writeCommand (w: Writer) (command: Command) : unit =
         writeRenderPipeline w h
         writeRenderPipelineDescriptor w d
         writeStencilState w stencil
+    | Command.WriteTextureLayer(h, layer, grant, offset, pitch, x, y, width, height) ->
+        w.U16(0x0017us)
+        writeTexture w h
+        w.U32(layer)
+        writeGrantIndex w grant
+        w.U64(offset)
+        w.U32(pitch)
+        w.U32(x)
+        w.U32(y)
+        w.U32(width)
+        w.U32(height)
     // encoder: 0x01xx
     | Command.BeginEncoder -> w.U16(0x0101us)
     | Command.Finish h ->
@@ -1525,6 +1539,17 @@ let private readCommand (decoders: ShaderDecoders) (r: Reader) : Command =
         let h = readRenderPipeline r
         let d = readRenderPipelineDescriptor r
         Command.CreateStencilRenderPipeline(h, d, readStencilState r)
+    | 0x0017us ->
+        let h = readTexture r
+        let layer = r.U32()
+        let grant = readGrantIndex r
+        let offset = r.U64()
+        let pitch = r.U32()
+        let x = r.U32()
+        let y = r.U32()
+        let width = r.U32()
+        let height = r.U32()
+        Command.WriteTextureLayer(h, layer, grant, offset, pitch, x, y, width, height)
     // encoder
     | 0x0101us -> Command.BeginEncoder
     | 0x0102us -> Command.Finish(readCommandBuffer r)

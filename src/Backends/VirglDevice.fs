@@ -48,6 +48,18 @@ type IVirglImageTransport =
 type internal IVirglGeometryTransport =
     abstract MarkGeometry : resId: uint32 -> unit
 
+/// Optional transport capability: upload a rectangle to one texture layer straight
+/// from a byte offset in `data`. Neither `offset` nor `pitch` need be aligned, and
+/// the last row needs only its texel bytes. The caller has validated the region.
+///
+/// Implementations must guarantee that every texel of every cube face reads as zero
+/// until it is written, even if nothing is ever uploaded to the cube. VirglDevice
+/// relies on this and uploads no zeros itself, so storage can be created lazily but
+/// must never expose earlier contents. A plain IVirglTransport promises no such
+/// thing; for those, VirglDevice clears each cube when it creates it.
+type internal IVirglLayerTransport =
+    abstract UploadLayer : id: uint32 * layer: uint32 * data: byte[] * offset: uint64 * pitch: uint32 * x: uint32 * y: uint32 * width: uint32 * height: uint32 -> unit
+
 // --- Internal handle records ------------------------------------------------
 
 type private VBuffer = {
@@ -85,6 +97,8 @@ type private VShader = {
     UniformBytes: int[]
     /// Bit N is set if CONST slot N has a runtime-indexed load.
     DynamicUniforms: uint64
+    /// Texture bindings the shader samples as cubes.
+    CubeTextures: Set<int>
     Handle: uint32
     mutable References: int
 }
@@ -370,6 +384,31 @@ type VirglDevice(transport: IVirglTransport) =
         | RG8Unorm | Depth16Unorm -> 2
         | _ -> 4
 
+    /// The zeros that `clearCube` needs for a cube of this extent: whole rows of one
+    /// face, at most 16 MiB. Empty if the transport itself guarantees zeroed cubes.
+    let cubeZeros (extent: uint32) : byte[] =
+        match box transport with
+        | :? IVirglLayerTransport -> Array.empty
+        | _ ->
+            // The largest extent of common GL hosts. It also keeps the sizes below,
+            // and every pitch and coordinate in clearCube, far from overflowing.
+            if extent > 16384u then invalidArg "desc" "VirGL cube texture exceeds 16384 texels per side"
+            let pitch = extent * 4u // CubeRules only allows 4-byte formats.
+            let rows = min extent (16u * 1024u * 1024u / pitch)
+            Array.zeroCreate (int (pitch * rows))
+
+    /// Zero all six faces of a new cube, reusing `zeros` for every upload. Nothing
+    /// submitted so far can use the resource, so there is no need to wait.
+    let clearCube resId (extent: uint32) (zeros: byte[]) =
+        let pitch = extent * 4u
+        let blockRows = uint32 zeros.Length / pitch
+        for face in 0u .. 5u do
+            let mutable y = 0u
+            while y < extent do
+                let rows = min blockRows (extent - y)
+                transport.UploadResource(resId, 0u, 0u, y, face, extent, rows, 1u, pitch, zeros)
+                y <- y + rows
+
     let flushPendingOnly () =
         if pendingCmds.Count > 0 then
             let words = pendingCmds.ToArray()
@@ -526,6 +565,28 @@ type VirglDevice(transport: IVirglTransport) =
                 invalidOp "VirGL stencil pipelines require a Depth24PlusStencil8 attachment"
         | _ -> ()
 
+    // Cubes are only sampled and written by layer. As with stencil backing, other uses
+    // are refused while encoding, so they cannot fail a submission.
+    let rejectCubeCopy (texture: GpuTexture) =
+        match textures.TryGetValue texture.Id with
+        | true, t when t.Target = Pipe.TextureCube ->
+            invalidArg "texture" "VirGL cube textures can only be written with WriteTextureLayer"
+        | _ -> ()
+
+    let rejectCubeAttachments (pass: RenderPassDescriptor) =
+        let check (view: GpuTextureView) =
+            match views.TryGetValue view.Id with
+            | true, v ->
+                match textures.TryGetValue v.TexId with
+                | true, t when t.Target = Pipe.TextureCube ->
+                    invalidArg "desc" "VirGL cube textures cannot be render attachments"
+                | _ -> ()
+            | _ -> ()
+        for ca in pass.ColorAttachments do check ca.View
+        match pass.DepthStencilAttachment with
+        | Some da -> check da.View
+        | Option.None -> ()
+
     let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOp list) =
         // Resolve color & depth surfaces and dimensions
         let mutable fbW = 1u
@@ -623,18 +684,30 @@ type VirglDevice(transport: IVirglTransport) =
                     let viewHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
                     let sampHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
                     for KeyValue((textureBinding, samplerBinding), slot) in tgsi.TextureMap do
+                        let isCube = not shader.CubeTextures.IsEmpty && shader.CubeTextures.Contains textureBinding
+                        let mutable viewIsCube = false
+                        let mutable cubeSamplerValid = false
                         for bg in boundBgs.Values do
                             match bg.Entries.TryFind(uint32 textureBinding) with
                             | Some (CombinedImageSamplerBinding(tv, _) | TextureViewBinding tv) ->
                                 let v = views.[tv.Id]
-                                viewHandles.[slot] <- ensureSamplerView textures.[v.TexId] v cb
+                                let t = textures.[v.TexId]
+                                viewIsCube <- (t.Target = Pipe.TextureCube)
+                                viewHandles.[slot] <- ensureSamplerView t v cb
                             | _ -> ()
                             match bg.Entries.TryFind(uint32 samplerBinding) with
                             | Some (CombinedImageSamplerBinding(_, gs) | SamplerBinding gs) ->
-                                sampHandles.[slot] <- samplers.[gs.Id].Handle
+                                let s = samplers.[gs.Id]
+                                if isCube then cubeSamplerValid <- CubeRules.validSampler s.Desc
+                                sampHandles.[slot] <- s.Handle
                             | _ -> ()
-                        if viewHandles.[slot] = 0u || (textureBinding <> samplerBinding && sampHandles.[slot] = 0u) then
+                        if viewHandles.[slot] = 0u || ((isCube || textureBinding <> samplerBinding) && sampHandles.[slot] = 0u) then
                             invalidOp "Missing VirGL texture or sampler binding"
+                        if isCube <> viewIsCube then
+                            invalidOp ("VirGL texture binding " + string textureBinding +
+                                       (if isCube then " needs a cube view" else " cannot use a cube view"))
+                        if isCube && not cubeSamplerValid then
+                            invalidOp ("VirGL cube sampler binding " + string samplerBinding + " must use nearest filtering and clamp to edge")
                     cb.SetSamplerViews(shaderType, 0u, viewHandles)
                     cb.BindSamplerStates(shaderType, 0u, sampHandles)
 
@@ -809,6 +882,32 @@ type VirglDevice(transport: IVirglTransport) =
     interface IStencilDevice with
         member _.CreateStencilRenderPipeline(desc, stencil) = createRenderPipeline desc (Some stencil)
 
+    interface ITextureLayerWriter with
+        member _.WriteTextureLayer(texture: GpuTexture, layer: uint32, data: byte[], offset: uint64, pitch: uint32,
+                                   x: uint32, y: uint32, width: uint32, height: uint32) : unit =
+            match textures.TryGetValue texture.Id with
+            | false, _ -> invalidArg "texture" "Unknown or destroyed VirGL texture"
+            | true, t ->
+                if not (CubeRules.validWrite t.Desc layer (uint64 data.Length) offset pitch x y width height) then
+                    invalidArg "data" "Invalid VirGL texture layer write"
+                waitForSubmission ()
+                match box transport with
+                | :? IVirglLayerTransport as layers ->
+                    layers.UploadLayer(t.ResId, layer, data, offset, pitch, x, y, width, height)
+                | _ ->
+                    let texel = uint32 (bytesPerTexel t.Desc.Format)
+                    // UploadResource has no byte offset, and hosts may convert its
+                    // stride to whole texels.
+                    if offset = 0UL && pitch % texel = 0u then
+                        transport.UploadResource(t.ResId, 0u, x, y, layer, width, height, 1u, pitch, data)
+                    else
+                        // Validation bounds the packed size by data.Length.
+                        let row = int (width * texel)
+                        let packed = Array.zeroCreate<byte> (row * int height)
+                        for i in 0 .. int height - 1 do
+                            Buffer.BlockCopy(data, int (offset + uint64 i * uint64 pitch), packed, i * row, row)
+                        transport.UploadResource(t.ResId, 0u, x, y, layer, width, height, 1u, uint32 row, packed)
+
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
 
@@ -867,6 +966,10 @@ type VirglDevice(transport: IVirglTransport) =
             | _ -> ()
 
         member _.CreateTexture(desc) =
+            if desc.Dimension = TextureDimension.Cube && not (CubeRules.validTexture desc) then
+                invalidArg "desc" "Unsupported VirGL cube texture"
+            // Allocated before the resource, so that a failure here leaves nothing behind.
+            let zeros = if desc.Dimension = TextureDimension.Cube then cubeZeros desc.Width else Array.empty
             let id = allocId ()
             let resId = allocRes ()
             let vFmt = textureFormatToVirgl desc.Format
@@ -875,6 +978,7 @@ type VirglDevice(transport: IVirglTransport) =
                 | TextureDimension.D1 -> if desc.DepthOrArrayLayers > 1u then Pipe.Texture1DArray else Pipe.Texture1D
                 | TextureDimension.D2 -> if desc.DepthOrArrayLayers > 1u then Pipe.Texture2DArray else Pipe.Texture2D
                 | TextureDimension.D3 -> Pipe.Texture3D
+                | TextureDimension.Cube -> Pipe.TextureCube
             let mutable bind = 0u
             if desc.Usage.HasFlag TextureUsage.RenderAttachment then
                 bind <- bind ||| (if isDepthFormat desc.Format then Pipe.BindDepthStencil else Pipe.BindRenderTarget)
@@ -892,6 +996,21 @@ type VirglDevice(transport: IVirglTransport) =
                 NrSamples = 0u; Flags = 0u
             })
             textures.[id] <- { ResId = resId; Desc = desc; VirglFormat = vFmt; Target = target }
+            if zeros.Length > 0 then
+                try clearCube resId desc.Width zeros
+                with error ->
+                    // The caller gets no handle. If the release fails too, the entry
+                    // stays in `textures`, so that Dispose tries again.
+                    let releaseError =
+                        try
+                            transport.DestroyResource resId
+                            textures.Remove id |> ignore
+                            ValueNone
+                        with e -> ValueSome e
+                    match releaseError with
+                    | ValueNone -> reraise ()
+                    | ValueSome e ->
+                        raise (AggregateException("VirGL cube initialization and its cleanup failed", [| error; e |]))
             { Id = id }
 
         member _.DestroyTexture(tex) =
@@ -912,6 +1031,8 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.WriteTexture(tex, data, rowStride, width, height) =
             match textures.TryGetValue tex.Id with
+            | true, t when t.Target = Pipe.TextureCube ->
+                invalidArg "tex" "VirGL cube textures can only be written with WriteTextureLayer"
             | true, t when width > 0u && height > 0u ->
                 let row = uint64 width * uint64 (bytesPerTexel t.Desc.Format)
                 let pitch = if rowStride = 0u then row else uint64 rowStride
@@ -928,6 +1049,8 @@ type VirglDevice(transport: IVirglTransport) =
         member _.CreateTextureView(tex, desc) =
             let id = allocId ()
             let t = textures.[tex.Id]
+            if t.Target = Pipe.TextureCube && not (CubeRules.validView t.Desc desc) then
+                invalidArg "desc" "VirGL cube views must cover the whole cube in its own format"
             let levels = max 1u t.Desc.MipLevelCount
             let mipCount = max 1u desc.MipLevelCount
             if desc.BaseMipLevel >= levels || desc.BaseMipLevel >= 32u || mipCount > levels - desc.BaseMipLevel then
@@ -994,7 +1117,10 @@ type VirglDevice(transport: IVirglTransport) =
                 let id = allocId ()
                 let h = allocObj ()
                 pendingCmds.CreateShader(h, tgsi.PipeShaderType, tgsi.Text, uint32 tgsi.SharedBytes)
-                shaders.[id] <- { Tgsi = tgsi; UniformBytes = uniformBytes; DynamicUniforms = dynamicUniforms; Handle = h; References = 1 }
+                shaders.[id] <- {
+                    Tgsi = tgsi; UniformBytes = uniformBytes; DynamicUniforms = dynamicUniforms
+                    CubeTextures = TextureOps.cubeBindings k; Handle = h; References = 1
+                }
                 Ok { Id = id }
 
         member _.DestroyShaderModule(sm) =
@@ -1052,6 +1178,7 @@ type VirglDevice(transport: IVirglTransport) =
             let ops = List<CmdOp>()
             { new IGpuCommandEncoder with
                 member _.BeginRenderPass(desc) =
+                    rejectCubeAttachments desc
                     let pops = List<PassOp>()
                     { new IGpuRenderPass with
                         member _.SetPipeline(p) =
@@ -1080,10 +1207,14 @@ type VirglDevice(transport: IVirglTransport) =
                 member _.CopyBufferToBuffer(src, sOff, dst, dOff, size) =
                     ops.Add(CmdCopyBufToBuf(src.Id, sOff, dst.Id, dOff, size))
                 member _.CopyBufferToTexture(src, sOff, stride, dst, x, y, w, h) =
+                    rejectCubeCopy dst
                     ops.Add(CmdCopyBufToTex(src.Id, sOff, stride, dst.Id, x, y, w, h))
                 member _.CopyTextureToBuffer(src, x, y, w, h, dst, dOff, stride) =
+                    rejectCubeCopy src
                     ops.Add(CmdCopyTexToBuf(src.Id, x, y, w, h, dst.Id, dOff, stride))
                 member _.CopyTextureToTexture(src, dst, w, h) =
+                    rejectCubeCopy src
+                    rejectCubeCopy dst
                     ops.Add(CmdCopyTexToTex(src.Id, dst.Id, w, h))
                 member _.Finish() =
                     let id = allocId ()
@@ -1097,8 +1228,10 @@ type VirglDevice(transport: IVirglTransport) =
 #endif
             let finishForTransfer () =
                 if cb.Count > 0 then
-                    lastFence <- transport.Submit3d (cb.ToArray())
+                    // Clear first: after a transport failure nothing may be queued again.
+                    let words = cb.ToArray()
                     cb.ClearBuffer()
+                    lastFence <- transport.Submit3d words
 #if RBT_GPU_QA
                     qaCommit ()
 #endif
@@ -1132,7 +1265,19 @@ type VirglDevice(transport: IVirglTransport) =
                 cb.EmitRange(pendingCmds.ToArray())
                 pendingCmds.ClearBuffer()
 
-            for c in cbs do
+            /// Queue the object creations and destructions in `cb` again. Their handles
+            /// are already recorded as created or released, so they must not be lost.
+            let requeueObjects () =
+                let words = cb.ToArray()
+                let mutable start = 0
+                while start < words.Length do
+                    let cmd = int (words.[start] &&& 0xFFu)
+                    let next = start + 1 + int (words.[start] >>> 16)
+                    if cmd = ContextCmd.CreateObject || cmd = ContextCmd.DestroyObject then
+                        pendingCmds.EmitRange words.[start .. next - 1]
+                    start <- next
+
+            let record (c: GpuCommandBuffer) =
                 match cmdBufs.TryGetValue c.Id with
                 | false, _ -> ()
                 | true, ops ->
@@ -1173,6 +1318,12 @@ type VirglDevice(transport: IVirglTransport) =
                                 qaRecorded.Add(struct (dstId, true, 0, 0UL))
 #endif
                             | _ -> ()
+
+            try
+                for c in cbs do record c
+            with _ ->
+                requeueObjects ()
+                reraise ()
 
             if cb.Count > 0 then
                 lastFence <- transport.Submit3d (cb.ToArray())

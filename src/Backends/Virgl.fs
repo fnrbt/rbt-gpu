@@ -75,6 +75,7 @@ module Pipe =
     let Texture1D = 1u
     let Texture2D = 2u
     let Texture3D = 3u
+    let TextureCube = 4u
     let Texture1DArray = 6u
     let Texture2DArray = 7u
 
@@ -873,6 +874,8 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         let mutable usesPosOut = false
         let mutable usesDepthOut = false
         let usedSamplers = SortedSet<int * int>()
+        // Texture bindings sampled as cubes; validation keeps them out of 2D operations.
+        let cubeTextures = HashSet<int>()
         let rec scan (blk: Block) =
             for i in blk.Instrs do
                 match i with
@@ -887,6 +890,9 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
                 | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _) ->
                     usedSamplers.Add(tb, sb) |> ignore
+                | Instr.SampleCubeWithSampler(_, _, tb, sb, _) ->
+                    usedSamplers.Add(tb, sb) |> ignore
+                    cubeTextures.Add tb |> ignore
                 | Instr.If(_, t, e) -> scan t; scan e
                 | Instr.Loop bd -> scan bd
                 | _ -> ()
@@ -1023,7 +1029,8 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
             let slot = texMap.Count
             texMap.[pair] <- slot
             decls.Add("DCL SAMP[" + string slot + "]")
-            decls.Add("DCL SVIEW[" + string slot + "], 2D, FLOAT")
+            let target = if cubeTextures.Contains(fst pair) then "CUBE" else "2D"
+            decls.Add("DCL SVIEW[" + string slot + "], " + target + ", FLOAT")
 
         // Temporaries & immediates
         let mutable nextTemp = 0
@@ -1354,6 +1361,13 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 let dst = allocTemp ()
                 let slot = texMap.[(tb, sb)]
                 emit ("TEX " + dst + ", " + uvr + ", SAMP[" + string slot + "], 2D")
+                setVal v dst t
+
+            | Instr.SampleCubeWithSampler(v, t, tb, sb, dirV) ->
+                let dirR, _ = getVal dirV
+                let dst = allocTemp ()
+                let slot = texMap.[(tb, sb)]
+                emit ("TEX " + dst + ", " + dirR + ", SAMP[" + string slot + "], CUBE")
                 setVal v dst t
 
             | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uvV, lodV) ->

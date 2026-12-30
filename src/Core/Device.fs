@@ -74,7 +74,7 @@ type TextureFormat =
     | Depth32Float
     | Depth24PlusStencil8
 
-type TextureDimension = D1 | D2 | D3
+type TextureDimension = D1 | D2 | D3 | Cube
 
 type VertexFormat =
     | Float32
@@ -414,3 +414,97 @@ type IStencilDevice =
 /// The scalar IGpuRenderPass.SetStencilReference sets both.
 type IStencilRenderPass =
     abstract SetStencilReferences : byte * byte -> unit
+
+// --- optional texture layer upload extension --------------------------------
+// Backends opt in by implementing this alongside IGpuDevice.
+// Callers must type-test for support; there is no implicit fallback.
+
+/// Uploads a rectangle of texels to one layer of a texture.
+/// Cube layers 0..5 are the faces +X, -X, +Y, -Y, +Z, -Z, in that order.
+/// Device cube contract: cube regions never written must read as zero, and a
+/// partial write must preserve previously written texels outside its rectangle.
+type ITextureLayerWriter =
+    /// `offset` is the byte offset in `data` of the first texel of the first row.
+    /// `pitch` is the byte distance between the starts of consecutive rows.
+    /// Neither needs any particular alignment, and the last row needs only its
+    /// texel bytes, not a full pitch. `x`, `y`, `width` and `height` are in texels.
+    /// See CubeRules.validWrite for the accepted cube writes.
+    abstract WriteTextureLayer :
+        texture: GpuTexture *
+        layer: uint32 *
+        data: byte[] *
+        offset: uint64 *
+        pitch: uint32 *
+        x: uint32 *
+        y: uint32 *
+        width: uint32 *
+        height: uint32 -> unit
+
+/// Validation predicates for the supported cube texture subset.
+/// Not named Cube, which the TextureDimension.Cube case would shadow.
+module CubeRules =
+
+    /// Square, single-mip, six-layer RGBA8Unorm / BGRA8Unorm cube whose usage is
+    /// exactly TextureBinding ||| CopyDst.
+    let validTexture (d: TextureDescriptor) : bool =
+        d.Dimension = TextureDimension.Cube
+        && d.Width > 0u
+        && d.Width = d.Height
+        && d.DepthOrArrayLayers = 6u
+        && d.MipLevelCount = 1u
+        && (d.Format = TextureFormat.RGBA8Unorm || d.Format = TextureFormat.BGRA8Unorm)
+        && d.Usage = (TextureUsage.TextureBinding ||| TextureUsage.CopyDst)
+
+    /// View of the full cube, with no format override or the texture's own format.
+    let validView (d: TextureDescriptor) (view: TextureViewDescriptor) : bool =
+        validTexture d
+        && view.BaseMipLevel = 0u
+        && view.MipLevelCount = 1u
+        && view.BaseArrayLayer = 0u
+        && view.ArrayLayerCount = 6u
+        && Option.forall (fun (format: TextureFormat) -> format = d.Format) view.Format
+
+    /// Nearest filtering, clamped on U, V and W, no comparison, and
+    /// MaxAnisotropy in 0..1 (NaN is rejected).
+    let validSampler (s: SamplerDescriptor) : bool =
+        s.MagFilter = FilterMode.Nearest
+        && s.MinFilter = FilterMode.Nearest
+        && s.MipmapFilter = FilterMode.Nearest
+        && s.AddressModeU = AddressMode.ClampToEdge
+        && s.AddressModeV = AddressMode.ClampToEdge
+        && s.AddressModeW = AddressMode.ClampToEdge
+        && Option.isNone s.Compare
+        && s.MaxAnisotropy >= 0.0f
+        && s.MaxAnisotropy <= 1.0f
+
+    /// Non-empty in-bounds write to one face whose source rows fit in the data.
+    /// `dataLength`, `offset` and `pitch` are in bytes; see ITextureLayerWriter.
+    let validWrite
+        (d: TextureDescriptor)
+        (layer: uint32)
+        (dataLength: uint64)
+        (offset: uint64)
+        (pitch: uint32)
+        (x: uint32)
+        (y: uint32)
+        (width: uint32)
+        (height: uint32)
+        : bool =
+        // Each subtraction is guarded by the comparison before it.
+        if not (validTexture d)
+           || layer > 5u
+           || width = 0u
+           || height = 0u
+           || x >= d.Width
+           || width > d.Width - x
+           || y >= d.Height
+           || height > d.Height - y
+           || offset > dataLength then
+            false
+        else
+            let rowBytes = 4UL * uint64 width
+            let pitchBytes = uint64 pitch
+            // With rowBytes <= pitchBytes, the required size is at most
+            // pitch * height, a product of two uint32s, so it fits in uint64.
+            rowBytes <= pitchBytes
+            && pitchBytes * uint64 (height - 1u) + rowBytes <= dataLength - offset

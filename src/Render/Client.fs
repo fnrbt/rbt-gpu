@@ -671,6 +671,23 @@ type private Client(transport: ITransport) =
     interface IStencilDevice with
         member _.CreateStencilRenderPipeline(d, state) = createRenderPipeline d (Some state)
 
+    // The provider validates dimension, format and destination bounds; a failure there
+    // is terminal. Both supported cube formats are four bytes per texel, so the source
+    // layout is checked here. Offset and pitch need no alignment.
+    interface ITextureLayerWriter with
+        member _.WriteTextureLayer(t, layer, data, offset, bytesPerRow, x, y, w, h) =
+            healthy ()
+            need Kind.Texture t.Id
+            if layer > 5u then invalidOp "Cube texture layer out of range"
+            if w = 0u || h = 0u then invalidOp "Texture upload region is empty"
+            let row = 4UL * uint64 w
+            let pitch = uint64 bytesPerRow
+            if pitch < row then invalidOp "Texture upload pitch is smaller than a row"
+            // Cannot overflow: row <= pitch, so the size is at most h * pitch.
+            checkRange (uint64 data.Length) offset (uint64 (h - 1u) * pitch + row)
+            upload data (fun grant ->
+                Command.WriteTextureLayer(t, layer, grant, offset, bytesPerRow, x, y, w, h))
+
 /// Create a recording device over transport. The caller keeps ownership of the transport.
 let create (transport: ITransport) : IGpuDevice =
     if isNull (box transport) then nullArg "transport"

@@ -208,6 +208,11 @@ and private writeInstr (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (i
         w.Write 39uy; w.Write v; writeTy w t; w.Write(int32 columns.Length)
         for c in columns do w.Write c
         w.Write weights
+    | Instr.SampleCubeWithSampler(v, t, tb, sb, dir) ->
+        // Check first: writeTy narrows vector widths to a byte.
+        if t <> Vec(F32, 4) then
+            failwithf "IrBinary: invalid cube sample result type %A (expected Vec(F32, 4))" t
+        w.Write 40uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write dir
 
 let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
     use ms = new MemoryStream()
@@ -448,6 +453,9 @@ and private readInstr (depth: int) (totalInstrs: int ref) (r: Reader) : Instr =
             bad (sprintf "invalid matrix shape: output type or column count %d" n)
         let columns = [ for _ in 0 .. n - 1 -> r.I32() ]
         Instr.MatrixTimesVector(v, t, columns, r.I32())
+    | 40uy ->
+        let v = r.I32() in let t = readTy 0 r in let tb = r.I32() in let sb = r.I32()
+        Instr.SampleCubeWithSampler(v, t, tb, sb, r.I32())
     | x -> bad (sprintf "unknown instruction tag %d" x)
 
 let decode (bytes: byte[]) : Result<Kernel, string> =

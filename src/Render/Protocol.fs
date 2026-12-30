@@ -40,6 +40,10 @@ type Command =
     | DestroyTexture of GpuTexture
     /// texture, grant index, then the IGpuDevice.WriteTexture trailing args
     | WriteTexture of GpuTexture * int * uint32 * uint32 * uint32
+    /// texture, layer (cube face 0..5), grant index, source byte offset into the
+    /// grant, source byte pitch between rows, then destination x, y, width, height
+    /// in texels. Requires ITextureLayerWriter; empty regions are invalid.
+    | WriteTextureLayer of GpuTexture * uint32 * int * uint64 * uint32 * uint32 * uint32 * uint32 * uint32
     | CreateTextureView of GpuTextureView * GpuTexture * TextureViewDescriptor
     | DestroyTextureView of GpuTextureView
     | CreateSampler of GpuSampler * SamplerDescriptor

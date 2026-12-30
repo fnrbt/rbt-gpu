@@ -128,6 +128,63 @@ let wire () =
     match Codec.encode (Array.create (Protocol.MaxCommands + 1) Cmd.WaitIdle) with
     | Error _ -> ()
     | Ok _ -> failwith "Too many commands encoded"
+
+    // Hand-written streams of one command each, so a symmetric codec change cannot hide.
+    let id = 0x0807060504030201UL
+    let stream (body: byte list) =
+        Array.ofList ([0x52uy; 0x47uy; 0x43uy; 0x53uy; 1uy; 0uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy] @ body)
+    let handle = [1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy]
+    let pin name command (expected: byte[]) =
+        ensure (name + ": wrong encoding") (encode [|command|] = expected)
+        let decoded = Codec.decode expected |> unwrap name
+        ensure (name + ": round trip changed the encoding") (encode decoded = expected)
+        for length in 0..expected.Length-1 do
+            reject (sprintf "%s truncated to %d" name length) expected.[0..length-1]
+        reject (name + " with a trailing byte") (Array.append expected [|0uy|])
+        decoded
+
+    for dimension, tag, layers in [TextureDimension.D2, 1uy, 1uy; TextureDimension.Cube, 3uy, 6uy] do
+        let desc : TextureDescriptor =
+            { Width=4u; Height=4u; DepthOrArrayLayers=uint32 layers; MipLevelCount=1u; Dimension=dimension
+              Format=BGRA8Unorm; Usage=TextureUsage.TextureBinding ||| TextureUsage.CopyDst; Label="" }
+        let expected =
+            stream ([5uy; 0uy] @ handle
+                    @ [4uy; 0uy; 0uy; 0uy; 4uy; 0uy; 0uy; 0uy; layers; 0uy; 0uy; 0uy; 1uy; 0uy; 0uy; 0uy]
+                    @ [tag; 2uy; 6uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy])
+        match pin (sprintf "CreateTexture %A" dimension) (Cmd.CreateTexture({ Id=id }, desc)) expected with
+        | [|Cmd.CreateTexture(t, d)|] when t.Id = id && d = desc -> ()
+        | other -> failwithf "CreateTexture %A decoded as %A" dimension other
+        reject "unknown texture dimension" (patch 38 [|4uy|] expected)
+
+    let legacy =
+        stream ([7uy; 0uy] @ handle
+                @ [0xffuy; 3uy; 0uy; 0uy; 0x14uy; 0x13uy; 0x12uy; 0x11uy
+                   0x24uy; 0x23uy; 0x22uy; 0x21uy; 0x34uy; 0x33uy; 0x32uy; 0x31uy])
+    match pin "WriteTexture" (Cmd.WriteTexture({ Id=id }, 1023, 0x11121314u, 0x21222324u, 0x31323334u)) legacy with
+    | [|Cmd.WriteTexture(t, 1023, 0x11121314u, 0x21222324u, 0x31323334u)|] when t.Id = id -> ()
+    | other -> failwithf "WriteTexture decoded as %A" other
+
+    let layerWrite grant =
+        Cmd.WriteTextureLayer({ Id=id }, 5u, grant, 0xf1f2f3f4f5f6f7f8UL,
+                              0x11121314u, 0x21222324u, 0x31323334u, 0x41424344u, 0x51525354u)
+    let layered =
+        stream ([0x17uy; 0uy] @ handle                                              // +0 opcode, +2 id
+                @ [5uy; 0uy; 0uy; 0uy; 0xffuy; 3uy; 0uy; 0uy]                       // +10 layer, +14 grant
+                @ [0xf8uy; 0xf7uy; 0xf6uy; 0xf5uy; 0xf4uy; 0xf3uy; 0xf2uy; 0xf1uy]  // +18 offset
+                @ [0x14uy; 0x13uy; 0x12uy; 0x11uy; 0x24uy; 0x23uy; 0x22uy; 0x21uy]  // +26 pitch, +30 x
+                @ [0x34uy; 0x33uy; 0x32uy; 0x31uy; 0x44uy; 0x43uy; 0x42uy; 0x41uy]  // +34 y, +38 width
+                @ [0x54uy; 0x53uy; 0x52uy; 0x51uy])                                 // +42 height
+    ensure "Wrong WriteTextureLayer size" (layered.Length = 12 + 46)
+    match pin "WriteTextureLayer" (layerWrite 1023) layered with
+    | [|Cmd.WriteTextureLayer(t, 5u, 1023, 0xf1f2f3f4f5f6f7f8UL,
+                              0x11121314u, 0x21222324u, 0x31323334u, 0x41424344u, 0x51525354u)|] when t.Id = id -> ()
+    | other -> failwithf "WriteTextureLayer decoded as %A" other
+    reject "zero layer write handle" (patch 14 (Array.zeroCreate 8) layered)
+    for grant in [-1; Protocol.MaxGrants; Int32.MaxValue] do
+        reject (sprintf "layer write grant %d" grant) (int32At (12 + 14) grant layered)
+        match Codec.encode [|layerWrite grant|] with
+        | Error _ -> ()
+        | Ok _ -> failwithf "Layer write grant %d encoded" grant
     printfn "PASS: wire format"
 
 // --- provider -----------------------------------------------------------------

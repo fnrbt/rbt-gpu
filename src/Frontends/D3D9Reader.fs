@@ -91,6 +91,8 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
     let floats,ints,bools = Dictionary<int,float32[]>(),Dictionary<int,int[]>(),Dictionary<int,bool>()
     let samplers,inputSlots = HashSet<int>(),HashSet<int>()
+    /// Bit s# is set for each declared cube sampler, and for each not sampled yet.
+    let mutable cubes,unusedCubes = 0,0
     let vertexSemantics,declared = HashSet<struct(int*int)>(),HashSet<struct(Reg*int)>()
     /// Output slot to its register and the components which have to be written.
     /// In vs_3_0 several slots can share a register, with disjoint components.
@@ -264,8 +266,12 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         let d = cursor.Dest()
         check (token >= 0x80000000u && not d.Saturate) "invalid declaration"
         if d.File = Reg.Sampler then
-            check (token = 0x90000000u && d.Mask = 15) "only 2D samplers are supported"
+            let cube = (pixel && token = 0x98000000u)
+            check ((cube || token = 0x90000000u) && d.Mask = 15) "only 2D samplers and pixel shader cube samplers are supported"
             check (samplers.Add d.Index) "duplicate sampler declaration"
+            if cube then
+                cubes <- cubes ||| (1 <<< d.Index)
+                unusedCubes <- unusedCubes ||| (1 <<< d.Index)
             textures.Add { Binding=textureOf d.Index; Name="s" + string d.Index }
         else
             check (token &&& 0x7ff0ffe0u = 0u) "invalid declaration usage"
@@ -347,6 +353,14 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         // so every legal bias still leaves it magnified.
         let least = e.Float 1.17549435e-38f
         e.Mul(e.Float 0.5f,e.Un(UnOp.Log2,e.Select(e.Ge(rho2,least),rho2,least)))
+    /// Plain texld from a cube. The direction is xyz; w is never read.
+    let sampleCube opcode control (d:Dest) (coord:Source) (sampler:Source) =
+        check (opcode = 66 && control = 0) "cube samplers only support plain texld"
+        unusedCubes <- unusedCubes &&& ~~~(1 <<< sampler.Index)
+        let direction = e.Compose [for i in 0..2 -> read coord i]
+        let texture,state = textureOf sampler.Index,samplerOf sampler.Index
+        let texel = e.Value(F32,fun v -> Instr.SampleCubeWithSampler(v,float4,texture,state,direction.Id))
+        assign e write d (fun i -> e.Extract(texel.Id,sampler.Channel i))
     /// texld, texldp (control 1), texldb (control 2), texldd (93) and texldl (95).
     let sample depth opcode control =
         check (control = 0 || (opcode = 66 && (control = 1 || (control = 2 && sm3)))) "unsupported texture instruction controls"
@@ -355,6 +369,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         check (d.File <> Reg.Address) "invalid texture destination"
         let coord,sampler = source(),source()
         check (sampler.File = Reg.Sampler && sampler.Modifier = Modifier.Plain && samplers.Contains sampler.Index) "expected declared sampler"
+        if cubes &&& (1 <<< sampler.Index) <> 0 then sampleCube opcode control d coord sampler else
         let x,y = read coord 0,read coord 1
         let uv =
             if control <> 1 then e.Compose [x;y] else
@@ -645,6 +660,9 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     // With calls, indexFunctions has already checked everything after main.
     if marker = 28 && functions.IsNone then
         check (bits 0 0xffff (cursor.Opcode()) = EndOpcode) "instruction or unused label after ret"
+    // The IR only knows a texture is a cube from its samples, so an unused cube
+    // would silently become 2D.
+    check (unusedCubes = 0) "unused cube sampler declaration"
 
     // --- outputs ---
     match killed with

@@ -46,18 +46,24 @@ let private virglFormat code =
     | 5u -> Pipe.FmtS8UintZ24Unorm
     | _ -> failwithf "Unknown Gpu/1 format %d" code
 
-/// Transfer all of a resource. Gpu1Transport validates everything else; the size is
-/// checked here because native code accesses `data` through a raw pointer.
+/// Six for a cube, whose faces are packed one after the other in +X, -X, +Y, -Y, +Z, -Z order.
+let private layersOf target = if target = Pipe.TextureCube then 6 else 1
+
+/// Transfer all of a resource, one layer at a time. Gpu1Transport validates everything else;
+/// the size is checked here because native code accesses `data` through a raw pointer.
 let private transfer write id target width height (data: byte[]) =
-    let texel = if target = Pipe.Buffer then 1 else 4
-    if data.Length <> width * height * texel then failwithf "Resource %d transfers %d bytes" id data.Length
+    let layers = layersOf target
+    let stride = width * (if target = Pipe.Buffer then 1 else 4)
+    let layerBytes = stride * height
+    if data.Length <> layers * layerBytes then failwithf "Resource %d transfers %d bytes" id data.Length
     let pin = GCHandle.Alloc(data, GCHandleType.Pinned)
     try
-        let box = [| 0; 0; 0; width; height; 1 |]
         let iov = [| pin.AddrOfPinnedObject(); nativeint data.Length |]
-        let stride = data.Length / height
-        if write then Native.virgl_renderer_transfer_write_iov(id, 1, 0, stride, data.Length, box, 0L, iov, 1) |> check "upload"
-        else Native.virgl_renderer_transfer_read_iov(id, 1, 0, stride, data.Length, box, 0L, iov, 1) |> check "readback"
+        for layer in 0 .. layers - 1 do
+            let box = [| 0; 0; layer; width; height; 1 |]
+            let offset = int64 layer * int64 layerBytes
+            if write then Native.virgl_renderer_transfer_write_iov(id, 1, 0, stride, layerBytes, box, offset, iov, 1) |> check "upload"
+            else Native.virgl_renderer_transfer_read_iov(id, 1, 0, stride, layerBytes, box, offset, iov, 1) |> check "readback"
     finally pin.Free()
 
 let private softwareRenderers =
@@ -85,6 +91,10 @@ let private reportRenderer () =
 // virglrenderer's state is global to the process.
 let private rendererGate = obj ()
 
+/// GL_RENDERER of the last submission, or empty before the first. For tests that must
+/// refuse software renderers, which this host otherwise only reports.
+let rendererName () = lock rendererGate (fun () -> reportedRenderer)
+
 /// Run `action` with a renderer that lives on the calling thread for just this call,
 /// since its GL context is only current there.
 let private withRenderer action =
@@ -105,7 +115,9 @@ let private execute (desc: uint32[]) (stream: uint32[]) (uploads: byte[][]) read
     try
         for i in 0 .. uploads.Length - 1 do
             let id = word i 0
-            let args = [| id; word i 1; int (virglFormat desc.[9*i + 2]); word i 3; word i 4; word i 5; 1; 1; 0; 0; 0 |]
+            // The last five are depth, array size, last level, samples and flags.
+            let args = [| id; word i 1; int (virglFormat desc.[9*i + 2]); word i 3; word i 4; word i 5
+                          1; layersOf desc.[9*i + 1]; 0; 0; 0 |]
             Native.virgl_renderer_resource_create(args, 0n, 0) |> check "resource creation"
             created <- created + 1
             Native.virgl_renderer_ctx_attach_resource(1, id)

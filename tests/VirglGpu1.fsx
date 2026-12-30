@@ -76,11 +76,22 @@ let checkNative descriptorLimit (call: Call) =
     let ids = call.Descriptors |> Array.map (fun d -> d.[0])
     check "resource IDs are positive" (ids |> Array.forall (fun id -> int id > 0))
     same "distinct resource IDs" ids.Length (Array.distinct ids).Length
+    for d, upload in Array.zip call.Descriptors call.Uploads do
+        if d.[1] = Pipe.TextureCube then
+            // By key it uploads nothing itself. Without one it carries all six faces.
+            let size = 24u * d.[4] * d.[4]
+            let uploaded = if int d.[7] < 0 then 0u else size
+            same "cube bind, height, size and upload" [| sampled; d.[4]; size; uploaded |] [| d.[3]; d.[5]; d.[6]; d.[8] |]
+            same "cube upload bytes" (int uploaded) upload.Length
+            check "cube format" (d.[2] = 1u || d.[2] = 2u)
     let used = HashSet<uint32>()
     for p in packets call.Commands do
         let at i = call.Commands.[p.Offset + i]
         if p.Cmd = ContextCmd.CreateObject && (p.ObjType = ObjectType.Surface || p.ObjType = ObjectType.SamplerView) then
             used.Add(at 2) |> ignore
+            let isCube = call.Descriptors |> Array.exists (fun d -> d.[0] = at 2 && d.[1] = Pipe.TextureCube)
+            if p.ObjType = ObjectType.Surface then check "cube is never an attachment" (not isCube)
+            else same "cube views are of cubes" isCube (at 3 >>> 24 = Pipe.TextureCube)
         elif p.Cmd = ContextCmd.SetVertexBuffers then
             for i in 3 .. 3 .. p.PayloadLen do used.Add(at i) |> ignore
         elif p.Cmd = ContextCmd.SetIndexBuffer then used.Add(at 1) |> ignore
@@ -98,12 +109,24 @@ let checkNative descriptorLimit (call: Call) =
             let dst, _ = side (at 1) (at 3) (at 4)
             let src, uploaded = side (at 6) (at 8) (at 9)
             check "copy is not empty" (at 11 > 0u && at 12 > 0u)
-            same "copy levels, layers and depth" [| 0u; 0u; 0u; 0u; 1u |] [| at 2; at 5; at 7; at 10; at 13 |]
+            same "copy levels, source layer and depth" [| 0u; 0u; 0u; 1u |] [| at 2; at 7; at 10; at 13 |]
             check "copy between distinct textures" (at 1 <> at 6)
             same "copy format" dst.[2] src.[2]
-            check "copy destination is a render target" (dst.[3] &&& target <> 0u)
+            same "copy source target" Pipe.Texture2D src.[1]
+            if dst.[1] = Pipe.TextureCube then
+                check "copy only into a persistent cube" (int dst.[7] < 0)
+                check "copy into one of six faces" (at 5 < 6u)
+                check "cube copy source is transient" (int src.[7] >= 0)
+                same "cube copy source is tight" [| 0u; 0u; at 11; at 12; 4u * at 11 * at 12 |] [| at 8; at 9; src.[4]; src.[5]; src.[6] |]
+            else
+                same "copy destination target and layer" (Pipe.Texture2D, 0u) (dst.[1], at 5)
+                check "copy destination is a render target" (dst.[3] &&& target <> 0u)
             check "copy source has contents" (int src.[7] < 0 || uploaded = int src.[6])
     same "resources used" (set ids) (set used)
+
+let cubeDesc size format =
+    { Target = Pipe.TextureCube; Format = format; Bind = sampled; Width = size; Height = size
+      Depth = 1u; ArraySize = 6u; LastLevel = 0u; NrSamples = 0u; Flags = 0u }
 
 /// Every key any transport has used. None may appear again after its release.
 let allKeys = HashSet<uint32>()
@@ -191,6 +214,13 @@ type Host(geometryLeases: bool) =
         h.Submit(stream (fun cb ->
             cb.CreateSurface(surface id, id, format, 0u, 0u, 0u)
             cb.CreateSamplerView(view id, id, format, Pipe.Texture2D, 0u, 0u, 0u, 0u, Pipe.SwizzleIdentityRgba)))
+    member _.Transport = transport
+    /// Unlike Create, makes no surface: cubes are only sampled.
+    member h.CreateCube(id, size, format) =
+        transport.CreateResource(id, cubeDesc size format)
+        live.Add id |> ignore
+        h.Submit(stream (fun cb ->
+            cb.CreateSamplerView(view id, id, format, Pipe.TextureCube, 0u, 5u, 0u, 0u, Pipe.SwizzleIdentityRgba)))
     member _.CreateBuffer(id, size, bind) =
         transport.CreateResource(id, { Target = Pipe.Buffer; Format = Pipe.FmtR8Unorm; Bind = bind; Width = size; Height = 1u
                                        Depth = 1u; ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u })
@@ -249,30 +279,34 @@ let warm label id (calls: Call[]) =
     same (label + " image") -1 calls.[0].Index
     same (label + " uploaded bytes") 0 (calls.[0].Uploads |> Array.sumBy Array.length)
     keyOf id calls.[0]
-/// The call copies exactly these pixels into these regions, each from its own
-/// scratch texture, before it samples or draws anything. All else it uploads is
+/// The call copies exactly these pixels into these layers and regions, each from its
+/// own scratch texture, before it samples or draws anything. All else it uploads is
 /// `others` bytes. Returns the keys.
-let copiedBeside others label (fills: (uint32 * (uint32 * uint32 * uint32 * uint32) * byte[]) list) call =
+let layersBeside others label (fills: (uint32 * uint32 * (uint32 * uint32 * uint32 * uint32) * byte[]) list) call =
     let isCopy (p: DecodedCommand) = p.Cmd = ContextCmd.ResourceCopyRegion
     let all = packets call.Commands
     let copies = all |> List.takeWhile (fun p -> p.Cmd <> ContextCmd.SetSamplerViews && p.Cmd <> ContextCmd.DrawVbo) |> List.filter isCopy
     same (label + " copies") fills.Length (all |> List.filter isCopy |> List.length)
     same (label + " copies before first use") fills.Length copies.Length
     same (label + " image") -1 call.Index
-    same (label + " uploaded bytes") (others + (fills |> List.sumBy (fun (_, _, pixels) -> pixels.Length))) (call.Uploads |> Array.sumBy Array.length)
+    same (label + " uploaded bytes") (others + (fills |> List.sumBy (fun (_, _, _, pixels) -> pixels.Length))) (call.Uploads |> Array.sumBy Array.length)
     let sources = copies |> List.map (fun p -> call.Commands.[p.Offset + 6])
     same (label + " scratch textures") fills.Length (List.distinct sources).Length
-    [ for id, (x, y, w, h), pixels in fills do
-        match copies |> List.tryFind (fun p -> call.Commands.[p.Offset + 1] = id) with
-        | None -> raise (TestFailed(sprintf "%s: no copy into resource %d" label id))
+    [ for id, z, (x, y, w, h), pixels in fills do
+        match copies |> List.tryFind (fun p -> call.Commands.[p.Offset + 1] = id && call.Commands.[p.Offset + 5] = z) with
+        | None -> raise (TestFailed(sprintf "%s: no copy into resource %d layer %d" label id z))
         | Some p ->
             let source = call.Commands.[p.Offset + 6]
-            same (label + " copy") (copyWords id x y source 0u 0u w h) call.Commands.[p.Offset .. p.Offset + p.PayloadLen]
+            let expected = stream (fun cb -> cb.ResourceCopyRegion(id, 0u, x, y, z, source, 0u, 0u, 0u, 0u, w, h, 1u))
+            same (label + " copy") expected call.Commands.[p.Offset .. p.Offset + p.PayloadLen]
             let d, upload = find source call
             check (label + " scratch has no key") (int d.[7] >= 0)
             same (label + " scratch size") (w, h) (d.[4], d.[5])
             same (label + " pixels") pixels upload
             yield keyOf id call ]
+/// As above, for 2D textures.
+let copiedBeside others label fills call =
+    layersBeside others label (fills |> List.map (fun (id, region, pixels) -> id, 0u, region, pixels)) call
 /// As above, with no other uploads.
 let copied label fills call = copiedBeside 0 label fills call
 /// One draw that first makes all of these copies itself. Returns the keys.
@@ -1183,6 +1217,215 @@ geometry "Sampled textures without a key count as transient" (fun h ->
     same "warm submissions" 1 again.Length
     checkDraw "warm" again.[0]
     same "releases" 1 h.Released.Length)
+
+// --- Cubes: sampler-only. With a key, filled by one copy per dirty face. Without, uploaded whole. ---
+
+/// Writes a region of face `z`, in rows padded by four bytes, to the cube and to `faces`.
+let writeFace (h: Host) id size (faces: byte[][]) z (x, y, w, height) seed =
+    let row = int (4u * w)
+    let stride = row + 4
+    let data = Array.init (stride * int height) (fun i -> if i % stride < row then byte (seed + i) else 0xEEuy)
+    for i in 0 .. int height - 1 do
+        Buffer.BlockCopy(data, i * stride, faces.[z], int (4u * ((y + uint32 i) * size + x)), row)
+    h.Transport.UploadResource(id, 0u, x, y, uint32 z, w, height, 1u, uint32 stride, data)
+    Array.Fill(data, 0uy) // The transport must have its own copy.
+/// The copies that bring these regions of `faces` to the GPU.
+let faceFills id size (faces: byte[][]) regions =
+    [ for z, (x, y, w, height) in regions do
+        let rows = [ for i in y .. y + height - 1u -> Array.sub faces.[z] (int (4u * (i * size + x))) (int (4u * w)) ]
+        yield id, uint32 z, (x, y, w, height), Array.concat rows ]
+let blankFaces size = Array.init 6 (fun _ -> Array.zeroCreate<byte> (int (4u * size * size)))
+let allFaces size = [ for z in 0 .. 5 -> z, (0u, 0u, size, size) ]
+let copyLayers call =
+    [ for p in packets call.Commands do
+        if p.Cmd = ContextCmd.ResourceCopyRegion then yield call.Commands.[p.Offset + 5] ]
+/// Those of the cube's fills that this call makes, which must be all it uploads.
+let facesIn label fills call =
+    let layers = copyLayers call
+    let own = fills |> List.filter (fun (_, z, _, _) -> List.contains z layers)
+    layersBeside 0 label own call |> ignore
+    own
+/// Submissions of which only the last draws. Together they make each fill once. Returns the key.
+let facePieces label id fills (calls: Call[]) =
+    same (label + " position of draws") [ calls.Length - 1 ] [ for i in 0 .. calls.Length - 1 do if isDraw calls.[i] then yield i ]
+    let layers = [ for call in calls do for _, z, _, _ in facesIn label fills call do yield z ]
+    same (label + " faces") (fills |> List.map (fun (_, z, _, _) -> z) |> List.sort) (List.sort layers)
+    let key = keyOf id (Array.last calls)
+    for call in calls do same (label + " key") key (keyOf id call)
+    key
+let fusedFaces label id fills (calls: Call[]) =
+    same (label + " submissions") 1 calls.Length
+    facePieces label id fills calls
+/// Creates cube 2, fills all of it and draws with it to attachment 1. Returns its faces and key.
+let loadCube (h: Host) size =
+    h.CreateCube(2u, size, rgba)
+    let faces = blankFaces size
+    for z, region in allFaces size do writeFace h 2u size faces z region (40 * z)
+    faces, fusedFaces "cube" 2u (faceFills 2u size faces (allFaces size)) (h.Draw(1u, [ 2u ]))
+
+for name, format, code in [ "RGBA8", rgba, 2u; "BGRA8", bgra, 1u ] do
+    test (name + " cube's first use fills six faces, also after a failure") (fun h ->
+        h.Create(1u, 4u, 4u, rgba, target)
+        h.CreateCube(2u, 4u, format)
+        let words = drawWords 1u [ 2u ]
+        let faces = blankFaces 4u
+        writeFace h 2u 4u faces 3 (1u, 2u, 2u, 2u) 7
+        h.Quiet "upload"
+        // Zero everywhere else.
+        let fills = faceFills 2u 4u faces (allFaces 4u)
+        h.FailSubmit -5
+        rejects "failed first use" (fun () -> h.Submit words)
+        let key = fusedFaces "failed first use" 2u fills (h.Take())
+        let retry = h.Draw(1u, [ 2u ])
+        same "retry key" key (fusedFaces "retry" 2u fills retry)
+        same "wire descriptor" [| 2u; Pipe.TextureCube; code; sampled; 4u; 4u; 384u; uint32 -key; 0u |] (fst (find 2u retry.[0]))
+        same "warm key" key (warm "warm" 2u (h.Draw(1u, [ 2u ]))))
+
+test "A cube that was never written samples as zero" (fun h ->
+    h.Create(1u, 4u, 4u, rgba, target)
+    h.CreateCube(2u, 4u, rgba)
+    let zeros = faceFills 2u 4u (blankFaces 4u) (allFaces 4u)
+    let key = fusedFaces "first use" 2u zeros (h.Draw(1u, [ 2u ]))
+    same "warm key" key (warm "warm" 2u (h.Draw(1u, [ 2u ]))))
+
+test "Unsupported cubes are rejected without taking the ID" (fun h ->
+    let valid = cubeDesc 4u rgba
+    for label, desc in [
+        "not square", { valid with Height = 2u }
+        "one layer", { valid with ArraySize = 1u }
+        "seven layers", { valid with ArraySize = 7u }
+        "depth 6", { valid with Depth = 6u }
+        "mipmaps", { valid with LastLevel = 1u }
+        "multisampling", { valid with NrSamples = 1u }
+        "flags", { valid with Flags = 1u }
+        "render target", { valid with Bind = sampled ||| target }
+        "no sampler usage", { valid with Bind = 0u }
+        "half float", { valid with Format = Pipe.FmtR16G16B16A16Float }
+        "depth format", { valid with Format = Pipe.FmtZ32Float }
+        "empty", cubeDesc 0u rgba
+        "over 64 MiB", cubeDesc 1673u rgba
+        "overflowing size", cubeDesc 65536u rgba ] do
+        rejects label (fun () -> h.Transport.CreateResource(2u, desc))
+    // The largest that fits. Never written, so it has no pixels anywhere.
+    h.CreateCube(2u, 1672u, rgba)
+    h.Destroy 2u
+    h.CreateCube(2u, 4u, bgra))
+
+test "Rejected cube transfers and uses leave it clean" (fun h ->
+    h.Create(1u, 4u, 4u, rgba, target)
+    h.Create(3u, 4u, 4u, rgba, target)
+    render h 3u
+    let _, key = loadCube h 4u
+    let max = UInt32.MaxValue
+    let data = bytes 4 4 200
+    for label, (level, z, depth), (x, y, w, height), stride, length in [
+        "face 6", (0u, 6u, 1u), (0u, 0u, 1u, 1u), 4u, 4
+        "last face number", (0u, max, 1u), (0u, 0u, 1u, 1u), 4u, 4
+        "level 1", (1u, 0u, 1u), (0u, 0u, 1u, 1u), 4u, 4
+        "two faces", (0u, 0u, 2u), (0u, 0u, 1u, 1u), 4u, 64
+        "no faces", (0u, 0u, 0u), (0u, 0u, 1u, 1u), 4u, 4
+        "no columns", (0u, 0u, 1u), (0u, 0u, 0u, 1u), 4u, 4
+        "no rows", (0u, 0u, 1u), (0u, 0u, 1u, 0u), 4u, 4
+        "right edge", (0u, 5u, 1u), (3u, 0u, 2u, 1u), 8u, 8
+        "bottom edge", (0u, 5u, 1u), (0u, 3u, 1u, 2u), 4u, 8
+        "overflowing x", (0u, 0u, 1u), (max, 0u, 2u, 1u), 8u, 8
+        "overflowing y", (0u, 0u, 1u), (0u, max, 1u, 2u), 4u, 8
+        "overflowing row", (0u, 0u, 1u), (0u, 0u, 0x40000001u, 1u), 4u, 4
+        "short stride", (0u, 0u, 1u), (0u, 0u, 2u, 2u), 7u, 64
+        "overflowing stride", (0u, 0u, 1u), (0u, 0u, 1u, 2u), max, 64
+        "missing byte", (0u, 5u, 1u), (1u, 1u, 2u, 2u), 12u, 19 ] do
+        rejects label (fun () ->
+            h.Transport.UploadResource(2u, level, x, y, z, w, height, depth, stride, Array.truncate length data))
+    for z in [ 0u; 5u ] do
+        rejects "download" (fun () -> h.Transport.DownloadResource(2u, 0u, 0u, 0u, z, 4u, 4u, 1u, 16u, Array.zeroCreate 64))
+    rejects "export" (fun () -> h.Export 2u |> ignore)
+    h.Quiet "rejected transfers"
+    h.RejectsEarly("copy into a cube", copyWords 2u 0u 0u 3u 0u 0u 4u 4u)
+    h.RejectsEarly("copy from a cube", copyWords 3u 0u 0u 2u 0u 0u 4u 4u)
+    let surfaceWords = stream (fun cb -> cb.CreateSurface(surface 2u, 2u, rgba, 0u, 0u, 0u))
+    h.RejectsEarly("cube attachment", Array.append surfaceWords (drawWords 2u []))
+    same "key" key (warm "clean" 2u (h.Draw(1u, [ 2u ]))))
+
+test "Dirty cube faces stay separate through a failed draw" (fun h ->
+    h.Create(1u, 4u, 4u, rgba, target)
+    let faces, key = loadCube h 4u
+    writeFace h 2u 4u faces 0 (1u, 1u, 2u, 2u) 100
+    writeFace h 2u 4u faces 5 (3u, 3u, 1u, 1u) 120 // The very last texel.
+    h.Quiet "writes"
+    let first = 0, (1u, 1u, 2u, 2u)
+    h.FailSubmit -5
+    rejects "failed draw" (fun () -> h.Submit(drawWords 1u [ 2u ]))
+    same "failed key" key (fusedFaces "failed" 2u (faceFills 2u 4u faces [ first; 5, (3u, 3u, 1u, 1u) ]) (h.Take()))
+    // Between the failure and the retry, one of them grows and another face joins.
+    writeFace h 2u 4u faces 5 (1u, 3u, 1u, 1u) 140
+    writeFace h 2u 4u faces 2 (0u, 0u, 1u, 3u) 160
+    let fills = faceFills 2u 4u faces [ first; 2, (0u, 0u, 1u, 3u); 5, (1u, 3u, 3u, 1u) ]
+    same "retry key" key (fusedFaces "retry" 2u fills (h.Draw(1u, [ 2u ])))
+    same "clean key" key (warm "clean" 2u (h.Draw(1u, [ 2u ]))))
+
+test "Cube faces go ahead of a draw that has no descriptors left for them" (fun h ->
+    h.Create(1u, 2u, 2u, rgba, target)
+    let faces, key = loadCube h 2u
+    loadTextures h [ 3u .. 16u ]
+    for ids in [ [ 3u .. 9u ]; [ 10u .. 16u ] ] do
+        fused "textures" (List.map wholeTexture ids) (h.Draw(1u, ids)) |> ignore
+    let dirty seed =
+        let regions = [ 1, (1u, 0u, 1u, 2u); 3, (0u, 1u, 2u, 1u); 4, (1u, 1u, 1u, 1u) ]
+        for z, region in regions do writeFace h 2u 2u faces z region (seed + z)
+        faceFills 2u 2u faces regions
+
+    // One scratch texture would be the 16th descriptor.
+    let fills = dirty 100
+    same "15 without scratch key" key (facePieces "15 without scratch" 2u fills (h.Draw(1u, [ 2u .. 15u ])))
+
+    let full = drawWords 1u [ 2u .. 16u ]
+    let fills = dirty 150
+    h.FailSubmit 0
+    h.FailSubmit -5
+    rejects "failure after the first copy" (fun () -> h.Submit full)
+    let failed = h.Take()
+    same "failed submissions" 2 failed.Length
+    check "copies before drawing" (not (isDraw failed.[0]))
+    let current = facesIn "succeeded" fills failed.[0] |> List.map (fun (_, z, _, _) -> z)
+    check "first submission copies" (not current.IsEmpty)
+    facesIn "failed" fills failed.[1] |> ignore
+    // Only what did not succeed is copied again.
+    let remaining = fills |> List.filter (fun (_, z, _, _) -> not (List.contains z current))
+    let retry = submitted h full
+    same "retry key" key (facePieces "retry" 2u remaining retry)
+    shape "retry" 16 0 (Array.last retry)
+    same "retry copies while drawing" [] (copyLayers (Array.last retry))
+    same "warm key" key (warm "warm" 2u (submitted h full))
+    same "releases" 0 h.Released.Length)
+
+test "An evicted cube uploads its current faces per draw until a slot is free" (fun h ->
+    h.Create(1u, 2u, 2u, rgba, target)
+    let faces, key = loadCube h 2u
+    for id in 101u .. 163u do h.Create(id, 2u, 2u, rgba, target)
+    for id in 101u .. 162u do render h id
+    same "releases with 64 slots in use" 0 h.Released.Length
+    writeFace h 2u 2u faces 4 (1u, 1u, 1u, 1u) 200 // Not on the GPU yet.
+    render h 163u
+    same "evicted cube" [| uint32 key |] h.Released
+    let withoutSlot label =
+        let calls = h.Draw(1u, [ 2u ])
+        transient label 2u (Array.concat faces) calls
+        check (label + " draws") (isDraw calls.[0])
+        // The only upload, so it starts at 0.
+        same (label + " descriptor") [| 2u; Pipe.TextureCube; 2u; sampled; 2u; 2u; 96u; 0u; 96u |] (fst (find 2u calls.[0]))
+        same (label + " uploaded bytes") 96 (calls.[0].Uploads |> Array.sumBy Array.length)
+        same (label + " copies") [] (copyLayers calls.[0])
+        same (label + " releases") [| uint32 key |] h.Released
+    withoutSlot "pending write"
+    writeFace h 2u 2u faces 0 (0u, 1u, 2u, 1u) 220
+    withoutSlot "later write"
+    h.Destroy 101u
+    let next = fusedFaces "rebind" 2u (faceFills 2u 2u faces (allFaces 2u)) (h.Draw(1u, [ 2u ]))
+    check "rebound cube has a new key" (next <> key)
+    h.FailRelease -7
+    rejects "failed destroy" (fun () -> h.Destroy 2u)
+    h.Destroy 2u
+    same "retried destroy" (uint32 next) (Array.last h.Released))
 
 // Needs all 64 slots, so this also fails if any test above leaked one.
 geometry "Lanes share 64 leases, apart from textures, and never evict each other's" (fun last ->

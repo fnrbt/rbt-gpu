@@ -44,6 +44,7 @@ let validateLayout (layouts: BindGroupLayoutEntry[][]) entry (shader: Kernel) =
             | Instr.LoadImage _ | Instr.StoreImage _ -> invalidOp "Storage images are unsupported"
             | Instr.SampleTexture(_,_,b,_) | Instr.SampleTextureLod(_,_,b,_,_) -> check b CombinedImageSampler
             | Instr.SampleTextureWithSampler(_,_,b,s,_) | Instr.SampleTextureLodWithSampler(_,_,b,s,_,_) -> check b SampledTexture; check s Sampler
+            | Instr.SampleCubeWithSampler _ -> invalidOp "Cube textures are unsupported"
             | Instr.TextureSize(_,_,b,_) | Instr.TexelFetch(_,_,b,_,_) ->
                 match lookup 0 b with SampledTexture | CombinedImageSampler -> () | _ -> invalidOp "Expected sampled texture"
             | _ -> ()

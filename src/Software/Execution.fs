@@ -156,6 +156,8 @@ let private buffer (bindings:Bindings) s b =
     match bindings[struct(s,b)] with Storage m -> m | _ -> invalidOp "Expected buffer"
 let private texture (bindings:Bindings) b =
     match bindings[struct(0,b)] with Texture(t,_) -> t | _ -> invalidOp "Expected image"
+let private cube (bindings:Bindings) b =
+    match bindings[struct(0,b)] with CubeMap faces -> faces | _ -> invalidOp "Expected cube texture"
 let private sampler (bindings:Bindings) b =
     match bindings[struct(0,b)] with Filter s | Texture(_,Some s) -> s | _ -> invalidOp "Expected sampler"
 
@@ -216,6 +218,7 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
             r[v] <- Vector4(word (uint32 t.Width),word (uint32 t.Height),0f,0f)
         | Instr.SampleTextureLod(v,_,b,c,l) -> r[v] <- sample (texture bindings b) (sampler bindings b) r[c] r[l].X
         | Instr.SampleTextureLodWithSampler(v,_,b,s,c,l) -> r[v] <- sample (texture bindings b) (sampler bindings s) r[c] r[l].X
+        | Instr.SampleCubeWithSampler(v,_,b,_,d) -> r[v] <- sampleCube (cube bindings b) r[d]
         | Instr.SampleTexture(v,_,b,c) when not p.Quad -> r[v] <- sample (texture bindings b) (sampler bindings b) r[c] 0f
         | Instr.SampleTextureWithSampler(v,_,b,s,c) when not p.Quad -> r[v] <- sample (texture bindings b) (sampler bindings s) r[c] 0f
         | Instr.SampleTexture _ | Instr.SampleTextureWithSampler _ | Instr.Dfdx _ | Instr.Dfdy _ | Instr.Barrier ->

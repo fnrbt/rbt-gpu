@@ -35,6 +35,9 @@ let private ReferenceBytes = 64UL
 /// Host memory charged for the two-face state of a stencil pipeline.
 [<Literal>]
 let private StencilStateBytes = 160UL
+/// Host memory charged per retained cube sample pair or cube binding.
+[<Literal>]
+let private CubeSlotBytes = 128UL
 [<Literal>]
 let private MaxTextureExtent = 16384u
 [<Literal>]
@@ -95,10 +98,28 @@ type private ViewInfo =
       /// Exactly one mip level and layer of a 2D texture.
       Attachable: bool }
 
-type private GroupInfo = { GroupLayout: Node; Images: Node array }
+type private ShaderInfo =
+    { Stage: Gpu.Ir.Stage
+      /// Shared with the kernel, whose cost already covers it.
+      Declared: Gpu.Ir.TextureDecl list
+      /// (texture, sampler) bindings of every cube sample; only fragment shaders have any.
+      CubeSamples: Set<int * int> }
+
+/// Bindings used for cube sampling. Everything without cubes shares noCubes.
+type private CubeSlots = { CubeTextures: Set<int>; CubeSamplers: Set<int> }
+
+let private noCubes: CubeSlots = { CubeTextures = Set.empty; CubeSamplers = Set.empty }
+
+type private GroupInfo =
+    { GroupLayout: Node
+      Images: Node array
+      /// Cube views and, only if there are any, the samplers valid for cubes.
+      ProvidedCubes: CubeSlots }
 
 type private PipelineInfo =
     { Layouts: Entry<BindGroupLayoutEntry array> array
+      /// Cube bindings the fragment shader samples, all in group 0.
+      ExpectedCubes: CubeSlots
       VertexLayouts: VertexBufferLayout array
       ColorFormats: TextureFormat array
       DepthFormat: TextureFormat option
@@ -106,7 +127,14 @@ type private PipelineInfo =
       Invocations: uint64 }
 
 /// A validated binding; Make builds the backend resource during execution.
-type private Bound = { Nodes: Node array; Sampled: Node array; Make: unit -> BindGroupResource }
+type private Bound =
+    { Nodes: Node array
+      Sampled: Node array
+      /// A sampled view of a cube texture.
+      CubeView: bool
+      /// A separate sampler that may be used with a cube.
+      CubeSampler: bool
+      Make: unit -> BindGroupResource }
 
 /// The active encoder, or a finished command buffer awaiting submission.
 type private Recording() =
@@ -175,6 +203,9 @@ let private vertexBytes = function
 /// Approximate host memory retained for a descriptor.
 let private metadata (text: string) entries = 256UL + 2UL * uint64 text.Length + 64UL * uint64 (entries: int)
 
+let private cubeSlotBytes (slots: CubeSlots) =
+    CubeSlotBytes * uint64 (slots.CubeTextures.Count + slots.CubeSamplers.Count)
+
 let private mipExtent (extent: uint32) (level: int) = max 1u (extent >>> level)
 
 let private checkTexture (d: TextureDescriptor) =
@@ -183,6 +214,7 @@ let private checkTexture (d: TextureDescriptor) =
              && d.DepthOrArrayLayers >= 1u && d.DepthOrArrayLayers <= MaxTextureLayers) "Invalid texture dimensions"
     require (d.Dimension <> D1 || (d.Height = 1u && d.DepthOrArrayLayers = 1u && d.MipLevelCount = 1u)) "Invalid 1D texture"
     require (d.Dimension = D2 || not (isDepth d.Format)) "Depth textures must be 2D"
+    require (d.Dimension <> TextureDimension.Cube || CubeRules.validTexture d) "Invalid cube texture"
     let largest = max (max d.Width d.Height) (if d.Dimension = D3 then d.DepthOrArrayLayers else 1u)
     let levels = 32 - System.Numerics.BitOperations.LeadingZeroCount largest
     require (d.MipLevelCount >= 1u && d.MipLevelCount <= uint32 levels) "Invalid mip level count"
@@ -195,7 +227,9 @@ let private checkTexture (d: TextureDescriptor) =
     bytes
 
 /// Check a copy region in the base level of a texture; returns its byte count.
+/// These copies cannot name a face, so cubes are written only by WriteTextureLayer.
 let private checkRegion (d: TextureDescriptor) (x: uint32) (y: uint32) (w: uint32) (h: uint32) =
+    require (d.Dimension <> TextureDimension.Cube) "Cube textures require layer writes"
     require (inRange (uint64 d.Width) (uint64 x) (uint64 w) && inRange (uint64 d.Height) (uint64 y) (uint64 h)) "Copy exceeds texture extent"
     uint64 w * uint64 h * texelBytes d.Format
 
@@ -232,6 +266,35 @@ let private checkRenderPipeline (d: RenderPipelineDescriptor) =
     match d.DepthStencil with
     | Some state -> require (isDepth state.Format) "Invalid depth format"
     | Option.None -> ()
+
+/// Check a pipeline's cube samples against its group layouts and vertex shader.
+let private checkCubePipeline (layouts: Entry<BindGroupLayoutEntry array> array) (vertex: ShaderInfo) (fragment: ShaderInfo) : CubeSlots =
+    if fragment.CubeSamples.IsEmpty then noCubes
+    else
+        require (layouts.Length > 0) "Cube sampling requires bind group layout 0"
+        let slots = layouts[0].Info
+        let visible (binding: int) (kind: BindingType) =
+            slots |> Array.exists (fun (e: BindGroupLayoutEntry) ->
+                e.Binding = uint32 binding && e.Type = kind
+                && (e.Visibility &&& ShaderStage.Fragment) <> ShaderStage.None)
+        let cubes: CubeSlots =
+            { CubeTextures = Set.map fst fragment.CubeSamples; CubeSamplers = Set.map snd fragment.CubeSamples }
+        for binding in cubes.CubeTextures do
+            require (visible binding BindingType.SampledTexture) "Cube texture does not match bind group layout 0"
+        for binding in cubes.CubeSamplers do
+            require (visible binding BindingType.Sampler) "Cube sampler does not match bind group layout 0"
+        // Vertex shaders cannot sample cubes, so any texture they declare is 2D.
+        for t in vertex.Declared do
+            require (not (cubes.CubeTextures.Contains t.Binding)) "Texture binding is 2D in the vertex shader and cube in the fragment shader"
+        cubes
+
+/// Check that a group has cube views at exactly the bindings the pipeline samples as cubes.
+let private checkGroupCubes (pipeline: PipelineInfo) (slot: uint32) (group: GroupInfo) =
+    let expected = if slot = 0u then pipeline.ExpectedCubes else noCubes
+    let provided = group.ProvidedCubes
+    if not (expected.CubeTextures.IsEmpty && provided.CubeTextures.IsEmpty) then
+        require (provided.CubeTextures = expected.CubeTextures) "Texture view dimension does not match the shader"
+        require (Set.isSubset expected.CubeSamplers provided.CubeSamplers) "Sampler is not valid for cube sampling"
 
 /// Validated invocations per workgroup, or zero for a graphics stage.
 let private localInvocations (stage: Gpu.Ir.Stage) =
@@ -309,6 +372,7 @@ and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 
         | Gpu.Ir.Instr.SampleTextureLod(_, t, _, _, _)
         | Gpu.Ir.Instr.SampleTextureWithSampler(_, t, _, _, _)
         | Gpu.Ir.Instr.SampleTextureLodWithSampler(_, t, _, _, _, _)
+        | Gpu.Ir.Instr.SampleCubeWithSampler(_, t, _, _, _)
         | Gpu.Ir.Instr.TexelFetch(_, t, _, _, _)
         | Gpu.Ir.Instr.TextureSize(_, t, _, _)
         | Gpu.Ir.Instr.Dfdx(_, t, _)
@@ -370,8 +434,9 @@ type Connection
     let buffers = Dictionary<uint64, Entry<BufferDescriptor>>()
     let textures = Dictionary<uint64, Entry<TextureDescriptor>>()
     let views = Dictionary<uint64, Entry<ViewInfo>>()
-    let samplers = Dictionary<uint64, Entry<unit>>()
-    let shaders = Dictionary<uint64, Entry<Gpu.Ir.Stage>>()
+    /// Whether each sampler may be used with a cube.
+    let samplers = Dictionary<uint64, Entry<bool>>()
+    let shaders = Dictionary<uint64, Entry<ShaderInfo>>()
     let layouts = Dictionary<uint64, Entry<BindGroupLayoutEntry array>>()
     let groups = Dictionary<uint64, Entry<GroupInfo>>()
     let renderPipelines = Dictionary<uint64, Entry<PipelineInfo>>()
@@ -592,6 +657,7 @@ type Connection
                         | true, node -> Object.ReferenceEquals(node, group.Node)
                         | _ -> false
                     if not sent then
+                        checkGroupCubes pipeline slot group.Info
                         for image in group.Info.Images do
                             require (not (p.Targets.Contains image)) "Render attachment feedback loop"
                         p.Sent[slot] <- group.Node
@@ -650,15 +716,16 @@ type Connection
         let desc: TextureViewDescriptor =
             { Format = d.Format; BaseMipLevel = d.BaseMipLevel; MipLevelCount = mipCount
               BaseArrayLayer = d.BaseArrayLayer; ArrayLayerCount = layerCount }
+        require (info.Dimension <> TextureDimension.Cube || CubeRules.validView info desc) "Invalid cube view"
         create views h.Id (metadata "" 0) [| image.Node |] (viewOf >> device.DestroyTextureView) viewInfo (fun () ->
             let real = device.CreateTextureView(textureOf image.Node, desc)
             real.Id)
 
     let resolve (kind: BindingType) (resource: BindGroupResource) : Bound =
-        let sampler (h: GpuSampler) = (find samplers h.Id).Node
+        let sampler (h: GpuSampler) = find samplers h.Id
         let image h usage =
             let v = view h usage
-            v.Node, [| v.Info.Image.Node |]
+            v.Node, [| v.Info.Image.Node |], v.Info.Image.Info.Dimension = TextureDimension.Cube
         match kind, resource with
         | (BindingType.UniformBuffer | BindingType.StorageBuffer _), BufferBinding(h, offset, size) ->
             let usage = match kind with BindingType.UniformBuffer -> BufferUsage.Uniform | _ -> BufferUsage.Storage
@@ -667,18 +734,23 @@ type Connection
             // A zero size selects the rest of the buffer; backends get it explicitly.
             let size = if size = 0UL then b.Info.Size - offset else size
             require (inRange b.Info.Size offset size) "Buffer binding out of bounds"
-            { Nodes = [| b.Node |]; Sampled = [||]; Make = fun () -> BufferBinding(bufferOf b.Node, offset, size) }
+            { Nodes = [| b.Node |]; Sampled = [||]; CubeView = false; CubeSampler = false
+              Make = fun () -> BufferBinding(bufferOf b.Node, offset, size) }
         | BindingType.Sampler, SamplerBinding h ->
             let s = sampler h
-            { Nodes = [| s |]; Sampled = [||]; Make = fun () -> SamplerBinding(samplerOf s) }
+            { Nodes = [| s.Node |]; Sampled = [||]; CubeView = false; CubeSampler = s.Info
+              Make = fun () -> SamplerBinding(samplerOf s.Node) }
         | (BindingType.SampledTexture | BindingType.StorageTexture), TextureViewBinding h ->
             let usage = match kind with BindingType.StorageTexture -> TextureUsage.StorageBinding | _ -> TextureUsage.TextureBinding
-            let v, sampled = image h usage
-            { Nodes = [| v |]; Sampled = sampled; Make = fun () -> TextureViewBinding(viewOf v) }
+            let v, sampled, cube = image h usage
+            { Nodes = [| v |]; Sampled = sampled; CubeView = cube; CubeSampler = false
+              Make = fun () -> TextureViewBinding(viewOf v) }
         | BindingType.CombinedImageSampler, CombinedImageSamplerBinding(h, samplerHandle) ->
-            let v, sampled = image h TextureUsage.TextureBinding
-            let s = sampler samplerHandle
-            { Nodes = [| v; s |]; Sampled = sampled; Make = fun () -> CombinedImageSamplerBinding(viewOf v, samplerOf s) }
+            let v, sampled, cube = image h TextureUsage.TextureBinding
+            require (not cube) "Cube textures require a separate sampler"
+            let s = (sampler samplerHandle).Node
+            { Nodes = [| v; s |]; Sampled = sampled; CubeView = false; CubeSampler = false
+              Make = fun () -> CombinedImageSamplerBinding(viewOf v, samplerOf s) }
         | _ -> invalidOp "Resource does not match bind group layout"
 
     let createGroup (h: GpuBindGroup) (d: BindGroupDescriptor) =
@@ -691,9 +763,19 @@ type Connection
                 | Some e -> resolve slot.Type e.Resource
                 | Option.None -> invalidOp "Missing binding")
         let nodes = Array.append [| layout.Node |] (bound |> Array.collect (fun b -> b.Nodes))
-        let info = { GroupLayout = layout.Node; Images = bound |> Array.collect (fun b -> b.Sampled) }
         let bindings = layout.Info |> Array.map (fun (slot: BindGroupLayoutEntry) -> slot.Binding)
-        create groups h.Id (metadata d.Label nodes.Length) nodes (groupOf >> device.DestroyBindGroup) info (fun () ->
+        let cubes: CubeSlots =
+            if bound |> Array.exists (fun b -> b.CubeView) then
+                let having (test: Bound -> bool) =
+                    Array.zip bindings bound
+                    |> Array.choose (fun (binding, b) -> if test b then Some(int binding) else Option.None)
+                    |> Set.ofArray
+                { CubeTextures = having (fun b -> b.CubeView); CubeSamplers = having (fun b -> b.CubeSampler) }
+            else noCubes
+        let info =
+            { GroupLayout = layout.Node; Images = bound |> Array.collect (fun b -> b.Sampled)
+              ProvidedCubes = cubes }
+        create groups h.Id (metadata d.Label nodes.Length + cubeSlotBytes cubes) nodes (groupOf >> device.DestroyBindGroup) info (fun () ->
             let entries = Array.map2 (fun binding (b: Bound) -> ({ Binding = binding; Resource = b.Make() } : BindGroupEntry)) bindings bound
             let desc: BindGroupDescriptor = { Layout = layoutOf layout.Node; Entries = entries; Label = d.Label }
             let real = device.CreateBindGroup desc
@@ -707,9 +789,11 @@ type Connection
             | IrBytes bytes -> unwrap (Gpu.IrBinary.decode bytes)
         checkKernel kernel
         charge CompileWork
-        let cost = metadata d.Label 0 + kernelBytes kernel
+        let info: ShaderInfo =
+            { Stage = kernel.Stage; Declared = kernel.Textures; CubeSamples = Gpu.Ir.TextureOps.cubeSamples kernel }
+        let cost = metadata d.Label 0 + kernelBytes kernel + CubeSlotBytes * uint64 info.CubeSamples.Count
         let desc: ShaderModuleDescriptor = { Source = IrKernel kernel; Label = d.Label }
-        create shaders h.Id cost [||] (shaderOf >> device.DestroyShaderModule) kernel.Stage (fun () ->
+        create shaders h.Id cost [||] (shaderOf >> device.DestroyShaderModule) info (fun () ->
             let real: GpuShaderModule = unwrap (device.CreateShaderModule desc)
             real.Id)
 
@@ -719,6 +803,12 @@ type Connection
         match box device with
         | :? IStencilDevice as extension -> extension
         | _ -> invalidOp "Device does not support stencil"
+
+    /// The backend's layer upload extension, likewise resolved while planning.
+    let layerWriter () : ITextureLayerWriter =
+        match box device with
+        | :? ITextureLayerWriter as extension -> extension
+        | _ -> invalidOp "Device does not support cube textures"
 
     let createRenderPipeline (h: GpuRenderPipeline) (d: RenderPipelineDescriptor) (stencil: StencilState option) =
         checkRenderPipeline d
@@ -734,21 +824,27 @@ type Connection
         let groupLayouts = findLayouts d.BindGroupLayouts
         let shader (s: GpuShaderModule) (stage: Gpu.Ir.Stage) =
             let entry = find shaders s.Id
-            require (entry.Info = stage) "Shader stage does not match the pipeline"
-            entry.Node
-        let vertex = shader d.VertexShader Gpu.Ir.Stage.Vertex
-        let fragment = d.FragmentShader |> Option.map (fun s -> shader s Gpu.Ir.Stage.Fragment)
+            require (entry.Info.Stage = stage) "Shader stage does not match the pipeline"
+            entry
+        let vertexEntry = shader d.VertexShader Gpu.Ir.Stage.Vertex
+        let fragmentEntry = d.FragmentShader |> Option.map (fun s -> shader s Gpu.Ir.Stage.Fragment)
+        let cubes =
+            match fragmentEntry with
+            | Some f -> checkCubePipeline groupLayouts vertexEntry.Info f.Info
+            | Option.None -> noCubes
+        let vertex = vertexEntry.Node
+        let fragment = fragmentEntry |> Option.map (fun f -> f.Node)
         let layoutNodes = groupLayouts |> Array.map (fun l -> l.Node)
         let nodes = Array.concat [ layoutNodes; [| vertex |]; Option.toArray fragment ]
         let info =
-            { Layouts = groupLayouts; VertexLayouts = d.VertexBuffers
+            { Layouts = groupLayouts; ExpectedCubes = cubes; VertexLayouts = d.VertexBuffers
               ColorFormats = d.Targets |> Array.map (fun (t: ColorTargetState) -> t.Format)
               DepthFormat = d.DepthStencil |> Option.map (fun (s: DepthStencilState) -> s.Format)
               Invocations = 0UL }
         charge CompileWork
         let cost =
             metadata (d.Label + d.VertexEntryPoint + d.FragmentEntryPoint) (nodes.Length + MaxVertexAttributes)
-            + stencilBytes
+            + stencilBytes + cubeSlotBytes cubes
         create renderPipelines h.Id cost nodes (renderPipelineOf >> device.DestroyRenderPipeline) info (fun () ->
             let desc: RenderPipelineDescriptor =
                 { d with
@@ -761,13 +857,13 @@ type Connection
     let createComputePipeline (h: GpuComputePipeline) (d: ComputePipelineDescriptor) =
         let groupLayouts = findLayouts d.BindGroupLayouts
         let entry = find shaders d.Shader.Id
-        let invocations = localInvocations entry.Info
+        let invocations = localInvocations entry.Info.Stage
         require (invocations > 0UL) "Shader stage does not match the pipeline"
         let shader = entry.Node
         let layoutNodes = groupLayouts |> Array.map (fun l -> l.Node)
         let nodes = Array.append layoutNodes [| shader |]
         let info =
-            { Layouts = groupLayouts; VertexLayouts = [||]; ColorFormats = [||]
+            { Layouts = groupLayouts; ExpectedCubes = noCubes; VertexLayouts = [||]; ColorFormats = [||]
               DepthFormat = Option.None; Invocations = invocations }
         charge CompileWork
         let cost = metadata (d.Label + d.EntryPoint) nodes.Length
@@ -806,7 +902,7 @@ type Connection
 
     // --- planning ---
 
-    let plan (command: Command) isLast =
+    let plan (command: Command) (isLast: bool) =
         match command with
         | Command.CreateBuffer(h, d) ->
             require (d.Usage <> BufferUsage.None && uint32 d.Usage <= 127u) "Invalid buffer usage"
@@ -838,6 +934,7 @@ type Connection
 
         | Command.CreateTexture(h, d) ->
             let bytes = checkTexture d
+            if d.Dimension = TextureDimension.Cube then layerWriter () |> ignore
             charge (bytes / 4UL)
             create textures h.Id (bytes + metadata d.Label 0) [||] (textureOf >> device.DestroyTexture) d (fun () ->
                 let real = device.CreateTexture d
@@ -853,11 +950,21 @@ type Connection
             if bytes > 0UL then
                 settle ()
                 emit (fun () -> device.WriteTexture(textureOf t.Node, data, pitch, w, height))
+        | Command.WriteTextureLayer(h, layer, index, offset, pitch, x, y, w, height) ->
+            let t = texture h TextureUsage.CopyDst
+            let data = grant index
+            let size = uint64 data.Length
+            require (CubeRules.validWrite t.Info layer size offset pitch x y w height) "Invalid cube texture write"
+            let writer = layerWriter ()
+            // As for WriteTexture, charge the whole grant.
+            charge (size / 4UL)
+            settle ()
+            emit (fun () -> writer.WriteTextureLayer(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
         | Command.CreateTextureView(h, source, d) -> createView h source d
         | Command.DestroyTextureView h -> destroy views h.Id
         | Command.CreateSampler(h, d) ->
             require (d.MaxAnisotropy >= 0.f && d.MaxAnisotropy <= 16.f) "Invalid sampler anisotropy"
-            create samplers h.Id (metadata "" 0) [||] (samplerOf >> device.DestroySampler) () (fun () ->
+            create samplers h.Id (metadata "" 0) [||] (samplerOf >> device.DestroySampler) (CubeRules.validSampler d) (fun () ->
                 let real = device.CreateSampler d
                 real.Id)
         | Command.DestroySampler h -> destroy samplers h.Id
@@ -1075,7 +1182,7 @@ type Connection
         batchWork <- 0UL
         fenceBudget <- FenceBudgetNs
         readback <- Option.None
-        for i in 0 .. commands.Length - 1 do plan commands.[i] (i = commands.Length - 1)
+        for i in 0 .. commands.Length - 1 do plan (commands[i]) (i = commands.Length - 1)
         require (recording.IsNone && pass.IsNone) "Batch ends with an open encoder or pass"
         require (nextGrant = grants.Length) "Unused grant"
         // Planning has applied the batch's creates and destroys to the tables, so a

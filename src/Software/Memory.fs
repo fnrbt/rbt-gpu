@@ -118,6 +118,12 @@ let image (d: TextureDescriptor) =
     require (pixels <= uint64 (Array.MaxLength / stride)) "Texture too large"
     { Width = int d.Width; Height = int d.Height; Format = d.Format; Data = Array.zeroCreate (int pixels * stride) }
 
+let cubeFaces (d: TextureDescriptor) =
+    require (CubeRules.validTexture d) "Unsupported cube texture"
+    require (uint64 d.Width * uint64 d.Height <= uint64 (Array.MaxLength / 24)) "Texture too large"
+    let face = { d with Dimension=D2; DepthOrArrayLayers=1u }
+    Array.init 6 (fun _ -> image face)
+
 let region (t:Image) (x:uint32) (y:uint32) (w:uint32) (h:uint32) =
     require (uint64 x + uint64 w <= uint64 t.Width && uint64 y + uint64 h <= uint64 t.Height) "Invalid copy extent"
 
@@ -172,9 +178,25 @@ let sample (t:Image) (s:SamplerDescriptor) (uv:Vector4) lod =
         let row j = Vector4.Lerp(fetch (int x) j,fetch (int x+1) j,u-0.5f-x)
         Vector4.Lerp(row (int y),row (int y+1),v-0.5f-y)
 
+// Nearest texel of faces ordered +X, -X, +Y, -Y, +Z, -Z. Ties for the major axis prefer Z, then Y.
+// Clamping after integer conversion keeps zero and nonfinite directions in range.
+let sampleCube (faces:Image[]) (d:Vector4) =
+    let ax,ay,az = abs d.X,abs d.Y,abs d.Z
+    let struct(index,major,s,t) =
+        if az >= ax && az >= ay then
+            if d.Z < 0f then struct(5,az,-d.X,-d.Y) else struct(4,az,d.X,-d.Y)
+        elif ay >= ax then
+            if d.Y < 0f then struct(3,ay,d.X,-d.Z) else struct(2,ay,d.X,d.Z)
+        elif d.X < 0f then struct(1,ax,d.Z,-d.Y)
+        else struct(0,ax,-d.Z,-d.Y)
+    let face = faces[index]
+    let inline texel v size = wrap ClampToEdge size (int (floor ((v/major+1f)*0.5f*float32 size)))
+    face.Read(texel s face.Width,texel t face.Height)
+
 type Resource =
     | Storage of Slice
     | Texture of Image * SamplerDescriptor option
+    | CubeMap of Image[]
     | Filter of SamplerDescriptor
 
 type Bindings = System.Collections.Generic.Dictionary<struct(int*int),Resource>

@@ -16,6 +16,8 @@ type Shader = {
     InputCount: int
     OutputCount: int
     Quad: bool
+    CubeSamples: struct(int*int)[] // (texture, sampler) bindings
+    FlatTextures: int[]
 }
 
 let private constant ty c =
@@ -208,6 +210,7 @@ let compile (k:Kernel) =
                 match i with
                 | Instr.SampleTextureLod(_,_,_,_,l) | Instr.SampleTextureLodWithSampler(_,_,_,_,_,l) -> expect l (Scalar F32)
                 | _ -> if k.Stage = Fragment then quad <- true
+            | Instr.SampleCubeWithSampler(v,t,_,_,_) -> define v t
             | Instr.TextureSize(v,t,_,l) -> define v t; offset l; require (width t <= 2 && (kind t = I32 || kind t = U32)) "Invalid texture size"
             | (Instr.LoadImage(v,_,_,c) | Instr.TexelFetch(v,_,_,c,_) | Instr.StoreImage(_,c,v)) as op ->
                 match op with
@@ -218,7 +221,24 @@ let compile (k:Kernel) =
         while scope.Count > outer do visible.Remove(scope.Pop()) |> ignore
     lower 0 (ResizeArray()) k.Body
     require (k.Stage <> Stage.Vertex || position) "Vertex shader does not write Position"
-    { Kernel=k; Code=code.ToArray(); Jump=jump.ToArray(); Types=types; Constants=constants; InputCount=ni; OutputCount=no; Quad=quad }
+    let cubes = TextureOps.cubeBindings k
+    { Kernel=k; Code=code.ToArray(); Jump=jump.ToArray(); Types=types; Constants=constants; InputCount=ni; OutputCount=no; Quad=quad
+      CubeSamples=[| for t,s in TextureOps.cubeSamples k -> struct(t,s) |]
+      FlatTextures=[| for t in k.Textures do if not (cubes.Contains t.Binding) then t.Binding |] }
+
+// Checks every texture the shader may use, whether or not an invocation reaches the access.
+let validateTextures (shader:Shader) (bindings:Bindings) =
+    for struct(t,s) in shader.CubeSamples do
+        match bindings[struct(0,t)] with
+        | CubeMap _ -> ()
+        | _ -> invalidOp "Expected cube texture"
+        match bindings[struct(0,s)] with
+        | Filter d when CubeRules.validSampler d -> ()
+        | _ -> invalidOp "Unsupported cube sampler"
+    for t in shader.FlatTextures do
+        match bindings.TryGetValue(struct(0,t)) with
+        | true,CubeMap _ -> invalidOp "Expected 2D texture"
+        | _ -> ()
 
 let validateLayout (layouts: BindGroupLayoutEntry[][]) entry (shader:Shader) =
     require (String.IsNullOrEmpty entry || entry = "main" || entry = shader.Kernel.Name) "Unknown entry point"
@@ -236,7 +256,8 @@ let validateLayout (layouts: BindGroupLayoutEntry[][]) entry (shader:Shader) =
         | Instr.StoreBuffer(b,_,_) | Instr.AtomicBuffer(_,_,_,b,_,_) -> check b (StorageBuffer false)
         | Instr.LoadImage(_,_,b,_) | Instr.StoreImage(b,_,_) -> check b StorageTexture
         | Instr.SampleTexture(_,_,b,_) | Instr.SampleTextureLod(_,_,b,_,_) -> check b CombinedImageSampler
-        | Instr.SampleTextureWithSampler(_,_,b,s,_) | Instr.SampleTextureLodWithSampler(_,_,b,s,_,_) -> check b SampledTexture; check s Sampler
+        | Instr.SampleTextureWithSampler(_,_,b,s,_) | Instr.SampleTextureLodWithSampler(_,_,b,s,_,_)
+        | Instr.SampleCubeWithSampler(_,_,b,s,_) -> check b SampledTexture; check s Sampler
         | Instr.TextureSize(_,_,b,_) | Instr.TexelFetch(_,_,b,_,_) ->
             match lookup 0 b with SampledTexture | CombinedImageSampler -> () | _ -> invalidOp "Expected sampled texture"
         | _ -> ()
