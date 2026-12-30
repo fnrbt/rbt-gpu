@@ -172,11 +172,17 @@ module Compile =
             let av = compileExpr a
             let bv = compileExpr b
             let id = bld.Fresh()
-            // Result type follows the F# static type of the operands. For
-            // arithmetic op_Addition etc. this is the same on both sides
-            // and on the result, so any of the three works.
-            let sty = scalarOf a.Type
-            bld.Emit(Instr.Bin(id, Scalar sty, op, av, bv))
+            // Bin carries its result type. Comparisons yield Bool whatever they
+            // compare; every other operator yields its left operand's type.
+            // The operand type is checked either way, so unsupported ones still fail.
+            let operandTy = scalarOf a.Type
+            let resultTy =
+                match op with
+                | BinOp.Eq | BinOp.Ne
+                | BinOp.Lt | BinOp.Le
+                | BinOp.Gt | BinOp.Ge -> Bool
+                | _ -> operandTy
+            bld.Emit(Instr.Bin(id, Scalar resultTy, op, av, bv))
             id
 
         and compileBufLoad (target: Expr) (idxExpr: Expr) : ValueId =
