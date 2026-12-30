@@ -24,6 +24,18 @@ let texcoordSlot index = index
 let colorSlot index = 8 + index
 let private fogSlot = 10
 
+/// Fixed-function fog appended to a ps_2_0 shader: the source of its factor.
+/// The fog color is c32.rgb, just past the constants a ps_2_0 shader can name.
+[<RequireQualifiedAccess>]
+type PixelFog =
+    /// Factor 0: the fog color replaces RGB.
+    | Zero
+    /// COLOR1.w
+    | SpecularAlpha
+    /// FOG0.x, already clamped per vertex.
+    | VertexFog
+
+let private fogColorOffset = 16*32
 let private positionSlot = -1
 let private depthSlot = -2
 let private float4 = Vec(F32,4)
@@ -50,7 +62,7 @@ let private join (a:Set<int> option) (b:Set<int> option) =
     | Some x,Some y -> Some (Set.intersect x y)
     | None,x | x,None -> x
 
-let private lower (bytes:byte[]) : Kernel =
+let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
     check (not (isNull bytes) && bytes.Length >= 8 && bytes.Length%4 = 0) "truncated or misaligned shader"
     let pixel,major =
         match word bytes 0 with
@@ -60,6 +72,7 @@ let private lower (bytes:byte[]) : Kernel =
         | 0xffff0300u -> true,3
         | _ -> reject "expected vs_2_0, ps_2_0, vs_3_0 or ps_3_0"
     let sm3 = (major = 3)
+    check (fog.IsNone || (pixel && not sm3)) "pixel fog requires ps_2_0"
     let cursor = Cursor(bytes,pixel,major)
     let e = Emitter()
     let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
@@ -621,6 +634,9 @@ let private lower (bytes:byte[]) : Kernel =
     | ValueNone -> ()
     if pixel then check (outputs.Count > 0) "pixel shader writes no output"
     else check (outputs.ContainsKey positionSlot) "missing vertex position"
+    if fog.IsSome then
+        let count = if outputs.ContainsKey depthSlot then 2 else 1
+        check (outputs.ContainsKey 0 && outputs.Count = count) "pixel fog requires oC0 as the only color output"
     let ordered =
         [for KeyValue(slot,struct(file,index,required)) in outputs -> struct(slot,required,file,index)]
         |> List.sortBy (fun (struct(slot,_,_,_)) -> slot)
@@ -638,7 +654,29 @@ let private lower (bytes:byte[]) : Kernel =
             else e.Float(if i = 3 then 1f else 0f)
         if slot = depthSlot then e.Add(Instr.StoreBuiltin(Builtin.FragDepth,(channel 0).Id))
         else
-            let v = e.Compose [for i in 0..3 -> channel i]
+            let color = [for i in 0..3 -> channel i]
+            let color =
+                match fog with
+                | ValueNone -> color
+                | ValueSome kind ->
+                    // Load the varying anew instead of going through registers, where
+                    // the shader may have declared only other components of it.
+                    let varying slot lane =
+                        if inputSlots.Add slot then inputs.Add { Index=slot; Ty=float4; Name=varyingName slot }
+                        let v = e.Value(F32,fun v -> Instr.LoadInput(v,float4,slot))
+                        ValueSome(e.Extract(v.Id,lane))
+                    let factor =
+                        match kind with
+                        | PixelFog.Zero -> ValueNone
+                        | PixelFog.SpecularAlpha -> varying (colorSlot 1) 3
+                        | PixelFog.VertexFog -> varying fogSlot 0
+                    color |> List.mapi (fun i x ->
+                        if i = 3 then x else
+                        let target = load (e.Uint(uint32 (fogColorOffset + 4*i)))
+                        match factor with
+                        | ValueNone -> target
+                        | ValueSome f -> e.Add(e.Mul(e.Bin(BinOp.Sub,x,target),f),target))
+            let v = e.Compose color
             if slot = positionSlot then e.Add(Instr.StoreBuiltin(Builtin.Position,v.Id))
             else
                 results.Add { Index=slot; Ty=float4; Name=(if pixel then "COLOR" + string slot else varyingName slot) }
@@ -650,10 +688,17 @@ let private lower (bytes:byte[]) : Kernel =
       Uniforms=uniforms; Buffers=[]; Textures=List.ofSeq textures
       Body={ Instrs=List.ofSeq prologue @ e.Body }; NextId=e.NextId; SharedBytes=0 }
 
-/// Decode raw little-endian vs_2_0, ps_2_0, vs_3_0 or ps_3_0 tokens directly to
-/// IR. Unsupported or malformed instructions fail the entire translation.
-let decodeBytes (bytes:byte[]) : Result<Kernel,string> =
+let private decode fog bytes : Result<Kernel,string> =
     try
-        let kernel = lower bytes
+        let kernel = lower fog bytes
         Validate.kernel kernel |> Result.map (fun () -> kernel)
     with InvalidShader reason -> Error ("D3D9: " + reason)
+
+/// Decode raw little-endian vs_2_0, ps_2_0, vs_3_0 or ps_3_0 tokens directly to
+/// IR. Unsupported or malformed instructions fail the entire translation.
+let decodeBytes (bytes:byte[]) : Result<Kernel,string> = decode ValueNone bytes
+
+/// Decode a ps_2_0 shader whose only color output is oC0, and blend its RGB with
+/// the fog color in c32 after texkill. Alpha and depth are unchanged. The bound
+/// constant file must extend through c32.
+let decodeWithFog (source:PixelFog) (bytes:byte[]) : Result<Kernel,string> = decode (ValueSome source) bytes

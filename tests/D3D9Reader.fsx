@@ -67,12 +67,14 @@ let vs body = program vs30 (dcl 0u (full input 0)::dcl 0u (full output 0)::body)
 
 let corpus = ResizeArray<byte[]>()
 /// Continue only with what survives the canonical IR encoding.
-let load bytes =
-    corpus.Add bytes
-    let encoded = decodeBytes bytes |> ok |> Gpu.IrBinary.encode
+let roundTrip (kernel:Kernel) =
+    let encoded = Gpu.IrBinary.encode kernel
     let kernel = Gpu.IrBinary.decode encoded |> ok
     equal "IR round trip" encoded (Gpu.IrBinary.encode kernel)
     kernel
+let load bytes =
+    corpus.Add bytes
+    decodeBytes bytes |> ok |> roundTrip
 let row i = Vector4(float32 i,float32 i+0.25f,float32 i+0.5f,float32 i+0.75f)
 let internal execute bytes (value:Vector4) =
     let kernel = load bytes
@@ -948,6 +950,78 @@ let testFog () =
             // Blue is halfway between two codes in all four pixels, so its rounding
             // depends on the exact vertex color normalization.
             equal (sprintf "%s at %g" what t) (sprintf "%08x" reference) (sprintf "%08x" (quantized l.Outputs[0]))
+
+    // --- fog appended to ps_2_0, with its color in c32.rgb ---
+    let ps2 body = program ps20 (dcl 0u (full input 0)::body)
+    // The application's shader: color0 * c3.
+    let measured =
+        toBytes [0xffff0200u;0x0200001fu;0x80000000u;0x900f0000u;0x03000005u;0x800f0000u;0x90e40000u;0xa0e40003u
+                 0x02000001u;0x800f0800u;0x80e40000u;0x0000ffffu]
+    /// Compile once; each call then updates some constants in place and runs with the given
+    /// color0. Everything else, including c32.w, stays NaN. Other inputs come from the vertex shader.
+    let fogged what source slots bytes =
+        let kernel = decodeWithFog source bytes |> ok |> roundTrip
+        equal (what + ": input slots") slots (kernel.Inputs |> List.map (fun d -> d.Index) |> List.sort)
+        equal (what + ": constants") [0,153] [for u in kernel.Uniforms -> u.Set,u.Binding]
+        equal (what + ": outputs") [0] [for o in kernel.Outputs -> o.Index]
+        let shader = Shader.compile kernel
+        let data = Array.replicate (33*4) nanf |> Array.collect BitConverter.GetBytes
+        let bindings = Bindings()
+        bindings[struct(0,153)] <- Storage { Bytes=data; Start=0; Size=data.Length }
+        fun (constants:(int*Vector4) list) (color0:Vector4) (expected:uint32) ->
+            for index,x in constants do
+                for i in 0..(if index = 32 then 2 else 3) do write32 data (16*index+4*i) (bits (x[i]))
+            let l = Lane shader
+            for d in kernel.Inputs do l.Inputs[d.Index] <- if d.Index = 8 then color0 else link d
+            run shader bindings Unchecked.defaultof<Slice> [|l|]
+            equal what (sprintf "%08x" expected) (sprintf "%08x" (quantized l.Outputs[0]))
+            l.Depth
+    let purple,orange = argb 0x00880044u,argb 0x00ff8020u
+    // The first Zero and VertexFog colors were measured with Wine 9. The factors are 0,
+    // 0x4d/255 (COLOR1.w) and 0.75 (FOG0.x); alpha is only ever scaled by c3.
+    for source,slots,expected in
+        [PixelFog.Zero,[8],[0xc0880044u;0x60880044u;0x60ff8020u;0x80ff8020u]
+         PixelFog.SpecularAlpha,[8;9],[0xc0722773u;0x60721340u;0x60c56d27u;0x80ffa663u]
+         PixelFog.VertexFog,[8;10],[0xc05260b9u;0x6052303bu;0x60705032u;0x80ffdfc7u]] do
+        let draw = fogged (sprintf "ps_2_0 %A" source) source slots measured
+        let steps =
+            [[3,Vector4.One;32,purple],diffuse;[3,Vector4(1f,0.5f,0.25f,0.5f)],diffuse
+             [32,orange],diffuse;[3,Vector4.One],vertexColor 0x80ffffffu]
+        for (constants,color0),reference in List.zip steps expected do draw constants color0 reference |> ignore
+    // Fog reads COLOR1.w through the same varying, whether or not the shader declares it.
+    let specularRgb mask = ps2 [dcl 0u (dst input 1 mask);mov r0 v0;mov (dst temp 0 "xyz") (all input 1);finish]
+    for mask in ["xyz";"xyzw"] do
+        fogged ("ps_2_0 v1." + mask) PixelFog.SpecularAlpha [8;9] (specularRgb mask) [32,purple] diffuse 0xc0641049u |> ignore
+    // c31 is still the shader's own, and depth is not fogged.
+    let depthOut = mov (dst 9u 0 "x") (src input 0 "xxxx")
+    fogged "ps_2_0 c31 and oDepth" PixelFog.VertexFog [8;10] (ps2 [mov r0 (all constant 31);depthOut;finish])
+        [31,argb 0xc04080e0u;32,purple] diffuse 0xc05260b9u
+    |> equal "ps_2_0 oDepth" diffuse.X
+
+    let rejectFog what bytes =
+        for source in [PixelFog.Zero;PixelFog.SpecularAlpha;PixelFog.VertexFog] do
+            match (try decodeWithFog source bytes with e -> failwithf "%s escaped decodeWithFog: %O" what e) with
+            | Error _ -> ()
+            | Ok k -> failwithf "%s, %A: expected rejection; got %s" what source (Print.kernel k)
+    // Valid shaders which only fog rules out.
+    for what,bytes in
+        ["fog without oC0",ps2 [depthOut];"fog on oC1",ps2 [mov (full colorOut 1) v0]
+         "fog with MRT",ps2 [mov color v0;mov (full colorOut 1) v0]
+         "fog in ps_3_0",ps [mov color v0];"fog in vs_2_0",vs2 [] [fogX];"fog in vs_3_0",vs [mov (full output 0) v0]] do
+        load bytes |> ignore
+        rejectFog what bytes
+    // Appending fog must not make anything else valid.
+    for what,body in
+        ["v1.w outside its declaration",[dcl 0u (dst input 1 "xyz");mov color (all input 1)]
+         "undeclared v1",[mov color (all input 1)]
+         "c32 as a source",[mov color (all constant 32)]
+         "def c32",[def 32 [1f;1f;1f;1f];mov color v0]
+         "oC0.w only",[mov (dst colorOut 0 "w") v0];"oC0.xyw",[mov (dst colorOut 0 "xyw") v0]
+         "unwritten RGB",[mov (dst temp 0 "w") v0;finish]] do
+        reject what (ps2 body)
+        rejectFog what (ps2 body)
+    for n in 0..measured.Length-1 do rejectFog (sprintf "fog, truncated to %d" n) (Array.take n measured)
+    rejectFog "fog, trailing token" (Array.append measured (toBytes [0u]))
 
     // --- rejections ---
     for mask in ["y";"w";"xy";"yz"] do reject ("oFog." + mask) (vs2 [] [fogTo mask])
