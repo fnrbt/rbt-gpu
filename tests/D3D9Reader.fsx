@@ -1222,7 +1222,7 @@ let testTableFog () =
     let device = SoftwareDevice.create() |> ok
     try
         // One pipeline per call; the returned function only updates buffers.
-        let pipeline source (vertexKernel:Kernel) =
+        let pipelineWith (fogColor:float32 list) source (vertexKernel:Kernel) =
             let kernel = decodeWithFog source pixel2 |> ok |> roundTrip
             equal (sprintf "%A: input slots" source) [8;11] (kernel.Inputs |> List.map (fun d -> d.Index) |> List.sort)
             equal (sprintf "%A: constants" source) [0,153] [for u in kernel.Uniforms -> u.Set,u.Binding]
@@ -1231,8 +1231,9 @@ let testTableFog () =
                     (vertexKernel.Outputs |> List.exists (fun o -> (o.Index,o.Name,o.Ty) = (d.Index,d.Name,d.Ty)))
             let draw = FogTarget.create device vertexKernel kernel
             fun what left right parameters expected ->
-                draw left right [31,[0.875f];32,[136f/255f;0f;68f/255f];33,parameters]
+                draw left right [31,[0.875f];32,fogColor;33,parameters]
                 |> equal (sprintf "%A: %s" source what) expected
+        let pipeline source vertexKernel = pipelineWith [136f/255f;0f;68f/255f] source vertexKernel
         let near,far = (0f,1f),(1f,1f) // (z,w), so that the fog depth is s
         // Measured with Wine 9, including equal endpoints 0, 0.25, 0.5 and 1, Exp densities 0
         // and -1, and Exp2 density -1. Exp2 density 0, which leaves the color alone, was not.
@@ -1253,6 +1254,28 @@ let testTableFog () =
             let draw = pipeline source vertex2
             for density,expected in cases do
                 draw (sprintf "density %g" density) near far [nanf;nanf;density] expected
+
+        // Unlit XYZ vertices: the fog depth is |eye z|, or with range fog the length of eye.xyz,
+        // taken per vertex and then interpolated. Clip position is still v0. Measured with Wine 9.
+        let eyeVertex offset range =
+            let r0x,r0y = src temp 0 "xxxx",src temp 0 "yyyy"
+            let distance =
+                if range then
+                    [op 8 [dst temp 0 "x";r0s;r0s];op 7 [dst temp 0 "y";r0x] // dp3, rsq
+                     op 5 [o11 "x";r0x;r0y]]
+                else [op 35 [o11 "x";src temp 0 "zzzz"]] // abs
+            decodeVertex
+                (vs3 [colorIn;dcl 10u (full output 1);fogDcl;def 0 [0.375f;0.5f;1f;7f];def 1 [0f;0f;offset;0f]]
+                    ([mov (full output 1) (all input 1);op 5 [r0;v0;c0];add r0 r0s (all constant 1)] @ distance))
+        for source,offset,range,parameters,expected in
+            [PixelFog.Linear,0f,true,[0f;1f],["c0722771";"c07c155b";"c0860445";"c0880040"]
+             PixelFog.Exp,0f,true,[nanf;nanf;1f],["c0644090";"c0693886";"c06d307d";"c0702a75"]
+             PixelFog.Exp2,0f,true,[nanf;nanf;2f],["c07e1357";"c084084a";"c0860344";"c0870141"]
+             // Eye z crosses zero, from -0.5 to 0.5: both edges are equally far away.
+             PixelFog.Linear,-0.5f,false,[0f;1f],List.replicate 4 "c0644090"
+             PixelFog.Linear,-0.5f,true,[0f;1f],List.replicate 4 "c07a1a60"] do
+            let draw = pipelineWith [136f/255f;0f;64f/255f] source (eyeVertex offset range)
+            draw (sprintf "eye z offset %g, range %b" offset range) near far parameters expected
     finally device.Dispose()
 
 let testMalformed () =
