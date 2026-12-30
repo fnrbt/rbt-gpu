@@ -849,7 +849,6 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
     | Error e -> Error ("ir validation: " + e)
     | Ok () ->
     try
-        let k = Lower.matrixProducts k
         let decls = List<string>()
         let body = List<string>()
         let mutable instrNo = 0
@@ -1611,7 +1610,17 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
             | Instr.Break -> emit "BRK"
             | Instr.Continue -> emit "CONT"
             | Instr.Return -> emit "RET"
-            | Instr.MatrixTimesVector _ -> invalidOp "Virgl.TGSI: matrix product was not lowered"
+            | Instr.MatrixTimesVector(v, t, columnIds, weightsId) ->
+                let columns = [| for c in columnIds -> fst (getVal c) |]
+                let wr, _ = getVal weightsId
+                let dst = allocTemp ()
+                let row = allocTemp ()
+                let dp = match columns.Length with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
+                for r in 0 .. tyWidth t - 1 do
+                    for c in 0 .. columns.Length - 1 do
+                        emit ("MOV " + row + "." + (compChar c) + ", " + columns.[c] + "." + (splat r))
+                    emit (dp + " " + dst + "." + (compChar r) + ", " + row + ", " + wr)
+                setVal v dst t
 
         emitBlock k.Body
         emit "END"
