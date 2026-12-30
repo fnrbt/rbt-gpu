@@ -22,6 +22,7 @@ let vertexSamplerBinding sampler = 154 + sampler
 // the v# number and pixel shader outputs the oC# number instead.
 let texcoordSlot index = index
 let colorSlot index = 8 + index
+let private fogSlot = 10
 
 let private positionSlot = -1
 let private depthSlot = -2
@@ -37,7 +38,10 @@ let private varyingSlot usage index =
     | 10 when index < 2 -> colorSlot index
     | _ -> reject "unsupported varying semantic (expected TEXCOORD0-7 or COLOR0-1)"
 
-let private varyingName slot = if slot < 8 then "TEXCOORD" + string slot else "COLOR" + string (slot-8)
+let private varyingName slot =
+    if slot = fogSlot then "FOG0"
+    elif slot < 8 then "TEXCOORD" + string slot
+    else "COLOR" + string (slot-8)
 
 // None means the edge is unreachable. A register component is readable after a
 // join only if every edge that can reach it has written the component.
@@ -189,12 +193,20 @@ let private lower (bytes:byte[]) : Kernel =
 
     // --- destinations ---
     let dest () : Dest =
-        let d = cursor.Dest()
+        let d : Dest =
+            let d : Dest = cursor.Dest()
+            if d.File = Reg.RastOut && d.Index = 1 then
+                // oFog is scalar, encoded with either an x or a full mask. Both
+                // write x only, so never evaluate (or read) the other lanes.
+                check (d.Mask = 1 || d.Mask = 15) "oFog requires an x-only or full write mask"
+                { d with Mask=1 }
+            else d
         let implicit slot required = outputs.TryAdd(slot,struct(d.File,d.Index,required)) |> ignore
         match d.File with
         | Reg.Temp | Reg.Address -> ()
         | Reg.RastOut when d.Index = 0 -> implicit positionSlot 15
-        | Reg.RastOut -> reject "oFog and oPts are not supported"
+        | Reg.RastOut when d.Index = 1 -> implicit fogSlot 1
+        | Reg.RastOut -> reject "oPts is not supported"
         | Reg.AttrOut -> implicit (colorSlot d.Index) 0
         | Reg.TexOut when not sm3 -> implicit (texcoordSlot d.Index) 0
         | Reg.TexOut -> check (d.Mask &&& outputMasks[d.Index] = d.Mask) "undeclared output component"
@@ -240,7 +252,10 @@ let private lower (bytes:byte[]) : Kernel =
                 check (vertexSemantics.Add(struct(usage,index))) "duplicate vertex input semantic"
                 declareInput d d.Index (usageNames[usage] + string index)
             | Reg.Input when sm3 ->
-                let slot = varyingSlot usage index
+                // Only pixel inputs can name FOG0; vs_2_0 writes it through oFog.
+                let fog = (usage = 11 && index = 0)
+                check (not fog || d.Mask = 1) "fog input requires an x-only mask"
+                let slot = if fog then fogSlot else varyingSlot usage index
                 declareInput d slot (varyingName slot)
             | Reg.Input | Reg.Texture ->
                 plain()
@@ -617,7 +632,9 @@ let private lower (bytes:byte[]) : Kernel =
         let channel i =
             if required &&& (1 <<< i) <> 0 || (required = 0 && written.Contains(struct(file,index,i))) then
                 let x = get file index i
-                if file = Reg.AttrOut then e.Saturate x else x // vs_2_0 colors are clamped
+                // vs_2_0 colors and fog are clamped per vertex, before interpolation.
+                // Clamping in the pixel shader instead would change the gradient.
+                if file = Reg.AttrOut || slot = fogSlot && not pixel then e.Saturate x else x
             else e.Float(if i = 3 then 1f else 0f)
         if slot = depthSlot then e.Add(Instr.StoreBuiltin(Builtin.FragDepth,(channel 0).Id))
         else

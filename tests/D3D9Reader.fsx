@@ -868,6 +868,106 @@ let testPacked () =
     rejectFor "duplicate input register" "ps_2_0 split input"
         (program ps20 [dcl 0u (dst address 0 "xy");dcl 0u (dst address 0 "zw");mov color (all address 0)])
 
+/// vs_2_0 oFog linked to ps_3_0 dcl_fog0 v2.x. The final colors were measured with Wine 9.
+let testFog () =
+    let col index = 10u ||| (uint32 (index:int) <<< 16)
+    let attrOut,b0 = 5u,all 14u 0
+    let fogTo mask = mov (dst rastOut 1 mask) (src constant 5 "xxxx")
+    // Literal tokens from the measured shaders: mov oFog.x, c5.x and dcl_fog0 v2.x.
+    let fogX = [0x02000001u;0xc0010001u;0xa0000005u]
+    let fogDcl = [0x0200001fu;0x8000000bu;0x90010002u]
+    let def5 = def 5 [0.75f;0.75f;0.75f;0.75f]
+    let vs2 definitions body =
+        program vs20
+            ([dcl 0u (full input 0);dcl (col 0) (full input 1);dcl (col 1) (full input 2);dcl 5u (full input 3);def5]
+             @ definitions @
+             [mov (full rastOut 0) v0;mov (dst output 0 "xy") (all input 3)
+              mov (full attrOut 0) (all input 1);mov (full attrOut 1) (all input 2)] @ body)
+    let ps3 fog body =
+        let r1,r1s,rgb = full temp 1,all temp 1,dst temp 1 "xyz"
+        program ps30
+            ([dcl (col 0) (full input 0);dcl (col 1) (full input 1)] @ fog @ [mov r1 v0] @ body @
+             [op 3 [rgb;r1s;c0];op 4 [rgb;r1s;src input 2 "xxxx";c0];mov color r1s])
+    let argb (x:uint32) =
+        let channel shift = float32 ((x >>> shift) &&& 255u)/255f
+        Vector4(channel 16,channel 8,channel 0,channel 24)
+    // Vertex colors are Unorm8x4 attributes: multiply by the rounded reciprocal, as Raster.fs does.
+    let vertexColor (x:uint32) =
+        let channel shift = float32 ((x >>> shift) &&& 255u)
+        Vector4(channel 16,channel 8,channel 0,channel 24)*unorm8Scale
+    let quantized (x:Vector4) =
+        let channel (value:float32) shift = uint32 (MathF.Round(255f*Math.Clamp(value,0f,1f))) <<< shift // ties to even
+        channel x.W 24 ||| channel x.X 16 ||| channel x.Y 8 ||| channel x.Z 0
+    let invoke bytes (c0:Vector4) (feed:InputDecl -> Vector4) =
+        let kernel = load bytes
+        let shader = Shader.compile kernel
+        let data = [|for i in 0..3 -> c0[i]|] |> Array.collect BitConverter.GetBytes
+        let bindings = Bindings()
+        bindings[struct(0,153)] <- Storage { Bytes=data; Start=0; Size=data.Length }
+        let l = Lane shader
+        for d in kernel.Inputs do l.Inputs[d.Index] <- feed d
+        run shader bindings Unchecked.defaultof<Slice> [|l|]
+        kernel,l
+
+    let position,uv = Vector4(0.25f,-0.5f,0.125f,1f),Vector4(0.375f,0.625f,0f,1f)
+    let diffuse,specular = vertexColor 0xc04080e0u,vertexColor 0x4d123456u
+    /// Check all outputs for v3 = uv. The result feeds each pixel input from the
+    /// vertex output with the same slot, name and type.
+    let vertexOutputs what (uv:Vector4) fog body =
+        let attributes = [|position;diffuse;specular;uv|]
+        let varyings = [0,"TEXCOORD0",uv;8,"COLOR0",diffuse;9,"COLOR1",specular]
+        let fog = fog |> List.map (fun x -> 10,"FOG0",Vector4(x,0f,0f,1f))
+        let kernel,l = invoke (vs2 [] body) Vector4.Zero (fun d -> attributes[d.Index])
+        equal (what + ": position") position l.Position
+        equal what [for slot,name,value in varyings @ fog -> slot,name,Vec(F32,4),value]
+            [for o in kernel.Outputs -> o.Index,o.Name,o.Ty,l.Outputs[o.Index]]
+        let link (d:InputDecl) =
+            match kernel.Outputs |> List.tryFind (fun o -> (o.Index,o.Name,o.Ty) = (d.Index,d.Name,d.Ty)) with
+            | Some o -> l.Outputs[o.Index]
+            | None -> failwithf "unlinked pixel input %A" d
+        link
+    vertexOutputs "no oFog write" uv [] [] |> ignore
+    let link = vertexOutputs "oFog.x" uv [0.75f] [fogX]
+    // A full mask is still scalar: r0.yzw are never written, so must not be read.
+    vertexOutputs "oFog from r0.x" uv [0.75f] [mov (dst temp 0 "x") (src constant 5 "xxxx");mov (full rastOut 1) r0s] |> ignore
+    // The sum exceeds 1 in blue, so clamping it before the fog would show.
+    for what,body,expected in ["fog",[],0xc05260b9u;"fog after specular",[add (dst temp 1 "xyz") (all temp 1) (all input 1)],0xc06087fau] do
+        let kernel,l = invoke (ps3 [fogDcl] body) (argb 0x00880044u) link
+        equal (what + ": input slots") [8;9;10] (kernel.Inputs |> List.map (fun d -> d.Index))
+        equal what (sprintf "%08x" expected) (sprintf "%08x" (quantized l.Outputs[0]))
+
+    // Wine 9 gradient over four pixels, with v3.x from -0.5 to 1.5: oFog is
+    // clamped to 0 and 1 per vertex, before interpolation.
+    for mask,token in ["x",0xc0010001u;"xyzw",0xc00f0001u] do
+        let what = "oFog." + mask + " gradient"
+        let write = [0x02000001u;token;0x90000003u] // mov oFog.mask, v3.x
+        let endpoint x fog = vertexOutputs (sprintf "%s: v3.x = %g" what x) (Vector4(x,0.625f,0f,1f)) [fog] [write]
+        let first,last = endpoint -0.5f 0f,endpoint 1.5f 1f
+        for t,reference in [0.125f,0xc07f1058u;0.375f,0xc06d307fu;0.625f,0xc05b50a6u;0.875f,0xc04970cdu] do
+            let _,l = invoke (ps3 [fogDcl] []) (argb 0x00880044u) (fun d -> Vector4.Lerp(first d,last d,t))
+            // Blue is halfway between two codes in all four pixels, so its rounding
+            // depends on the exact vertex color normalization.
+            equal (sprintf "%s at %g" what t) (sprintf "%08x" reference) (sprintf "%08x" (quantized l.Outputs[0]))
+
+    // --- rejections ---
+    for mask in ["y";"w";"xy";"yz"] do reject ("oFog." + mask) (vs2 [] [fogTo mask])
+    reject "oFog.x, then oFog.y" (vs2 [] [fogX;fogTo "y"])
+    reject "oPts" (vs2 [] [mov (dst rastOut 2 "x") (src constant 5 "xxxx")])
+    reject "read of oFog" (vs2 [] [fogX;mov r0 (src rastOut 1 "xxxx")])
+    let branch body = vs2 [op 47 [full 14u 0;1u]] (ifp b0::body @ [endif])
+    load (branch [fogX;elseOp;fogX]) |> ignore
+    reject "oFog written by one branch" (branch [fogX])
+    reject "oFog in vs_3_0" (vs [def5;mov (full output 0) v0;fogX])
+    reject "FOG output in vs_3_0" (vs [dcl 11u (dst output 4 "x");mov (full output 0) v0;mov (dst output 4 "x") v0])
+    reject "oFog in ps_3_0" (ps [def5;fogX;mov color v0])
+    reject "oFog in ps_2_0" (program ps20 [dcl 0u (full address 0);def5;fogX;mov color (all address 0)])
+    reject "FOG1" (ps3 [dcl (11u ||| 0x10000u) (dst input 2 "x")] [])
+    reject "FOG0 twice" (ps3 [fogDcl;dcl 11u (dst input 3 "x")] [])
+    for mask in ["y";"xy";"xyzw"] do reject ("dcl_fog0 v2." + mask) (ps3 [dcl 11u (dst input 2 mask)] [])
+    let readFog swizzle = program ps30 [fogDcl;mov color (src input 2 swizzle)]
+    load (readFog "xxxx") |> ignore
+    reject "undeclared fog lane" (readFog "xxxy")
+
 let testMalformed () =
     let good = program ps30 [dclV0;def 0 [1f;2f;3f;4f];add r0 v0 c0;finish]
     equal "baseline" (p+Vector4(1f,2f,3f,4f)) (pixel good p)
@@ -951,9 +1051,10 @@ testRelative()
 testVertexTexture()
 testLod()
 testPacked()
+testFog()
 testMalformed()
 testDamage()
-printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants, packed varyings and malformed streams passed"
+printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants, packed varyings, fog and malformed streams passed"
 let device = SoftwareDevice.create() |> ok
 try D3D9Draw.run Gpu.D3D9Reader.decodeBytes device
 finally device.Dispose()
