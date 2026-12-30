@@ -998,6 +998,44 @@ let testFog () =
         [31,argb 0xc04080e0u;32,purple] diffuse 0xc05260b9u
     |> equal "ps_2_0 oDepth" diffuse.X
 
+    // Two targets: oC0 = v0*c3 is fogged in rgb only, while oC1 = c31 passes through.
+    // Every value is dyadic, so the raw float results are exact, and none is clamped.
+    let mrt = [op 5 [r0;v0;all constant 3];finish;mov (full colorOut 1) (all constant 31)]
+    for source,slots,fogged0 in
+        [PixelFog.Zero,[8],[Vector4(0.5f,0f,0.25f,0.25f);Vector4(0.5f,0f,0.25f,0.375f)]
+         PixelFog.SpecularAlpha,[8;9],[Vector4(-0.25f,0.75f,0.8125f,0.25f);Vector4(1f,1.5f,2.6875f,0.375f)]
+         PixelFog.VertexFog,[8;10],[Vector4(-1.75f,2.25f,1.9375f,0.25f);Vector4(2f,4.5f,7.5625f,0.375f)]] do
+        for depth in [[];[mov (dst 9u 0 "x") (src input 0 "wwww")]] do
+            let what = sprintf "ps_2_0 MRT %A%s" source (if depth.IsEmpty then "" else " and oDepth")
+            let kernel = decodeWithFog source (ps2 (mrt @ depth)) |> ok |> roundTrip
+            equal (what + ": input slots") slots (kernel.Inputs |> List.map (fun d -> d.Index) |> List.sort)
+            equal (what + ": outputs") [0;1] [for o in kernel.Outputs -> o.Index]
+            let shader = Shader.compile kernel
+            // Unused constants and c32.w stay NaN.
+            let data = Array.replicate (33*4) nanf |> Array.collect BitConverter.GetBytes
+            let write index (values:float32 list) = values |> List.iteri (fun i x -> write32 data (16*index+4*i) (bits x))
+            write 3 [-5f;3f;10f;0.5f]
+            write 32 [0.5f;0f;0.25f]
+            let bindings = Bindings()
+            bindings[struct(0,153)] <- Storage { Bytes=data; Start=0; Size=data.Length }
+            // Before fog, oC0 is (-2.5,3,2.5,0.25), then (2.5,6,10,0.375).
+            let draws =
+                [Vector4(0.5f,1f,0.25f,0.5f),[-3f;0.125f;6f;-2f]
+                 Vector4(-0.5f,2f,1f,0.75f),[7f;-0.5f;-4f;3f]]
+            for (color0,c31),expected in List.zip draws fogged0 do
+                write 31 c31
+                let l = Lane shader
+                for d in kernel.Inputs do
+                    l.Inputs[d.Index] <-
+                        match d.Index with
+                        | 8 -> color0
+                        | 9 -> Vector4(9f,9f,9f,0.25f)
+                        | _ -> Vector4(0.75f,9f,9f,9f)
+                run shader bindings Unchecked.defaultof<Slice> [|l|]
+                equal (what + ": oC0") expected l.Outputs[0]
+                equal (what + ": oC1") (Vector4(c31[0],c31[1],c31[2],c31[3])) l.Outputs[1]
+                if not depth.IsEmpty then equal (what + ": depth") color0.W l.Depth
+
     let rejectFog what bytes =
         for source in [PixelFog.Zero;PixelFog.SpecularAlpha;PixelFog.VertexFog] do
             match (try decodeWithFog source bytes with e -> failwithf "%s escaped decodeWithFog: %O" what e) with
@@ -1006,7 +1044,8 @@ let testFog () =
     // Valid shaders which only fog rules out.
     for what,bytes in
         ["fog without oC0",ps2 [depthOut];"fog on oC1",ps2 [mov (full colorOut 1) v0]
-         "fog with MRT",ps2 [mov color v0;mov (full colorOut 1) v0]
+         "fog on oC0 and oC2",ps2 [mov color v0;mov (full colorOut 2) v0]
+         "fog on oC0, oC1 and oC2",ps2 [mov color v0;mov (full colorOut 1) v0;mov (full colorOut 2) v0]
          "fog in ps_3_0",ps [mov color v0];"fog in vs_2_0",vs2 [] [fogX];"fog in vs_3_0",vs [mov (full output 0) v0]] do
         load bytes |> ignore
         rejectFog what bytes
@@ -1017,6 +1056,7 @@ let testFog () =
          "c32 as a source",[mov color (all constant 32)]
          "def c32",[def 32 [1f;1f;1f;1f];mov color v0]
          "oC0.w only",[mov (dst colorOut 0 "w") v0];"oC0.xyw",[mov (dst colorOut 0 "xyw") v0]
+         "oC1.xyz beside oC0",[mov color v0;mov (dst colorOut 1 "xyz") v0]
          "unwritten RGB",[mov (dst temp 0 "w") v0;finish]] do
         reject what (ps2 body)
         rejectFog what (ps2 body)

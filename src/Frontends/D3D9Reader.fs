@@ -28,7 +28,7 @@ let private fogSlot = 10
 /// The fog color is c32.rgb, just past the constants a ps_2_0 shader can name.
 [<RequireQualifiedAccess>]
 type PixelFog =
-    /// Factor 0: the fog color replaces RGB.
+    /// Factor 0: the fog color replaces oC0.rgb.
     | Zero
     /// COLOR1.w
     | SpecularAlpha
@@ -635,8 +635,9 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
     if pixel then check (outputs.Count > 0) "pixel shader writes no output"
     else check (outputs.ContainsKey positionSlot) "missing vertex position"
     if fog.IsSome then
-        let count = if outputs.ContainsKey depthSlot then 2 else 1
-        check (outputs.ContainsKey 0 && outputs.Count = count) "pixel fog requires oC0 as the only color output"
+        let optional slot = if outputs.ContainsKey slot then 1 else 0
+        check (outputs.ContainsKey 0 && outputs.Count = 1 + optional 1 + optional depthSlot)
+            "pixel fog requires oC0, optionally with oC1, as the only color outputs"
     let ordered =
         [for KeyValue(slot,struct(file,index,required)) in outputs -> struct(slot,required,file,index)]
         |> List.sortBy (fun (struct(slot,_,_,_)) -> slot)
@@ -657,8 +658,8 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
             let color = [for i in 0..3 -> channel i]
             let color =
                 match fog with
-                | ValueNone -> color
-                | ValueSome kind ->
+                // Fog applies to oC0 only; oC1 keeps the shader's values.
+                | ValueSome kind when slot = 0 ->
                     // Load the varying anew instead of going through registers, where
                     // the shader may have declared only other components of it.
                     let varying slot lane =
@@ -676,6 +677,7 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
                         match factor with
                         | ValueNone -> target
                         | ValueSome f -> e.Add(e.Mul(e.Bin(BinOp.Sub,x,target),f),target))
+                | _ -> color
             let v = e.Compose color
             if slot = positionSlot then e.Add(Instr.StoreBuiltin(Builtin.Position,v.Id))
             else
@@ -698,7 +700,7 @@ let private decode fog bytes : Result<Kernel,string> =
 /// IR. Unsupported or malformed instructions fail the entire translation.
 let decodeBytes (bytes:byte[]) : Result<Kernel,string> = decode ValueNone bytes
 
-/// Decode a ps_2_0 shader whose only color output is oC0, and blend its RGB with
-/// the fog color in c32 after texkill. Alpha and depth are unchanged. The bound
-/// constant file must extend through c32.
+/// Decode a ps_2_0 shader writing oC0 and optionally oC1, and blend oC0.rgb with
+/// the fog color in c32 after texkill. oC0.a, oC1 and depth are unchanged. The
+/// bound constant file must extend through c32.
 let decodeWithFog (source:PixelFog) (bytes:byte[]) : Result<Kernel,string> = decode (ValueSome source) bytes
