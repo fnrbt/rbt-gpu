@@ -23,9 +23,13 @@ let vertexSamplerBinding sampler = 154 + sampler
 let texcoordSlot index = index
 let colorSlot index = 8 + index
 let private fogSlot = 10
+/// Raw depth (z,0,0,1) for table fog. Unlike FOG0 it is never clamped.
+let private fogDepthSlot = 11
 
 /// Fixed-function fog appended to a ps_2_0 shader: the source of its factor.
 /// The fog color is c32.rgb, just past the constants a ps_2_0 shader can name.
+/// Table fog takes z from FOGDEPTH.x (see decodeFogVertex) and its parameters
+/// from c33: x = start, y = end, z = density. All factors are saturated.
 [<RequireQualifiedAccess>]
 type PixelFog =
     /// Factor 0: the fog color replaces oC0.rgb.
@@ -34,8 +38,15 @@ type PixelFog =
     | SpecularAlpha
     /// FOG0.x, already clamped per vertex.
     | VertexFog
+    /// (end-z)/(end-start), or 0 for every z if start = end.
+    | Linear
+    /// exp(-density*z)
+    | Exp
+    /// exp(-(density*z)^2)
+    | Exp2
 
 let private fogColorOffset = 16*32
+let private fogParameterOffset = 16*33
 let private positionSlot = -1
 let private depthSlot = -2
 let private float4 = Vec(F32,4)
@@ -52,6 +63,7 @@ let private varyingSlot usage index =
 
 let private varyingName slot =
     if slot = fogSlot then "FOG0"
+    elif slot = fogDepthSlot then "FOGDEPTH"
     elif slot < 8 then "TEXCOORD" + string slot
     else "COLOR" + string (slot-8)
 
@@ -62,7 +74,7 @@ let private join (a:Set<int> option) (b:Set<int> option) =
     | Some x,Some y -> Some (Set.intersect x y)
     | None,x | x,None -> x
 
-let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
+let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     check (not (isNull bytes) && bytes.Length >= 8 && bytes.Length%4 = 0) "truncated or misaligned shader"
     let pixel,major =
         match word bytes 0 with
@@ -73,6 +85,7 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
         | _ -> reject "expected vs_2_0, ps_2_0, vs_3_0 or ps_3_0"
     let sm3 = (major = 3)
     check (fog.IsNone || (pixel && not sm3)) "pixel fog requires ps_2_0"
+    check (not (fogDepth && pixel)) "fog depth requires a vertex shader"
     let cursor = Cursor(bytes,pixel,major)
     let e = Emitter()
     let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
@@ -275,7 +288,14 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
                 let slot = if d.File = Reg.Input then colorSlot d.Index else texcoordSlot d.Index
                 declareInput d slot (varyingName slot)
             | Reg.TexOut when sm3 ->
-                let slot = if usage = 0 && index = 0 then positionSlot else varyingSlot usage index
+                let slot =
+                    if fogDepth && (usage = 11 || d.Index = 11) then
+                        // o11 is reserved, so compare both raw tokens, hints included.
+                        check (token = 0x8000000bu && word bytes (cursor.Position-4) = 0xe001000bu)
+                            "fog depth must be declared as dcl_fog0 o11.x, alone in o11"
+                        fogDepthSlot
+                    elif usage = 0 && index = 0 then positionSlot
+                    else varyingSlot usage index
                 check (slot <> positionSlot || d.Mask = 15) "position output requires four components"
                 check (outputs.TryAdd(slot,struct(d.File,d.Index,d.Mask))) "duplicate output semantic"
                 check (outputMasks[d.Index] &&& d.Mask = 0) "overlapping output declaration"
@@ -634,6 +654,7 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
     | ValueNone -> ()
     if pixel then check (outputs.Count > 0) "pixel shader writes no output"
     else check (outputs.ContainsKey positionSlot) "missing vertex position"
+    if fogDepth && sm3 then check (outputs.ContainsKey fogDepthSlot) "missing fog depth declaration"
     if fog.IsSome then
         let optional slot = if outputs.ContainsKey slot then 1 else 0
         check (outputs.ContainsKey 0 && outputs.Count = 1 + optional 1 + optional depthSlot)
@@ -665,12 +686,31 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
                     let varying slot lane =
                         if inputSlots.Add slot then inputs.Add { Index=slot; Ty=float4; Name=varyingName slot }
                         let v = e.Value(F32,fun v -> Instr.LoadInput(v,float4,slot))
-                        ValueSome(e.Extract(v.Id,lane))
+                        e.Extract(v.Id,lane)
+                    let parameter lane = load (e.Uint(uint32 (fogParameterOffset + 4*lane)))
+                    // exp(-x) = exp2(-log2(e)*x)
+                    let decay x = e.Saturate(e.Un(UnOp.Exp2,e.Mul(x,e.Float(-1.442695041f))))
+                    let opticalDepth () =
+                        let z = varying fogDepthSlot 0
+                        e.Mul(parameter 2,z)
                     let factor =
                         match kind with
                         | PixelFog.Zero -> ValueNone
-                        | PixelFog.SpecularAlpha -> varying (colorSlot 1) 3
-                        | PixelFog.VertexFog -> varying fogSlot 0
+                        | PixelFog.SpecularAlpha -> ValueSome(varying (colorSlot 1) 3)
+                        | PixelFog.VertexFog -> ValueSome(varying fogSlot 0)
+                        | PixelFog.Linear ->
+                            let z = varying fogDepthSlot 0
+                            let first,last = parameter 0,parameter 1
+                            let range,zero = e.Bin(BinOp.Sub,last,first),e.Float 0f
+                            // Select is eager, so keep zero out of the divisor as well.
+                            let flat = e.Eq(range,zero)
+                            let divisor = e.Select(flat,e.Float 1f,range)
+                            let ramp = e.Saturate(e.Bin(BinOp.Div,e.Bin(BinOp.Sub,last,z),divisor))
+                            ValueSome(e.Select(flat,zero,ramp))
+                        | PixelFog.Exp -> ValueSome(decay (opticalDepth()))
+                        | PixelFog.Exp2 ->
+                            let x = opticalDepth()
+                            ValueSome(decay (e.Mul(x,x)))
                     color |> List.mapi (fun i x ->
                         if i = 3 then x else
                         let target = load (e.Uint(uint32 (fogColorOffset + 4*i)))
@@ -683,6 +723,12 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
             else
                 results.Add { Index=slot; Ty=float4; Name=(if pixel then "COLOR" + string slot else varyingName slot) }
                 e.Add(Instr.StoreOutput(slot,v.Id))
+    // vs_2_0 has no register for the fog depth: it is oPos.z, before division by
+    // w. vs_3_0 declares it instead, and the loop above has stored it.
+    if fogDepth && not sm3 then
+        let v = e.Compose [get Reg.RastOut 0 2;e.Float 0f;e.Float 0f;e.Float 1f]
+        results.Add { Index=fogDepthSlot; Ty=float4; Name=varyingName fogDepthSlot }
+        e.Add(Instr.StoreOutput(fogDepthSlot,v.Id))
 
     let uniforms : UniformDecl list =
         if usesConstants then [{ Set=0; Binding=constantBinding; Ty=float4; Name="c" }] else []
@@ -690,17 +736,22 @@ let private lower (fog:PixelFog voption) (bytes:byte[]) : Kernel =
       Uniforms=uniforms; Buffers=[]; Textures=List.ofSeq textures
       Body={ Instrs=List.ofSeq prologue @ e.Body }; NextId=e.NextId; SharedBytes=0 }
 
-let private decode fog bytes : Result<Kernel,string> =
+let private decode fog fogDepth bytes : Result<Kernel,string> =
     try
-        let kernel = lower fog bytes
+        let kernel = lower fog fogDepth bytes
         Validate.kernel kernel |> Result.map (fun () -> kernel)
     with InvalidShader reason -> Error ("D3D9: " + reason)
 
 /// Decode raw little-endian vs_2_0, ps_2_0, vs_3_0 or ps_3_0 tokens directly to
 /// IR. Unsupported or malformed instructions fail the entire translation.
-let decodeBytes (bytes:byte[]) : Result<Kernel,string> = decode ValueNone bytes
+let decodeBytes (bytes:byte[]) : Result<Kernel,string> = decode ValueNone false bytes
 
 /// Decode a ps_2_0 shader writing oC0 and optionally oC1, and blend oC0.rgb with
 /// the fog color in c32 after texkill. oC0.a, oC1 and depth are unchanged. The
-/// bound constant file must extend through c32.
-let decodeWithFog (source:PixelFog) (bytes:byte[]) : Result<Kernel,string> = decode (ValueSome source) bytes
+/// bound constant file must extend through c32, or c33 for table fog.
+let decodeWithFog (source:PixelFog) (bytes:byte[]) : Result<Kernel,string> = decode (ValueSome source) false bytes
+
+/// Decode a vertex shader for table fog, adding the raw depth varying FOGDEPTH.
+/// It is oPos.z in vs_2_0. A vs_3_0 shader must declare dcl_fog0 o11.x, alone in
+/// o11, and write it on all paths.
+let decodeFogVertex (bytes:byte[]) : Result<Kernel,string> = decode ValueNone true bytes

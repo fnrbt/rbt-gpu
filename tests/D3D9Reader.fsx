@@ -1037,7 +1037,7 @@ let testFog () =
                 if not depth.IsEmpty then equal (what + ": depth") color0.W l.Depth
 
     let rejectFog what bytes =
-        for source in [PixelFog.Zero;PixelFog.SpecularAlpha;PixelFog.VertexFog] do
+        for source in [PixelFog.Zero;PixelFog.SpecularAlpha;PixelFog.VertexFog;PixelFog.Linear;PixelFog.Exp;PixelFog.Exp2] do
             match (try decodeWithFog source bytes with e -> failwithf "%s escaped decodeWithFog: %O" what e) with
             | Error _ -> ()
             | Ok k -> failwithf "%s, %A: expected rejection; got %s" what source (Print.kernel k)
@@ -1055,6 +1055,8 @@ let testFog () =
          "undeclared v1",[mov color (all input 1)]
          "c32 as a source",[mov color (all constant 32)]
          "def c32",[def 32 [1f;1f;1f;1f];mov color v0]
+         "c33 as a source",[mov color (all constant 33)]
+         "def c33",[def 33 [1f;1f;1f;1f];mov color v0]
          "oC0.w only",[mov (dst colorOut 0 "w") v0];"oC0.xyw",[mov (dst colorOut 0 "xyw") v0]
          "oC1.xyz beside oC0",[mov color v0;mov (dst colorOut 1 "xyz") v0]
          "unwritten RGB",[mov (dst temp 0 "w") v0;finish]] do
@@ -1081,6 +1083,177 @@ let testFog () =
     let readFog swizzle = program ps30 [fogDcl;mov color (src input 2 swizzle)]
     load (readFog "xxxx") |> ignore
     reject "undeclared fog lane" (readFog "xxxy")
+
+module FogTarget =
+    open Rbt.Gpu.Device
+
+    /// Compile one pipeline drawing a full-screen quad to 4x1 pixels, whose centers are at
+    /// s = 0.125, 0.375, 0.625 and 0.875. v1 is the Unorm8x4 color 0xc04080e0. Only pixels of
+    /// depth 0.875 are drawn; others stay white. Each call sets the clip-space (z,w) of the
+    /// left and right edges and the pixel constants, and returns the ARGB pixels.
+    let create (dev:IGpuDevice) (vertexKernel:Kernel) (pixelKernel:Kernel) =
+        let texture format usage =
+            let t = dev.CreateTexture { Label="fog"; Width=4u; Height=1u; DepthOrArrayLayers=1u; MipLevelCount=1u
+                                        Dimension=TextureDimension.D2; Format=format; Usage=usage }
+            t,dev.CreateTextureView(t,{ Format=Option.None; BaseMipLevel=0u; MipLevelCount=1u; BaseArrayLayer=0u; ArrayLayerCount=1u })
+        let buffer usage (size:int) = dev.CreateBuffer { Label="fog"; Size=uint64 size; Usage=usage ||| BufferUsage.CopyDst }
+        let target,targetView = texture RGBA8Unorm (TextureUsage.RenderAttachment ||| TextureUsage.CopySrc)
+        let _,depthView = texture Depth32Float TextureUsage.RenderAttachment
+        let constants,vertices,readback = buffer BufferUsage.Uniform (34*16),buffer BufferUsage.Vertex (6*20),buffer BufferUsage.CopyDst 16
+        let layout = dev.CreateBindGroupLayout { Label="fog"; Entries=[|{ Binding=153u; Type=UniformBuffer; Visibility=ShaderStage.Fragment }|] }
+        let group =
+            dev.CreateBindGroup { Label="fog"; Layout=layout
+                                  Entries=[|{ Binding=153u; Resource=BufferBinding(constants,0UL,uint64 (34*16)) }|] }
+        let compiled kernel = dev.CreateShaderModule { Label="fog"; Source=IrKernel kernel } |> ok
+        let pipeline =
+            dev.CreateRenderPipeline {
+                Label="fog"; VertexShader=compiled vertexKernel; FragmentShader=Some(compiled pixelKernel)
+                VertexEntryPoint="main"; FragmentEntryPoint="main"; BindGroupLayouts=[|layout|]
+                VertexBuffers=[|{ ArrayStride=20UL; StepMode=VertexStepMode.Vertex
+                                  Attributes=[|{ ShaderLocation=0u; Format=VertexFormat.Float32x4; Offset=0UL }
+                                               { ShaderLocation=1u; Format=VertexFormat.Unorm8x4; Offset=16UL }|] }|]
+                Targets=[|{ Format=RGBA8Unorm; WriteMask=ColorWriteMask.All; Blend=Option.None }|]
+                Primitive={ Topology=TriangleList; FrontFace=FrontFace.CCW; CullMode=CullMode.None }
+                DepthStencil=Some { Format=Depth32Float; DepthWriteEnabled=false; DepthCompare=CompareFunction.Equal } } |> ok
+        fun (left:float32*float32) (right:float32*float32) (rows:(int*float32 list) list) ->
+            // Everything the shader has no business reading is NaN.
+            let data = Array.replicate (34*4) nanf |> Array.collect BitConverter.GetBytes
+            for index,values in rows do values |> List.iteri (fun i x -> write32 data (16*index+4*i) (bits x))
+            dev.WriteBuffer(constants,0UL,data)
+            let corner (x:float32,y:float32) =
+                let z,w = if x < 0f then left else right
+                let position = [|x*w;y*w;z;w|] |> Array.collect BitConverter.GetBytes
+                Array.append position [|0x40uy;0x80uy;0xe0uy;0xc0uy|]
+            dev.WriteBuffer(vertices,0UL,[|-1f,-1f;1f,-1f;1f,1f;-1f,-1f;1f,1f;-1f,1f|] |> Array.collect corner)
+            let encoder = dev.CreateCommandEncoder()
+            let pass =
+                encoder.BeginRenderPass {
+                    Label="fog"
+                    ColorAttachments=[|{ View=targetView; LoadOp=LoadOp.Clear; StoreOp=StoreOp.Store; ClearValue={ R=1f; G=1f; B=1f; A=1f } }|]
+                    DepthStencilAttachment=
+                        Some { View=depthView; DepthLoadOp=LoadOp.Clear; DepthStoreOp=StoreOp.Store; DepthClearValue=0.875f
+                               StencilLoadOp=LoadOp.Load; StencilStoreOp=StoreOp.Discard; StencilClearValue=0u } }
+            pass.SetPipeline pipeline
+            pass.SetBindGroup(0u,group)
+            pass.SetVertexBuffer(0u,vertices,0UL)
+            pass.Draw(6u,1u,0u,0u)
+            pass.End()
+            encoder.CopyTextureToBuffer(target,0u,0u,4u,1u,readback,0UL,16u)
+            if not (dev.WaitFence(dev.Submit [|encoder.Finish()|],1000000000UL)) then failwith "fog: fence timeout"
+            let pixels = Array.zeroCreate<byte> 16
+            dev.ReadBuffer(readback,0UL,pixels)
+            [for i in 0..4..12 -> sprintf "%02x%02x%02x%02x" pixels[i+3] pixels[i] pixels[i+1] pixels[i+2]]
+
+/// Table fog: FOGDEPTH.x (slot 11) from decodeFogVertex, consumed by the ps_2_0 fog epilogue.
+let testTableFog () =
+    let o11 mask = dst output 11 mask
+    let fogDcl = [0x0200001fu;0x8000000bu;0xe001000bu] // dcl_fog0 o11.x
+    equal "dcl_fog0 o11.x token" fogDcl (dcl 11u (o11 "x"))
+    let position2,position3 = full rastOut 0,full output 0
+    let z,w = src input 0 "zzzz",src input 0 "wwww"
+
+    // --- vertex shaders ---
+    let decodeVertex bytes = decodeFogVertex bytes |> ok |> roundTrip
+    let check what bytes (v0:Vector4) (position:Vector4) (expected:(int*float32) list) =
+        let kernel = decodeVertex bytes
+        let shader = Shader.compile kernel
+        let l = Lane shader
+        l.Inputs[0] <- v0
+        run shader (Bindings()) Unchecked.defaultof<Slice> [|l|]
+        equal (what + ": position") position l.Position
+        equal what [for slot,x in expected -> slot,Vec(F32,4),Vector4(x,0f,0f,1f)]
+            [for o in kernel.Outputs |> List.sortBy (fun o -> o.Index) -> o.Index,o.Ty,l.Outputs[o.Index]]
+    let vs2 body = program vs20 (dcl 0u (full input 0)::body)
+    let vs3 declarations body = vs (declarations @ [mov position3 v0] @ body)
+    let writeFog = mov (o11 "x") w
+    let plain2,good3 = vs2 [mov position2 v0],vs3 [fogDcl] [writeFog]
+    equal "no FOGDEPTH by default" [] (load plain2).Outputs
+    for x in [-3f;0.125f;7.5f] do
+        // vs_2_0 takes raw clip z, here with w = 2; vs_3_0 takes o11.x, here from v0.w.
+        let a,b = Vector4(0.25f,-0.5f,x,2f),Vector4(0.25f,-0.5f,0.125f,x)
+        check (sprintf "vs_2_0 depth %g" x) plain2 a a [11,x]
+        check (sprintf "vs_3_0 depth %g" x) good3 b b [11,x]
+        check (sprintf "vs_2_0 depth %g beside oFog" x) (vs2 [mov position2 v0;mov (dst rastOut 1 "x") w]) a a [10,1f;11,x]
+    let v = Vector4(0.25f,-0.5f,0.125f,2f)
+    check "vs_2_0 final oPos.z" (vs2 [mov position2 v0;mov (dst rastOut 0 "z") w]) v (Vector4(0.25f,-0.5f,2f,2f)) [11,2f]
+
+    let rejectVertex what bytes =
+        match (try decodeFogVertex bytes with e -> failwithf "%s escaped decodeFogVertex: %O" what e) with
+        | Error _ -> ()
+        | Ok k -> failwithf "%s: expected rejection; got %s" what (Print.kernel k)
+    reject "table fog output in ordinary vs_3_0" good3
+    let x,y = src input 0 "xxxx",src input 0 "yyyy"
+    let texcoord = dcl 5u (o11 "yz")
+    for what,declarations,body in
+        ["no fog output",[],[]
+         "undeclared fog output",[],[writeFog]
+         "TEXCOORD0 in o11",[dcl 5u (o11 "x")],[writeFog]
+         "unwritten fog",[fogDcl],[]
+         "fog written by one branch",[fogDcl],[ifc 1 x y;writeFog;endif]
+         "fog written under a predicate",[fogDcl],[setp 1 p0 v0 (neg v0);when' p0s writeFog]
+         "write of o11.y",[fogDcl],[writeFog;mov (o11 "y") v0]
+         "write of o11.xy",[fogDcl],[mov (o11 "xy") v0]
+         "write of o11.xyzw",[fogDcl],[mov (o11 "xyzw") v0]
+         "FOG1",[dcl 0x1000bu (o11 "x")],[writeFog]
+         "FOG1 beside FOG0",[fogDcl;dcl 0x1000bu (dst output 10 "x")],[writeFog;mov (dst output 10 "x") w]
+         "FOG0 twice in o11",[fogDcl;fogDcl],[writeFog]
+         "FOG0 in two registers",[fogDcl;dcl 11u (dst output 10 "x")],[writeFog;mov (dst output 10 "x") w]
+         "fog packed before TEXCOORD0",[fogDcl;texcoord],[writeFog;mov (o11 "yz") v0]
+         "fog packed after TEXCOORD0",[texcoord;fogDcl],[writeFog;mov (o11 "yz") v0]] do
+        rejectVertex what (vs3 declarations body)
+    for mask in ["y";"w";"xy";"xyzw"] do
+        rejectVertex ("dcl_fog0 o11." + mask) (vs3 [dcl 11u (o11 mask)] [mov (o11 mask) v0])
+    for index in [1;10] do
+        rejectVertex (sprintf "dcl_fog0 o%d.x" index) (vs3 [dcl 11u (dst output index "x")] [mov (dst output index "x") w])
+    let pixel2 = program ps20 [dcl 0u (full input 0);mov color v0;mov (dst 9u 0 "x") (src constant 31 "xxxx")]
+    for what,bytes in ["ps_2_0",pixel2;"ps_3_0",ps [mov color v0]] do
+        load bytes |> ignore
+        rejectVertex (what + " as a fog vertex shader") bytes
+    rejectVertex "dcl_fog0 o11.x in ps_3_0" (ps [fogDcl;mov color v0])
+    rejectVertex "dcl_fog0 o11.x in vs_2_0" (vs2 [fogDcl;mov position2 v0])
+    for good in [plain2;good3] do
+        for n in 0..good.Length-1 do rejectVertex (sprintf "fog vertex, truncated to %d" n) (Array.take n good)
+
+    // --- draws; oDepth is c31.x = 0.875, whatever the fog depth ---
+    let colorIn = dcl 10u (full input 1)
+    let vertex2 = decodeVertex (vs2 [colorIn;mov position2 v0;mov (full 5u 0) (all input 1)])
+    let vertex3 =
+        decodeVertex (vs3 [colorIn;dcl 10u (full output 1);fogDcl] [mov (full output 1) (all input 1);mov (o11 "x") z])
+    let device = SoftwareDevice.create() |> ok
+    try
+        // One pipeline per call; the returned function only updates buffers.
+        let pipeline source (vertexKernel:Kernel) =
+            let kernel = decodeWithFog source pixel2 |> ok |> roundTrip
+            equal (sprintf "%A: input slots" source) [8;11] (kernel.Inputs |> List.map (fun d -> d.Index) |> List.sort)
+            equal (sprintf "%A: constants" source) [0,153] [for u in kernel.Uniforms -> u.Set,u.Binding]
+            for d in kernel.Inputs do
+                equal (sprintf "%A: %s is linked" source d.Name) true
+                    (vertexKernel.Outputs |> List.exists (fun o -> (o.Index,o.Name,o.Ty) = (d.Index,d.Name,d.Ty)))
+            let draw = FogTarget.create device vertexKernel kernel
+            fun what left right parameters expected ->
+                draw left right [31,[0.875f];32,[136f/255f;0f;68f/255f];33,parameters]
+                |> equal (sprintf "%A: %s" source what) expected
+        let near,far = (0f,1f),(1f,1f) // (z,w), so that the fog depth is s
+        // Measured with Wine 9, including equal endpoints 0, 0.25, 0.5 and 1, Exp densities 0
+        // and -1, and Exp2 density -1. Exp2 density 0, which leaves the color alone, was not.
+        let linear = ["c04080e0";"c05260b9";"c076206b";"c0880044"]
+        for vertexKernel in [vertex2;vertex3] do
+            let draw = pipeline PixelFog.Linear vertexKernel
+            draw "0.25 to 0.75" near far [0.25f;0.75f] linear
+            draw "0.75 to 0.25" near far [0.75f;0.25f] (List.rev linear)
+            for x in [0f;0.25f;0.5f;1f] do
+                draw (sprintf "equal endpoints %g" x) near far [x;x] (List.replicate 4 "c0880044")
+            // The fog depth is s/(1-s/2), while FragCoord.z is still s.
+            draw "perspective" near (2f,2f) [0f;1f] ["c04a6fcb";"c0614598";"c0810c52";"c0880044"]
+        let diffuse = List.replicate 4 "c04080e0"
+        for source,cases in
+            [PixelFog.Exp,[1f,["c04871ce";"c05758af";"c0614598";"c06a3585"];0f,diffuse;-1f,diffuse]
+             PixelFog.Exp2,[2f,["c04478d7";"c05f499d";"c0791b65";"c085064b"]
+                            0f,diffuse;-1f,["c0417ede";"c0496fcc";"c05757ae";"c0673c8d"]]] do
+            let draw = pipeline source vertex2
+            for density,expected in cases do
+                draw (sprintf "density %g" density) near far [nanf;nanf;density] expected
+    finally device.Dispose()
 
 let testMalformed () =
     let good = program ps30 [dclV0;def 0 [1f;2f;3f;4f];add r0 v0 c0;finish]
@@ -1166,9 +1339,10 @@ testVertexTexture()
 testLod()
 testPacked()
 testFog()
+testTableFog()
 testMalformed()
 testDamage()
-printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants, packed varyings, fog and malformed streams passed"
+printfn "D3D9 reader: ALU, control flow, predication, calls, relative constants, packed varyings, fog, table fog and malformed streams passed"
 let device = SoftwareDevice.create() |> ok
 try D3D9Draw.run Gpu.D3D9Reader.decodeBytes device
 finally device.Dispose()
