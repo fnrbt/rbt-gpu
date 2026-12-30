@@ -313,7 +313,8 @@ let private kernelBytes (k: Gpu.Ir.Kernel) : uint64 =
 
 /// One client's device. Owns the device and disposes it exactly once, either on
 /// Dispose or on the first failed batch. With decodeDxbc, shader modules may also
-/// be sent as DXBC; it runs on untrusted bytes while the connection is locked.
+/// be sent as DXBC, and with decodeSpirV as little-endian SPIR-V; each runs on
+/// untrusted bytes while the connection is locked.
 ///
 /// maxLiveBytes bounds the accounted bytes of all live resources and recordings,
 /// across batches and including destroyed objects that are still referenced. It
@@ -323,7 +324,8 @@ type Connection
     (
         device: IGpuDevice,
         ?decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>),
-        ?maxLiveBytes: uint64
+        ?maxLiveBytes: uint64,
+        ?decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>)
     ) =
     let liveLimit = defaultArg maxLiveBytes MaxLiveBytes
     do
@@ -331,9 +333,7 @@ type Connection
             raise (ArgumentOutOfRangeException("maxLiveBytes", "Live byte limit must be from 1 to 2147483648"))
 
     let decodeCommands (bytes: byte[]) : Result<Command array, string> =
-        match decodeDxbc with
-        | Some decoder -> Codec.decodeWithDxbc decoder bytes
-        | Option.None -> Codec.decode bytes
+        Codec.decodeWithShaders decodeDxbc decodeSpirV bytes
 
     let gate = obj ()
     let mutable closed: string = null

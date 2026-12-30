@@ -165,15 +165,21 @@ let private readPixels (device: IGpuDevice) (texture: GpuTexture) (d: TextureDes
 /// 2 GiB, which is the default. It comes from the trusted host, never the client. An
 /// invalid value raises ArgumentOutOfRangeException and leaves the device to the
 /// caller. The quota excludes frames, and the staging copy made to present pixels.
+///
+/// decodeDxbc and decodeSpirV independently opt in to shader modules sent as DXBC and
+/// little-endian SPIR-V, as for Provider.Connection.
 type Session
     (
         device: IGpuDevice,
         exportImage: (GpuTexture -> TextureDescriptor -> uint64 -> Result<uint64, string>) option,
         ?decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>),
-        ?maxLiveBytes: uint64
+        ?maxLiveBytes: uint64,
+        ?decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>)
     ) =
     let gate = obj ()
-    let connection = new Provider.Connection(device, ?decodeDxbc = decodeDxbc, ?maxLiveBytes = maxLiveBytes)
+    let connection =
+        new Provider.Connection(
+            device, ?decodeDxbc = decodeDxbc, ?maxLiveBytes = maxLiveBytes, ?decodeSpirV = decodeSpirV)
     let mutable closed: string = null
     let mutable lastSerial = 0UL
 

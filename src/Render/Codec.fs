@@ -18,7 +18,9 @@ module Rbt.Gpu.Render.Codec
 //   array         int32 element count, elements
 //   shader        int32 byte length, canonical RGIR (Gpu.IrBinary);
 //                 decodeWithDxbc also accepts a DXBC container or raw D3D9
-//                 shader model 2.0/3.0 token bytecode
+//                 shader model 2.0/3.0 token bytecode; decodeWithShaders
+//                 accepts those and little-endian SPIR-V, each only if its
+//                 decoder is supplied
 //
 // Opcodes and tags are wire-stable: append new ones, never renumber.
 // Resource existence and encoder/pass state are the provider's concern.
@@ -151,6 +153,17 @@ type private Writer() =
 
 type private Reader(data: byte[]) =
     let mutable pos = 0
+    // SPIR-V can lower to RGIR much larger than its wire bytes, so a per-module limit
+    // alone lets one stream expand to many times MaxCommandBytes before the provider
+    // accounts for any work. All SPIR-V modules in a stream share this budget.
+    let mutable spirvIrRemaining = MaxCommandBytes
+
+    /// Canonical RGIR bytes that SPIR-V modules in this stream may still expand to.
+    member _.SpirvIrRemaining : int = spirvIrRemaining
+
+    member _.ChargeSpirvIr(n: int) : unit =
+        if n < 0 || n > spirvIrRemaining then bad "shader IR exceeds max command stream size"
+        spirvIrRemaining <- spirvIrRemaining - n
 
     /// Consume n bytes and return their offset.
     member _.Take(n: int) : int =
@@ -789,8 +802,11 @@ let private writeShaderSource (w: Writer) (source: ShaderModuleSource) : unit =
     checkedKernel bytes |> ignore
     w.Blob(bytes)
 
-/// Optional FXC bytecode decoder (DXBC and D3D9 tokens) supplied by the caller.
-type private DxbcDecoder = (byte[] -> Result<Gpu.Ir.Kernel, string>) option
+/// Optional bytecode decoders supplied by the caller, one per format: Dxbc takes
+/// FXC bytecode (DXBC and D3D9 tokens), Spirv takes little-endian SPIR-V.
+type private ShaderDecoders =
+    { Dxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option
+      Spirv: (byte[] -> Result<Gpu.Ir.Kernel, string>) option }
 
 [<Literal>]
 let private DxbcMagic = 0x43425844u // "DXBC" read as little-endian uint32
@@ -800,31 +816,49 @@ let private DxbcMagic = 0x43425844u // "DXBC" read as little-endian uint32
 [<Literal>]
 let private AlphaTestMagic = 0x41394452u
 
-/// A DXBC container, or raw D3D9 bytecode, which has no container and starts
-/// with its version token: vs_2_0, vs_3_0, ps_2_0 or ps_3_0, or an RD9A prefix.
-let private isFxcBytecode (bytes: byte[]) : bool =
-    bytes.Length >= 4
-    && match BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, 0, 4)) with
-       | DxbcMagic
-       | AlphaTestMagic
-       | 0xFFFE0200u
-       | 0xFFFE0300u
-       | 0xFFFF0200u
-       | 0xFFFF0300u -> true
-       | _ -> false
+/// SPIR-V magic number read as little-endian uint32. Byte-swapped modules are not
+/// recognized.
+[<Literal>]
+let private SpirvMagic = 0x07230203u
 
-/// Without a decoder, both are rejected as any other non-RGIR blob is. Decoder
-/// output is held to the same size, nesting and validity rules as wire RGIR.
-let private readShaderSource (dxbc: DxbcDecoder) (r: Reader) : ShaderModuleSource =
+/// Lower bytecode to canonical RGIR of at most limit bytes, measured before encoding.
+let private lowerShader (limit: int) (decodeShader: byte[] -> Result<Gpu.Ir.Kernel, string>) (bytes: byte[]) : byte[] =
+    match decodeShader bytes with
+    | Error e -> bad e
+    | Ok kernel ->
+        measureKernel limit kernel
+        Gpu.IrBinary.encode kernel
+
+/// The leading word selects the format: a DXBC container; raw D3D9 bytecode, which has
+/// no container and starts with its version token (vs_2_0, vs_3_0, ps_2_0 or ps_3_0) or
+/// an RD9A prefix; or SPIR-V. Without its decoder, a format is rejected as any other
+/// non-RGIR blob is; no other decoder is tried. Decoder output is held to the same
+/// size, nesting and validity rules as wire RGIR; SPIR-V output also shares one size
+/// budget across the stream.
+let private readShaderSource (decoders: ShaderDecoders) (r: Reader) : ShaderModuleSource =
     let bytes = r.Blob()
+    // Zero matches no format, so a blob too short for a magic is treated as RGIR.
+    let leading =
+        if bytes.Length < 4 then 0u
+        else BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, 0, 4))
     let canonical =
-        match dxbc with
-        | Some decodeDxbc when isFxcBytecode bytes ->
-            match decodeDxbc bytes with
-            | Error e -> bad e
-            | Ok kernel ->
-                measureKernel MaxCommandBytes kernel
-                Gpu.IrBinary.encode kernel
+        match leading with
+        | DxbcMagic
+        | AlphaTestMagic
+        | 0xFFFE0200u
+        | 0xFFFE0300u
+        | 0xFFFF0200u
+        | 0xFFFF0300u ->
+            match decoders.Dxbc with
+            | Some decodeShader -> lowerShader MaxCommandBytes decodeShader bytes
+            | Option.None -> bytes
+        | SpirvMagic ->
+            match decoders.Spirv with
+            | Some decodeShader ->
+                let encoded = lowerShader r.SpirvIrRemaining decodeShader bytes
+                r.ChargeSpirvIr(encoded.Length)
+                encoded
+            | Option.None -> bytes
         | _ -> bytes
     ShaderModuleSource.IrKernel(checkedKernel canonical)
 
@@ -920,8 +954,8 @@ let private writeShaderDescriptor (w: Writer) (d: ShaderModuleDescriptor) : unit
     writeShaderSource w d.Source
     w.Str(d.Label)
 
-let private readShaderDescriptor (dxbc: DxbcDecoder) (r: Reader) : ShaderModuleDescriptor =
-    let source = readShaderSource dxbc r
+let private readShaderDescriptor (decoders: ShaderDecoders) (r: Reader) : ShaderModuleDescriptor =
+    let source = readShaderSource decoders r
     let label = r.Str()
     { Source = source; Label = label }
 
@@ -1428,7 +1462,7 @@ let private writeCommand (w: Writer) (command: Command) : unit =
         writeArray w "command buffer" buffers writeCommandBuffer
     | Command.WaitIdle -> w.U16(0x0302us)
 
-let private readCommand (dxbc: DxbcDecoder) (r: Reader) : Command =
+let private readCommand (decoders: ShaderDecoders) (r: Reader) : Command =
     match r.U16() with
     // resources
     | 0x0001us ->
@@ -1466,7 +1500,7 @@ let private readCommand (dxbc: DxbcDecoder) (r: Reader) : Command =
     | 0x000Bus -> Command.DestroySampler(readSampler r)
     | 0x000Cus ->
         let h = readShader r
-        Command.CreateShaderModule(h, readShaderDescriptor dxbc r)
+        Command.CreateShaderModule(h, readShaderDescriptor decoders r)
     | 0x000Dus -> Command.DestroyShaderModule(readShader r)
     | 0x000Eus ->
         let h = readLayout r
@@ -1614,7 +1648,7 @@ let encode (commands: Command array) : Result<byte[], string> =
     // Null descriptors and kernels IrBinary refuses to encode.
     | ex -> Error(failure index ex.Message)
 
-let private decodeStream (dxbc: DxbcDecoder) (bytes: byte[]) : Result<Command array, string> =
+let private decodeStream (decoders: ShaderDecoders) (bytes: byte[]) : Result<Command array, string> =
     let mutable index = -1
     try
         if isNull bytes then bad "input is null"
@@ -1628,7 +1662,7 @@ let private decodeStream (dxbc: DxbcDecoder) (bytes: byte[]) : Result<Command ar
         let commands = Array.zeroCreate<Command> count
         for i in 0 .. count - 1 do
             index <- i
-            commands.[i] <- readCommand dxbc r
+            commands.[i] <- readCommand decoders r
         index <- -1
         if r.Remaining <> 0 then bad "trailing bytes after last command"
         Ok commands
@@ -1639,9 +1673,20 @@ let private decodeStream (dxbc: DxbcDecoder) (bytes: byte[]) : Result<Command ar
 
 /// Decode an untrusted command stream. Shader modules must be canonical RGIR and
 /// always decode to IrKernel.
-let decode (bytes: byte[]) : Result<Command array, string> = decodeStream Option.None bytes
+let decode (bytes: byte[]) : Result<Command array, string> =
+    decodeStream { Dxbc = Option.None; Spirv = Option.None } bytes
 
 /// As decode, but shader blobs starting with "DXBC", "RD9A" or a D3D9 vs/ps 2.0 or
 /// 3.0 version token go through decodeDxbc, which must tell them apart itself.
 let decodeWithDxbc (decodeDxbc: byte[] -> Result<Gpu.Ir.Kernel, string>) (bytes: byte[]) : Result<Command array, string> =
-    decodeStream (Some decodeDxbc) bytes
+    decodeStream { Dxbc = Some decodeDxbc; Spirv = Option.None } bytes
+
+/// As decode, with an independent optional decoder per bytecode format. decodeDxbc is
+/// as for decodeWithDxbc; decodeSpirV receives only shader blobs starting with the
+/// little-endian SPIR-V magic. A format without a decoder is rejected, as in decode.
+let decodeWithShaders
+    (decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (bytes: byte[])
+    : Result<Command array, string> =
+    decodeStream { Dxbc = decodeDxbc; Spirv = decodeSpirV } bytes
