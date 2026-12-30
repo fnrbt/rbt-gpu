@@ -979,6 +979,7 @@ let private compileBufferKernel gfx (k: Kernel) : Result<Gen12Kernel, string> =
         match Validate.kernel k with
         | Error e -> Error ("ir validation: " + e)
         | Ok () ->
+            let k = Lower.matrixProducts k
             try Ok (compileFor gfx k 16 0)
             with RegisterPressure when gfx < 1200 -> Ok (compileFor gfx k 8 0)
     with
@@ -997,6 +998,7 @@ let compileKernelWith (opts: Options) (k: Kernel) : Result<Gen12Kernel, string> 
         match Validate.kernel k with
         | Error e -> fail ("ir validation: " + e)
         | Ok () -> ()
+        let k = Lower.matrixProducts k
         match opts.Simd with
         | 8 | 16 | 32 -> Ok (compileAt k opts.Simd opts.MaxGrf)
         | 0 ->
@@ -1066,7 +1068,7 @@ let toPackage (k: Kernel) (g: Gen12Kernel) : Gen12Package.Package =
             match i with
             | Instr.Const (v, t, _) | Instr.Bin (v, t, _, _, _) | Instr.Un (v, t, _, _) | Instr.Extract (v, t, _, _)
             | Instr.Insert (v, t, _, _, _) | Instr.Compose (v, t, _) | Instr.Select (v, t, _, _, _)
-            | Instr.LoadLocal (v, t, _)
+            | Instr.LoadLocal (v, t, _) | Instr.MatrixTimesVector (v, t, _, _)
             | Instr.LoadBuiltin (v, t, _) | Instr.LoadBuffer (v, t, _, _) | Instr.LoadShared (v, t, _)
             | Instr.AtomicBuffer (v, t, _, _, _, _) | Instr.AtomicShared (v, t, _, _, _) | Instr.LoadImage (v, t, _, _) ->
                 types.[v] <- t

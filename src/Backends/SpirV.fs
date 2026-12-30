@@ -32,6 +32,7 @@ let private OpTypeBool                = 20u
 let private OpTypeInt                 = 21u
 let private OpTypeFloat               = 22u
 let private OpTypeVector              = 23u
+let private OpTypeMatrix              = 24u
 let private OpTypeImage               = 25u
 let private OpTypeSampler             = 26u
 let private OpTypeSampledImage        = 27u
@@ -81,6 +82,7 @@ let private OpUMod                    = 137u
 let private OpSRem                    = 138u
 let private OpFRem                    = 140u
 let private OpVectorTimesScalar       = 142u
+let private OpMatrixTimesVector       = 145u
 let private OpDot                     = 148u
 let private OpLogicalEqual            = 164u
 let private OpLogicalNotEqual         = 165u
@@ -338,6 +340,15 @@ type private SpvBuilder() =
         | _ ->
             let id = this.Fresh()
             write typesConsts OpTypeVector [| id; elem; uint32 n |]
+            typePool.[key] <- id; id
+
+    member this.TypeMatrix(columnTy: uint32, columns: int) =
+        let key = sprintf "m%d_%d" columnTy columns
+        match typePool.TryGetValue key with
+        | true, id -> id
+        | _ ->
+            let id = this.Fresh()
+            write typesConsts OpTypeMatrix [| id; columnTy; uint32 columns |]
             typePool.[key] <- id; id
 
     member this.TypeImage2D(sampledTy: uint32) =
@@ -1064,6 +1075,11 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 | Instr.Compose(v, t, xs) ->
                     let ids = xs |> List.map getV |> List.toArray
                     setV v (b.EmitRes(OpCompositeConstruct, tySpv t, ids)) t
+                | Instr.MatrixTimesVector(v, t, columns, x) ->
+                    let columnTy = tySpv t
+                    let ids = [| for c in columns -> getV c |]
+                    let matrix = b.EmitRes(OpCompositeConstruct, b.TypeMatrix(columnTy, ids.Length), ids)
+                    setV v (b.EmitRes(OpMatrixTimesVector, columnTy, [| matrix; getV x |])) t
                 | Instr.Select(v, t, c, a, d) ->
                     let condId =
                         match getT c, t with

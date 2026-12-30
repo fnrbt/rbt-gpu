@@ -338,12 +338,46 @@ let quotaIsolation () =
     submit second 3UL (frame [| Cmd.DestroyBuffer(buffer 1UL); createBuffer 2UL 1024UL |] [||] 0u)
     |> expect "neighbour reuses its quota" Service.Done
 
+/// A matrix product is charged for the expansion a backend may retain, including the
+/// operands of its splats, so sending it unexpanded cannot fit a smaller quota.
+let quotaMatrix () =
+    let vec4 = Gpu.Ir.Ty.Vec(Gpu.Ir.ScalarTy.F32, 4)
+    let semantic: Gpu.Ir.Kernel =
+        { Name = "m"; Stage = Gpu.Ir.Stage.Vertex; Inputs = [ { Index = 0; Ty = vec4; Name = "p" } ]
+          Outputs = []; Uniforms = []; Buffers = []; Textures = []; NextId = 2; SharedBytes = 0
+          Body =
+            { Instrs =
+                [ Gpu.Ir.Instr.LoadInput(0, vec4, 0)
+                  Gpu.Ir.Instr.MatrixTimesVector(1, vec4, [ 0; 0; 0; 0 ], 0)
+                  Gpu.Ir.Instr.StoreBuiltin(Gpu.Ir.Builtin.Position, 1)
+                  Gpu.Ir.Instr.Return ] } }
+    for label, kernel in [ "semantic", semantic; "lowered", Gpu.Ir.Lower.matrixProducts semantic ] do
+        let create = frame [| Cmd.CreateShaderModule({ Id = 1UL }, { Source = IrKernel kernel; Label = "m" }) |] [||] 0u
+        let _, tight = limited 4608UL
+        use tight = tight
+        submit tight 1UL create |> overQuota (label + " matrix over quota")
+        let _, roomy = limited 8192UL
+        use roomy = roomy
+        submit roomy 1UL create |> expect (label + " matrix within quota") Service.Done
+
+    // The largest permitted NextId leaves no room for the 14 ids of the expansion. The
+    // backend would refuse the sampler, so this error also shows that nothing was executed.
+    let exhausted = { semantic with NextId = 1048576 }
+    let commands =
+        [| Cmd.CreateSampler({ Id = 1UL }, nearest (Some Less))
+           Cmd.CreateShaderModule({ Id = 2UL }, { Source = IrKernel exhausted; Label = "m" }) |]
+    use full = session (software ())
+    match submit full 1UL (frame commands [||] 0u) with
+    | Error "Invalid shader value count" -> ()
+    | other -> failwithf "Expected a value count error, got %A" other
+
 let quotas () =
     quotaRange ()
     quotaResources ()
     quotaReferences ()
     quotaRecordings ()
     quotaIsolation ()
+    quotaMatrix ()
     printfn "PASS: live memory quotas"
 
 // --- persistent frames --------------------------------------------------------

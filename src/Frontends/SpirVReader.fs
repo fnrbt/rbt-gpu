@@ -2,24 +2,19 @@ module Gpu.SpirVReader
 
 // Pure-F# SPIR-V 1.0–1.5 binary word decoder lowering to Gpu.Ir.Kernel.
 //
-// Supports:
-//   - Capabilities, GLSL.std.450 ext-inst import, OpEntryPoint (Vertex,
-//     Fragment, GLCompute), OpExecutionMode (LocalSize), OpName/OpMemberName
-//   - OpDecorate / OpMemberDecorate (Location, BuiltIn, DescriptorSet, Binding,
-//     Block, BufferBlock, Offset, ArrayStride)
-//   - Types: Void, Bool, Int, Float, Vector, Matrix, Image, Sampler,
-//     SampledImage, Array, RuntimeArray, Struct, Pointer, Function
-//   - Constants: True/False/Int/Float/Composite/Null/SpecConstant
-//   - Variables, Load, Store, AccessChain (incl. gl_PerVertex, std140 UBOs,
-//     Gpu.SpirV vec4<u32>[] UBOs, SSBOs, Workgroup shared memory, Function/Private locals)
-//   - ALU, vector, matrix, conversion, comparison, bitwise, Select,
-//     GLSL.std.450 extended ops, DPdx/DPdy, Kill, atomics, ControlBarrier
-//   - ImageSampleImplicitLod, ImageSampleExplicitLod, SampledImage,
-//     ImageFetch, Image, ImageQuerySizeLod, ImageRead, ImageWrite
-//   - CompositeConstruct, CompositeExtract, CompositeInsert, VectorShuffle,
-//     VectorExtractDynamic, VectorInsertDynamic
-//   - Structured control flow: OpSelectionMerge, OpLoopMerge, OpBranch,
-//     OpBranchConditional, OpSwitch, OpPhi, OpReturn, OpKill, OpUnreachable
+// The input is untrusted. Decoding has three phases, each bounded by the limits below:
+//   1. parseModule reads the words once. Types and constants may only refer to earlier
+//      ones, so neither can be cyclic, and every ID has a single definition.
+//   2. analyzeFunction validates each control flow graph, reachable or not, and computes
+//      dominators before anything is lowered.
+//   3. decodeEntryPoint lowers one entry point. Calls are inlined, each with its own frame
+//      of SSA values, phi slots and variables. A block is lowered at most once per frame,
+//      so control flow that is not structured is rejected instead of being duplicated.
+//
+// Supported: 32-bit scalars, vectors, matrices, arrays and structs; column-major uniform and
+// storage buffers with explicit layout; Workgroup, Private and Function variables; located
+// and built-in stage inputs and outputs; 2D images; GLSL.std.450 math; structured selections,
+// switches and loops. Anything else that an entry point can reach is an error.
 //
 // Pure F#, zero native P/Invokes.
 
@@ -27,2410 +22,3392 @@ open System
 open System.Collections.Generic
 open Gpu.Ir
 
+// --- Limits -----------------------------------------------------------------
+
+let private MaxWords = 262144
+let private MaxIdBound = 4194304u
+let private MaxDefinitions = 131072
+let private MaxEntryPoints = 64
+let private MaxFunctions = 1024
+let private MaxBlocks = 16384
+/// Nesting of types, and of composite constants.
+let private MaxTypeDepth = 64
+/// Nodes of one aggregate that is expanded to IR values or locals.
+let private MaxAggregateNodes = 4096L
+/// Nested calls below the entry point.
+let private MaxCallDepth = 16
+/// Nested IR blocks and calls together.
+let private MaxNesting = 64
+/// Instructions, aggregate nodes and dominator steps, over all entry points of one request.
+let private MaxWork = 4194304
+/// IR instructions, over all entry points of one request.
+let private MaxIrInstructions = 262144
+
 // --- SPIR-V constants -------------------------------------------------------
 
 let private SpvMagic = 0x07230203u
 
 // Opcodes
+[<Literal>]
 let private OpNop                      = 0u
+[<Literal>]
 let private OpUndef                    = 1u
+[<Literal>]
+let private OpSourceContinued          = 2u
+[<Literal>]
+let private OpSource                   = 3u
+[<Literal>]
+let private OpSourceExtension          = 4u
+[<Literal>]
 let private OpName                     = 5u
+[<Literal>]
 let private OpMemberName               = 6u
+[<Literal>]
+let private OpString                   = 7u
+[<Literal>]
+let private OpLine                     = 8u
+[<Literal>]
+let private OpExtension                = 10u
+[<Literal>]
 let private OpExtInstImport            = 11u
+[<Literal>]
 let private OpExtInst                  = 12u
+[<Literal>]
 let private OpMemoryModel              = 14u
+[<Literal>]
 let private OpEntryPoint               = 15u
+[<Literal>]
 let private OpExecutionMode            = 16u
+[<Literal>]
 let private OpCapability               = 17u
+[<Literal>]
 let private OpTypeVoid                 = 19u
+[<Literal>]
 let private OpTypeBool                 = 20u
+[<Literal>]
 let private OpTypeInt                  = 21u
+[<Literal>]
 let private OpTypeFloat                = 22u
+[<Literal>]
 let private OpTypeVector               = 23u
+[<Literal>]
 let private OpTypeMatrix               = 24u
+[<Literal>]
 let private OpTypeImage                = 25u
+[<Literal>]
 let private OpTypeSampler              = 26u
+[<Literal>]
 let private OpTypeSampledImage         = 27u
+[<Literal>]
 let private OpTypeArray                = 28u
+[<Literal>]
 let private OpTypeRuntimeArray         = 29u
+[<Literal>]
 let private OpTypeStruct               = 30u
+[<Literal>]
 let private OpTypePointer              = 32u
+[<Literal>]
 let private OpTypeFunction             = 33u
+[<Literal>]
 let private OpConstantTrue             = 41u
+[<Literal>]
 let private OpConstantFalse            = 42u
+[<Literal>]
 let private OpConstant                 = 43u
+[<Literal>]
 let private OpConstantComposite        = 44u
+[<Literal>]
 let private OpConstantNull             = 46u
+[<Literal>]
 let private OpSpecConstantTrue         = 48u
+[<Literal>]
 let private OpSpecConstantFalse        = 49u
+[<Literal>]
 let private OpSpecConstant             = 50u
+[<Literal>]
 let private OpSpecConstantComposite    = 51u
+[<Literal>]
 let private OpFunction                 = 54u
+[<Literal>]
 let private OpFunctionParameter        = 55u
+[<Literal>]
 let private OpFunctionEnd              = 56u
+[<Literal>]
 let private OpFunctionCall             = 57u
+[<Literal>]
 let private OpVariable                 = 59u
+[<Literal>]
 let private OpLoad                     = 61u
+[<Literal>]
 let private OpStore                    = 62u
+[<Literal>]
+let private OpCopyMemory               = 63u
+[<Literal>]
+let private OpCopyMemorySized          = 64u
+[<Literal>]
 let private OpAccessChain              = 65u
+[<Literal>]
 let private OpInBoundsAccessChain      = 66u
+[<Literal>]
 let private OpDecorate                 = 71u
+[<Literal>]
 let private OpMemberDecorate           = 72u
+[<Literal>]
 let private OpVectorExtractDynamic     = 77u
+[<Literal>]
 let private OpVectorInsertDynamic      = 78u
+[<Literal>]
 let private OpVectorShuffle            = 79u
+[<Literal>]
 let private OpCompositeConstruct       = 80u
+[<Literal>]
 let private OpCompositeExtract         = 81u
+[<Literal>]
 let private OpCompositeInsert          = 82u
+[<Literal>]
 let private OpCopyObject               = 83u
+[<Literal>]
 let private OpTranspose                = 84u
+[<Literal>]
 let private OpSampledImage             = 86u
+[<Literal>]
 let private OpImageSampleImplicitLod   = 87u
+[<Literal>]
 let private OpImageSampleExplicitLod   = 88u
+[<Literal>]
 let private OpImageFetch               = 95u
+[<Literal>]
 let private OpImageRead                = 98u
+[<Literal>]
 let private OpImageWrite               = 99u
+[<Literal>]
 let private OpImage                    = 100u
+[<Literal>]
 let private OpImageQuerySizeLod        = 103u
+[<Literal>]
 let private OpConvertFToU              = 109u
+[<Literal>]
 let private OpConvertFToS              = 110u
+[<Literal>]
 let private OpConvertSToF              = 111u
+[<Literal>]
 let private OpConvertUToF              = 112u
+[<Literal>]
 let private OpUConvert                 = 113u
+[<Literal>]
 let private OpSConvert                 = 114u
+[<Literal>]
 let private OpFConvert                 = 115u
+[<Literal>]
 let private OpBitcast                  = 124u
+[<Literal>]
 let private OpSNegate                  = 126u
+[<Literal>]
 let private OpFNegate                  = 127u
+[<Literal>]
 let private OpIAdd                     = 128u
+[<Literal>]
 let private OpFAdd                     = 129u
+[<Literal>]
 let private OpISub                     = 130u
+[<Literal>]
 let private OpFSub                     = 131u
+[<Literal>]
 let private OpIMul                     = 132u
+[<Literal>]
 let private OpFMul                     = 133u
+[<Literal>]
 let private OpUDiv                     = 134u
+[<Literal>]
 let private OpSDiv                     = 135u
+[<Literal>]
 let private OpFDiv                     = 136u
+[<Literal>]
 let private OpUMod                     = 137u
+[<Literal>]
 let private OpSRem                     = 138u
+[<Literal>]
 let private OpSMod                     = 139u
+[<Literal>]
 let private OpFRem                     = 140u
+[<Literal>]
 let private OpFMod                     = 141u
+[<Literal>]
 let private OpVectorTimesScalar        = 142u
+[<Literal>]
 let private OpMatrixTimesScalar        = 143u
+[<Literal>]
 let private OpVectorTimesMatrix        = 144u
+[<Literal>]
 let private OpMatrixTimesVector        = 145u
+[<Literal>]
 let private OpMatrixTimesMatrix        = 146u
+[<Literal>]
 let private OpOuterProduct             = 147u
+[<Literal>]
 let private OpDot                      = 148u
+[<Literal>]
 let private OpLogicalEqual             = 164u
+[<Literal>]
 let private OpLogicalNotEqual          = 165u
+[<Literal>]
 let private OpLogicalOr                = 166u
+[<Literal>]
 let private OpLogicalAnd               = 167u
+[<Literal>]
 let private OpLogicalNot               = 168u
+[<Literal>]
 let private OpSelect                   = 169u
+[<Literal>]
 let private OpIEqual                   = 170u
+[<Literal>]
 let private OpINotEqual                = 171u
+[<Literal>]
 let private OpUGreaterThan             = 172u
+[<Literal>]
 let private OpSGreaterThan             = 173u
+[<Literal>]
 let private OpUGreaterThanEqual        = 174u
+[<Literal>]
 let private OpSGreaterThanEqual        = 175u
+[<Literal>]
 let private OpULessThan                = 176u
+[<Literal>]
 let private OpSLessThan                = 177u
+[<Literal>]
 let private OpULessThanEqual           = 178u
+[<Literal>]
 let private OpSLessThanEqual           = 179u
+[<Literal>]
 let private OpFOrdEqual                = 180u
+[<Literal>]
 let private OpFUnordEqual              = 181u
+[<Literal>]
 let private OpFOrdNotEqual             = 182u
+[<Literal>]
 let private OpFUnordNotEqual           = 183u
+[<Literal>]
 let private OpFOrdLessThan             = 184u
+[<Literal>]
 let private OpFUnordLessThan           = 185u
+[<Literal>]
 let private OpFOrdGreaterThan          = 186u
+[<Literal>]
 let private OpFUnordGreaterThan        = 187u
+[<Literal>]
 let private OpFOrdLessThanEqual        = 188u
+[<Literal>]
 let private OpFUnordLessThanEqual      = 189u
+[<Literal>]
 let private OpFOrdGreaterThanEqual     = 190u
+[<Literal>]
 let private OpFUnordGreaterThanEqual   = 191u
+[<Literal>]
 let private OpShiftRightLogical        = 194u
+[<Literal>]
 let private OpShiftRightArithmetic     = 195u
+[<Literal>]
 let private OpShiftLeftLogical         = 196u
+[<Literal>]
 let private OpBitwiseOr                = 197u
+[<Literal>]
 let private OpBitwiseXor               = 198u
+[<Literal>]
 let private OpBitwiseAnd               = 199u
+[<Literal>]
 let private OpNot                      = 200u
+[<Literal>]
 let private OpDPdx                     = 207u
+[<Literal>]
 let private OpDPdy                     = 208u
+[<Literal>]
 let private OpDPdxFine                 = 210u
+[<Literal>]
 let private OpDPdyFine                 = 211u
+[<Literal>]
 let private OpDPdxCoarse               = 213u
+[<Literal>]
 let private OpDPdyCoarse               = 214u
+[<Literal>]
+let private OpEmitVertex               = 218u
+[<Literal>]
+let private OpEndStreamPrimitive       = 221u
+[<Literal>]
 let private OpControlBarrier           = 224u
+[<Literal>]
 let private OpMemoryBarrier            = 225u
+[<Literal>]
+let private OpAtomicStore              = 228u
+[<Literal>]
 let private OpAtomicExchange           = 229u
+[<Literal>]
 let private OpAtomicIAdd               = 234u
+[<Literal>]
 let private OpAtomicSMin               = 236u
+[<Literal>]
 let private OpAtomicUMin               = 237u
+[<Literal>]
 let private OpAtomicSMax               = 238u
+[<Literal>]
 let private OpAtomicUMax               = 239u
+[<Literal>]
 let private OpAtomicAnd                = 240u
+[<Literal>]
 let private OpAtomicOr                 = 241u
+[<Literal>]
 let private OpAtomicXor                = 242u
+[<Literal>]
 let private OpPhi                      = 245u
+[<Literal>]
 let private OpLoopMerge                = 246u
+[<Literal>]
 let private OpSelectionMerge           = 247u
+[<Literal>]
 let private OpLabel                    = 248u
+[<Literal>]
 let private OpBranch                   = 249u
+[<Literal>]
 let private OpBranchConditional        = 250u
+[<Literal>]
 let private OpSwitch                   = 251u
+[<Literal>]
 let private OpKill                     = 252u
+[<Literal>]
 let private OpReturn                   = 253u
-let private OpUnreachable              = 254u
+[<Literal>]
+let private OpReturnValue              = 254u
+[<Literal>]
+let private OpUnreachable              = 255u
+[<Literal>]
+let private OpLifetimeStart            = 256u
+[<Literal>]
+let private OpLifetimeStop             = 257u
+[<Literal>]
+let private OpNoLine                   = 317u
+[<Literal>]
+let private OpModuleProcessed          = 330u
+[<Literal>]
 let private OpTerminateInvocation      = 4416u
+[<Literal>]
+let private OpDecorateString           = 5632u
+[<Literal>]
+let private OpMemberDecorateString     = 5633u
 
 // Execution models
+[<Literal>]
 let private ExecVertex    = 0u
+[<Literal>]
 let private ExecFragment  = 4u
+[<Literal>]
 let private ExecGLCompute = 5u
 
-// Execution modes
-let private ExecModeLocalSize = 17u
+// Execution modes. Entry points with any other are rejected, as the IR cannot carry it.
+[<Literal>]
+let private ExecModeOriginUpperLeft    = 7u
+[<Literal>]
+let private ExecModeDepthReplacing     = 12u
+[<Literal>]
+let private ExecModeLocalSize          = 17u
 
 // Storage classes
+[<Literal>]
 let private SCUniformConstant = 0u
+[<Literal>]
 let private SCInput           = 1u
+[<Literal>]
 let private SCUniform         = 2u
+[<Literal>]
 let private SCOutput          = 3u
+[<Literal>]
 let private SCWorkgroup       = 4u
+[<Literal>]
 let private SCPrivate         = 6u
+[<Literal>]
 let private SCFunction        = 7u
+[<Literal>]
 let private SCStorageBuffer   = 12u
 
-// Decorations
+// Decorations. The floating-point ones are rejected, as the IR cannot carry them. Those not
+// listed do not change how a module is lowered.
+[<Literal>]
 let private DecBlock         = 2u
+[<Literal>]
 let private DecBufferBlock   = 3u
+[<Literal>]
+let private DecRowMajor      = 4u
+[<Literal>]
 let private DecArrayStride   = 6u
+[<Literal>]
+let private DecMatrixStride  = 7u
+[<Literal>]
 let private DecBuiltIn       = 11u
+[<Literal>]
 let private DecLocation      = 30u
+[<Literal>]
+let private DecComponent     = 31u
+[<Literal>]
 let private DecBinding       = 33u
+[<Literal>]
 let private DecDescriptorSet = 34u
+[<Literal>]
 let private DecOffset        = 35u
+[<Literal>]
+let private DecFPRoundingMode   = 39u
+[<Literal>]
+let private DecFPFastMathMode   = 40u
+[<Literal>]
+let private DecNoContraction    = 42u
 
 // BuiltIns
+[<Literal>]
 let private BuiltInPosition           = 0u
+[<Literal>]
 let private BuiltInFragCoord          = 15u
+[<Literal>]
 let private BuiltInFrontFacing        = 17u
+[<Literal>]
 let private BuiltInFragDepth          = 22u
+[<Literal>]
 let private BuiltInNumWorkgroups      = 24u
+[<Literal>]
+let private BuiltInWorkgroupSize      = 25u
+[<Literal>]
 let private BuiltInWorkgroupId        = 26u
+[<Literal>]
 let private BuiltInLocalInvocationId  = 27u
+[<Literal>]
 let private BuiltInGlobalInvocationId = 28u
+[<Literal>]
 let private BuiltInVertexIndex        = 42u
+[<Literal>]
 let private BuiltInInstanceIndex      = 43u
 
-// Image operands
+let private Dim2D = 1u
+let private ScopeWorkgroup = 2u
 let private ImgOperandLod = 0x2u
 
 // GLSL.std.450 op IDs
+[<Literal>]
 let private GLSL_Round       = 1u
+[<Literal>]
 let private GLSL_RoundEven   = 2u
+[<Literal>]
 let private GLSL_Trunc       = 3u
+[<Literal>]
 let private GLSL_FAbs        = 4u
+[<Literal>]
 let private GLSL_SAbs        = 5u
+[<Literal>]
 let private GLSL_FSign       = 6u
+[<Literal>]
 let private GLSL_SSign       = 7u
+[<Literal>]
 let private GLSL_Floor       = 8u
+[<Literal>]
 let private GLSL_Ceil        = 9u
+[<Literal>]
 let private GLSL_Fract       = 10u
+[<Literal>]
 let private GLSL_Radians     = 11u
+[<Literal>]
 let private GLSL_Degrees     = 12u
+[<Literal>]
 let private GLSL_Sin         = 13u
+[<Literal>]
 let private GLSL_Cos         = 14u
+[<Literal>]
 let private GLSL_Tan         = 15u
+[<Literal>]
 let private GLSL_Asin        = 16u
+[<Literal>]
 let private GLSL_Acos        = 17u
+[<Literal>]
 let private GLSL_Atan        = 18u
+[<Literal>]
 let private GLSL_Atan2       = 25u
+[<Literal>]
 let private GLSL_Pow         = 26u
+[<Literal>]
 let private GLSL_Exp         = 27u
+[<Literal>]
 let private GLSL_Log         = 28u
+[<Literal>]
 let private GLSL_Exp2        = 29u
+[<Literal>]
 let private GLSL_Log2        = 30u
+[<Literal>]
 let private GLSL_Sqrt        = 31u
+[<Literal>]
 let private GLSL_InverseSqrt = 32u
+[<Literal>]
 let private GLSL_FMin        = 37u
+[<Literal>]
 let private GLSL_UMin        = 38u
+[<Literal>]
 let private GLSL_SMin        = 39u
+[<Literal>]
 let private GLSL_FMax        = 40u
+[<Literal>]
 let private GLSL_UMax        = 41u
+[<Literal>]
 let private GLSL_SMax        = 42u
+[<Literal>]
 let private GLSL_FClamp      = 43u
+[<Literal>]
 let private GLSL_UClamp      = 44u
+[<Literal>]
 let private GLSL_SClamp      = 45u
+[<Literal>]
 let private GLSL_FMix        = 46u
+[<Literal>]
 let private GLSL_Step        = 48u
+[<Literal>]
 let private GLSL_SmoothStep  = 49u
+[<Literal>]
 let private GLSL_Fma         = 50u
+[<Literal>]
 let private GLSL_Length      = 66u
+[<Literal>]
 let private GLSL_Distance    = 67u
+[<Literal>]
 let private GLSL_Cross       = 68u
+[<Literal>]
 let private GLSL_Normalize   = 69u
+[<Literal>]
 let private GLSL_Reflect     = 71u
+[<Literal>]
 let private GLSL_NMin        = 79u
+[<Literal>]
 let private GLSL_NMax        = 80u
+[<Literal>]
 let private GLSL_NClamp      = 81u
 
-// --- Internal representation ------------------------------------------------
+// --- Errors and budget ------------------------------------------------------
 
 exception private DecodeError of string
 let private fail msg = raise (DecodeError msg)
 
-type private RawInstr = {
-    Op: uint32
-    Ops: uint32[]
-}
+/// Shared by everything one API call decodes, so repeated calls, large aggregates and many
+/// entry points add up.
+type private Budget() =
+    let mutable work = 0
+    let mutable instructions = 0
+    member _.Work(n: int) : unit =
+        if n > MaxWork - work then fail (sprintf "decoding needs more than %d steps" MaxWork)
+        work <- work + n
+    member _.Instruction() : unit =
+        instructions <- instructions + 1
+        if instructions > MaxIrInstructions then fail (sprintf "more than %d IR instructions" MaxIrInstructions)
 
+// --- Module representation --------------------------------------------------
+
+type private RawInstr = { Op: uint32; Ops: uint32[] }
+
+/// Types refer to others by ID: distinct IDs of aggregates are distinct types, each with its
+/// own decorations, and shared members are not expanded.
 type private SpvTy =
     | SVoid
     | SBool
-    | SInt of width: int * signed: bool
-    | SFloat of width: int
-    | SVec of elem: SpvTy * count: int
-    | SMat of colTy: SpvTy * cols: int
-    | SImage of sampledTy: SpvTy * dim: uint32 * sampled: uint32
+    | SInt of signed: bool
+    | SFloat
+    | SVec of elem: uint32 * count: int
+    | SMat of column: uint32 * columns: int
+    | SImage
     | SSampler
-    | SSampledImage of imgTy: SpvTy
-    | SArray of elem: SpvTy * len: int
-    | SRuntimeArray of elem: SpvTy
-    | SStruct of typeId: uint32 * members: SpvTy[]
-    | SPtr of sc: uint32 * pointee: SpvTy
-    | SFunc of retTy: SpvTy * paramTys: SpvTy[]
+    | SSampledImage of image: uint32
+    | SArray of elem: uint32 * length: int
+    | SRuntimeArray of elem: uint32
+    /// Offsets are decorated, or else packed.
+    | SStruct of members: uint32[] * offsets: int64[]
+    | SPtr of storage: uint32 * pointee: uint32
+    | SFunc of result: uint32 * parameters: uint32[]
 
-type private SpvConst =
-    | CTrue
-    | CFalse
-    | CInt of bits: uint32 * signed: bool
-    | CFloat of bits: uint32
-    | CComp of memberIds: uint32[]
-    | CNull
+type private TypeInfo = {
+    Shape: SpvTy
+    Depth: int
+    /// Size of the fully expanded type, saturating.
+    Nodes: int64
+    /// Extent in memory. Zero for types that have none.
+    Bytes: int64
+}
+
+type private ConstVal =
+    | CBoolean of bool
+    | CWord of uint32
+    | CComp of uint32[]
+    /// Also OpUndef, for which zero is a valid choice.
+    | CZero
+
+type private SpvConst = { ConstType: uint32; Value: ConstVal; ConstDepth: int }
+
+type private GlobalVar = { PtrType: uint32; Pointee: uint32; Storage: uint32; Init: uint32 option }
 
 type private EntryPointInfo = {
     ExecModel: uint32
-    FnId: uint32
-    Name: string
+    EntryFn: uint32
+    EntryName: string
     InterfaceIds: uint32[]
 }
 
 type private BasicBlock = {
-    LabelId: uint32
-    Instrs: RawInstr list
-    mutable MergeOp: RawInstr option // OpSelectionMerge or OpLoopMerge
-    mutable Term: RawInstr option            // OpBranch / OpBranchConditional / OpSwitch / OpReturn / OpKill / OpUnreachable
+    Label: uint32
+    Code: RawInstr[]
+    Merge: RawInstr option   // OpSelectionMerge or OpLoopMerge
+    Term: RawInstr
 }
+
+type private PhiEdge = { PhiId: uint32; PhiType: uint32; Incoming: uint32 }
 
 type private FuncInfo = {
-    FnId: uint32
-    EntryLabel: uint32
-    Blocks: Dictionary<uint32, BasicBlock>
-    BlockOrder: List<uint32>
+    ResultType: uint32
+    ParamTypes: uint32[]
+    ParamIds: uint32[]
+    Blocks: BasicBlock[]     // The first is the entry block
+    BlockIndex: Dictionary<uint32, int>
+    Preds: int[][]
+    /// Position and size of each block's subtree in a preorder of the dominator tree. The
+    /// size of an unreachable block is zero.
+    DomStart: int[]
+    DomSize: int[]
+    /// Phi assignments of each (predecessor, block) edge.
+    PhiEdges: Dictionary<struct (uint32 * uint32), List<PhiEdge>>
 }
 
-// Runtime lowering values tracked per SPIR-V ID
-type private LowerVal =
-    | VScalar of ValueId * Ty
-    | VMat of colVals: ValueId[] * cols: int * rows: int
-    | VArr of elemVals: ValueId[] * elemTy: Ty
-    | VStruct of fieldVals: LowerVal[] * structTypeId: uint32
-    | VImgRef of texBinding: int * isSeparate: bool
-    | VSampRef of sampBinding: int
-    | VSampledImg of texBinding: int * sampBinding: int option
-    | VPtr of PtrTarget
+/// (target, member or NoMember, decoration) -> operand, or zero if it has none.
+type private Decorations = Dictionary<struct (uint32 * uint32 * uint32), uint32>
 
-and private PtrTarget =
-    | PInput of loc: int * ty: Ty * vecComp: int option
-    | POutput of loc: int * ty: Ty * vecComp: int option
-    | PBuiltinIn of builtin: uint32 * comp: int option
-    | PBuiltinOut of builtin: uint32 // Position or FragDepth
-    | PUniform of set: int * binding: int * offsetVal: ValueId * constOff: int option * spvTy: SpvTy
-    | PBuffer of binding: int * elemIrTy: Ty * offsetVal: ValueId * constOff: int option * spvTy: SpvTy
-    | PShared of baseByteOff: int * offsetVal: ValueId * constOff: int option * spvTy: SpvTy
-    | PLocal of LocalTarget * subPath: int list
-
-and private LocalTarget =
-    | LScalar of slot: ValueId * ty: Ty
-    | LMat of colSlots: ValueId[] * cols: int * rows: int
-    | LArr of elemSlots: ValueId[] * elemTy: Ty
-    | LStruct of fieldTargets: LocalTarget[] * structTypeId: uint32
-
-// --- Helpers ----------------------------------------------------------------
-
-let private decodeString (ops: uint32[]) (startIdx: int) : string * int =
-    let bs = List<byte>()
-    let mutable i = startIdx
-    let mutable doneStr = false
-    while i < ops.Length && not doneStr do
-        let w = ops.[i]
-        let b0 = byte (w &&& 0xFFu)
-        let b1 = byte ((w >>> 8) &&& 0xFFu)
-        let b2 = byte ((w >>> 16) &&& 0xFFu)
-        let b3 = byte ((w >>> 24) &&& 0xFFu)
-        if b0 = 0uy then doneStr <- true
-        else
-            bs.Add b0
-            if b1 = 0uy then doneStr <- true
-            else
-                bs.Add b1
-                if b2 = 0uy then doneStr <- true
-                else
-                    bs.Add b2
-                    if b3 = 0uy then doneStr <- true
-                    else bs.Add b3
-        i <- i + 1
-    System.Text.Encoding.UTF8.GetString(bs.ToArray()), i
-
-let private scalarToIr = function
-    | SBool -> Bool
-    | SInt (_, true) -> I32
-    | SInt (_, false) -> U32
-    | SFloat _ -> F32
-    | other -> fail (sprintf "expected scalar type, got %A" other)
-
-let private tyToIrOpt (t: SpvTy) : Ty option =
-    match t with
-    | SBool -> Some (Scalar Bool)
-    | SInt (_, true) -> Some (Scalar I32)
-    | SInt (_, false) -> Some (Scalar U32)
-    | SFloat _ -> Some (Scalar F32)
-    | SVec (e, n) when n >= 2 && n <= 4 ->
-        match e with
-        | SBool -> Some (Vec (Bool, n))
-        | SInt (_, true) -> Some (Vec (I32, n))
-        | SInt (_, false) -> Some (Vec (U32, n))
-        | SFloat _ -> Some (Vec (F32, n))
-        | _ -> Option.None
-    | _ -> Option.None
-
-let private tyToIr (t: SpvTy) : Ty =
-    match tyToIrOpt t with
-    | Some ir -> ir
-    | Option.None -> fail (sprintf "type %A cannot be lowered directly to Gpu.Ir.Ty" t)
-
-let private irTyScalar = function
-    | Scalar s | Vec (s, _) -> s
-    | Ptr _ -> U32
-
-let private irTyWidth = function
-    | Scalar _ -> 1
-    | Vec (_, n) -> n
-    | Ptr _ -> 1
-
-let private irTyBytes = function
-    | Scalar _ -> 4
-    | Vec (_, n) -> n * 4
-    | Ptr _ -> 4
-
-let private alignUp (v: int) (a: int) =
-    if a <= 1 then v else ((v + a - 1) / a) * a
-
-// --- Module parser ----------------------------------------------------------
+let private NoMember = 0xFFFFFFFFu
 
 type private ParsedModule = {
-    GlslExtId: uint32 option
-    EntryPoints: EntryPointInfo list
+    mutable GlslExtId: uint32 option
+    mutable WorkgroupSize: (int * int * int) option
+    EntryPoints: List<EntryPointInfo>
     LocalSizes: Dictionary<uint32, int * int * int>
+    /// Entry points with a supported mode that only fragment stages can have.
+    FragmentModes: HashSet<uint32>
+    /// Entry points with an execution mode that the IR cannot carry.
+    UnsupportedModes: HashSet<uint32>
     Names: Dictionary<uint32, string>
-    MemberNames: Dictionary<uint32 * uint32, string>
-    Decorations: Dictionary<uint32, List<uint32 * uint32[]>>
-    MemberDecorations: Dictionary<uint32 * uint32, List<uint32 * uint32[]>>
-    Types: Dictionary<uint32, SpvTy>
+    Decorations: Decorations
+    Types: Dictionary<uint32, TypeInfo>
     Consts: Dictionary<uint32, SpvConst>
-    GlobalVars: List<uint32 * uint32 * uint32 * uint32 option> // (ptrTyId, varId, sc, initIdOpt)
+    Globals: Dictionary<uint32, GlobalVar>
     Funcs: Dictionary<uint32, FuncInfo>
 }
 
-let private parseModule (words: uint32[]) : ParsedModule =
+// --- Helpers ----------------------------------------------------------------
+
+/// The string at an operand, and the index of the operand after it.
+let private decodeString (ops: uint32[]) (start: int) : string * int =
+    let bytes = List<byte>()
+    let mutable i = start
+    let mutable terminated = false
+    while not terminated do
+        if i >= ops.Length then fail "unterminated string literal"
+        let mutable lane = 0
+        while lane < 4 && not terminated do
+            let b = byte ((ops.[i] >>> (8 * lane)) &&& 0xFFu)
+            if b = 0uy then terminated <- true
+            else bytes.Add b
+            lane <- lane + 1
+        i <- i + 1
+    System.Text.Encoding.UTF8.GetString(bytes.ToArray()), i
+
+let private toInt (what: string) (u: uint32) : int =
+    if u > 0x7FFFFFFFu then fail (sprintf "%s %u is negative or out of range" what u)
+    int u
+
+let private saturated = 1L <<< 40
+let private satAdd (a: int64) (b: int64) = min saturated (a + b)
+let private satMul (a: int64) (b: int64) =
+    if a = 0L || b = 0L then 0L
+    elif a > saturated / b then saturated
+    else min saturated (a * b)
+
+let private decoration (m: ParsedModule) (target: uint32) (field: uint32) (dec: uint32) : uint32 option =
+    match m.Decorations.TryGetValue(struct (target, field, dec)) with
+    | true, operand -> Some operand
+    | _ -> Option.None
+
+let private typeInfo (m: ParsedModule) (id: uint32) : TypeInfo =
+    match m.Types.TryGetValue id with
+    | true, t -> t
+    | _ -> fail (sprintf "type %%%u is undefined, or refers forward or to itself" id)
+
+let private shapeOf (m: ParsedModule) (id: uint32) : SpvTy = (typeInfo m id).Shape
+
+/// Whether two IDs are the same type. Aggregates are only ever the same as themselves.
+let rec private sameType (m: ParsedModule) (a: uint32) (b: uint32) : bool =
+    a = b
+    || (match shapeOf m a, shapeOf m b with
+        | SVoid, SVoid | SBool, SBool | SFloat, SFloat -> true
+        | SInt x, SInt y -> x = y
+        | SVec (x, n), SVec (y, k) | SMat (x, n), SMat (y, k) -> n = k && sameType m x y
+        | SPtr (s, x), SPtr (t, y) -> s = t && sameType m x y
+        | _ -> false)
+
+let private irTypeOpt (m: ParsedModule) (id: uint32) : Ty option =
+    let scalarKind = function
+        | SBool -> Some Bool
+        | SInt true -> Some I32
+        | SInt false -> Some U32
+        | SFloat -> Some F32
+        | _ -> Option.None
+    match shapeOf m id with
+    | SVec (e, n) -> scalarKind (shapeOf m e) |> Option.map (fun k -> Vec (k, n))
+    | shape -> scalarKind shape |> Option.map Scalar
+
+let private irType (m: ParsedModule) (id: uint32) : Ty =
+    match irTypeOpt m id with
+    | Some t -> t
+    | Option.None -> fail (sprintf "type %%%u is not a scalar or vector" id)
+
+let private irTyScalar = function
+    | Scalar s | Vec (s, _) -> s
+    | Ptr _ -> fail "unexpected flat pointer"
+
+let private irTyWidth = function
+    | Vec (_, n) -> n
+    | _ -> 1
+
+/// A scalar or vector type of a given width.
+let private shaped (kind: ScalarTy) (width: int) : Ty =
+    if width = 1 then Scalar kind else Vec (kind, width)
+
+let private zeroOf = function
+    | F32 -> CF32 0.0f
+    | I32 -> CI32 0
+    | U32 -> CU32 0u
+    | Bool -> CBool false
+
+/// The same constant in every lane.
+let private filled (ty: Ty) (c: Const) : Const =
+    match ty with
+    | Vec (_, n) -> CVec (List.replicate n c)
+    | _ -> c
+
+// --- Types and constants ----------------------------------------------------
+
+let private declareType (m: ParsedModule) (ins: RawInstr) : unit =
+    let ops = ins.Ops
+    let id = ops.[0]
+    let arity ok = if not ok then fail (sprintf "malformed type %%%u (opcode %u)" id ins.Op)
+    let add shape depth nodes bytes =
+        if depth > MaxTypeDepth then fail (sprintf "type %%%u is nested more than %d deep" id MaxTypeDepth)
+        if bytes > int64 Int32.MaxValue then fail (sprintf "type %%%u is too large" id)
+        m.Types.[id] <- { Shape = shape; Depth = depth; Nodes = nodes; Bytes = bytes }
+    let requireData (t: uint32) =
+        match shapeOf m t with
+        | SVoid | SFunc _ | SRuntimeArray _ -> fail (sprintf "type %%%u cannot contain %%%u" id t)
+        | _ -> ()
+    let stride (elem: TypeInfo) =
+        match decoration m id NoMember DecArrayStride with
+        | Some s ->
+            if s = 0u || s % 4u <> 0u || int64 s < elem.Bytes then fail (sprintf "invalid ArrayStride %u on %%%u" s id)
+            int64 s
+        | Option.None -> elem.Bytes
+    match ins.Op with
+    | OpTypeVoid ->
+        arity (ops.Length = 1)
+        add SVoid 1 1L 0L
+    | OpTypeBool ->
+        arity (ops.Length = 1)
+        add SBool 1 1L 4L
+    | OpTypeInt ->
+        arity (ops.Length = 3 && ops.[2] <= 1u)
+        if ops.[1] <> 32u then fail (sprintf "unsupported %u-bit integer type" ops.[1])
+        add (SInt (ops.[2] = 1u)) 1 1L 4L
+    | OpTypeFloat ->
+        arity (ops.Length = 2)
+        if ops.[1] <> 32u then fail (sprintf "unsupported %u-bit float type" ops.[1])
+        add SFloat 1 1L 4L
+    | OpTypeVector ->
+        arity (ops.Length = 3)
+        match shapeOf m ops.[1] with
+        | SBool | SInt _ | SFloat -> ()
+        | _ -> fail (sprintf "vector %%%u does not have scalar components" id)
+        if ops.[2] < 2u || ops.[2] > 4u then fail (sprintf "vector %%%u has %u components" id ops.[2])
+        add (SVec (ops.[1], int ops.[2])) 2 1L (4L * int64 ops.[2])
+    | OpTypeMatrix ->
+        arity (ops.Length = 3)
+        let column = typeInfo m ops.[1]
+        match column.Shape with
+        | SVec (e, _) when shapeOf m e = SFloat -> ()
+        | _ -> fail (sprintf "matrix %%%u does not have float vector columns" id)
+        if ops.[2] < 2u || ops.[2] > 4u then fail (sprintf "matrix %%%u has %u columns" id ops.[2])
+        add (SMat (ops.[1], int ops.[2])) 3 (int64 ops.[2]) (int64 ops.[2] * column.Bytes)
+    | OpTypeImage ->
+        arity (ops.Length = 8 || ops.Length = 9)
+        if shapeOf m ops.[1] <> SFloat then fail (sprintf "image %%%u is not a float image" id)
+        if ops.[2] <> Dim2D || ops.[4] <> 0u || ops.[5] <> 0u then
+            fail (sprintf "image %%%u is not a single-sampled, non-arrayed 2D image" id)
+        add SImage 2 1L 0L
+    | OpTypeSampler ->
+        arity (ops.Length = 1)
+        add SSampler 1 1L 0L
+    | OpTypeSampledImage ->
+        arity (ops.Length = 2)
+        if shapeOf m ops.[1] <> SImage then fail (sprintf "sampled image %%%u has no image type" id)
+        add (SSampledImage ops.[1]) 3 1L 0L
+    | OpTypeArray ->
+        arity (ops.Length = 3)
+        requireData ops.[1]
+        let elem = typeInfo m ops.[1]
+        let length =
+            match m.Consts.TryGetValue ops.[2] with
+            | true, { ConstType = t; Value = CWord w } ->
+                match shapeOf m t with
+                | SInt _ when w > 0u -> toInt "array length" w
+                | _ -> fail (sprintf "length of array %%%u is not a positive integer" id)
+            | true, _ -> fail (sprintf "length of array %%%u is not a positive integer" id)
+            | _ -> fail (sprintf "length %%%u of array %%%u is undefined, or refers forward or to itself" ops.[2] id)
+        add (SArray (ops.[1], length)) (elem.Depth + 1)
+            (satAdd 1L (satMul (int64 length) elem.Nodes)) (satMul (int64 length) (stride elem))
+    | OpTypeRuntimeArray ->
+        arity (ops.Length = 2)
+        requireData ops.[1]
+        let elem = typeInfo m ops.[1]
+        stride elem |> ignore
+        add (SRuntimeArray ops.[1]) (elem.Depth + 1) saturated 0L
+    | OpTypeStruct ->
+        let members = Array.sub ops 1 (ops.Length - 1)
+        let offsets = Array.zeroCreate<int64> members.Length
+        let mutable depth, nodes, extent = 0, 1L, 0L
+        for i in 0 .. members.Length - 1 do
+            match shapeOf m members.[i] with
+            | SRuntimeArray _ when i = members.Length - 1 -> ()
+            | _ -> requireData members.[i]
+            let info = typeInfo m members.[i]
+            let offset =
+                match decoration m id (uint32 i) DecOffset with
+                | Some o ->
+                    if o % 4u <> 0u then fail (sprintf "misaligned Offset %u in %%%u" o id)
+                    int64 o
+                | Option.None -> extent
+            offsets.[i] <- offset
+            depth <- max depth info.Depth
+            nodes <- satAdd nodes info.Nodes
+            extent <- max extent (satAdd offset info.Bytes)
+        // A trailing runtime array has no extent of its own, but its offset must still fit.
+        add (SStruct (members, offsets)) (depth + 1) nodes extent
+    | OpTypePointer ->
+        arity (ops.Length = 3)
+        add (SPtr (ops.[1], ops.[2])) ((typeInfo m ops.[2]).Depth + 1) 1L 0L
+    | OpTypeFunction ->
+        arity (ops.Length >= 2)
+        let depth = Seq.max [ for i in 1 .. ops.Length - 1 -> (typeInfo m ops.[i]).Depth ]
+        add (SFunc (ops.[1], Array.sub ops 2 (ops.Length - 2))) (depth + 1) 1L 0L
+    | op -> fail (sprintf "unsupported type opcode %u" op)
+
+let private constInfo (m: ParsedModule) (id: uint32) : SpvConst =
+    match m.Consts.TryGetValue id with
+    | true, c -> c
+    | _ -> fail (sprintf "constant %%%u is undefined, or refers forward or to itself" id)
+
+let private declareConst (m: ParsedModule) (ins: RawInstr) : unit =
+    let ops = ins.Ops
+    let tid, id = ops.[0], ops.[1]
+    let exact n = if ops.Length <> n then fail (sprintf "malformed constant %%%u" id)
+    let shape = shapeOf m tid
+    let mutable depth = 1
+    let value =
+        match ins.Op, shape with
+        | (OpConstantTrue | OpSpecConstantTrue), SBool ->
+            exact 2
+            CBoolean true
+        | (OpConstantFalse | OpSpecConstantFalse), SBool ->
+            exact 2
+            CBoolean false
+        | (OpConstant | OpSpecConstant), (SInt _ | SFloat) ->
+            exact 3
+            CWord ops.[2]
+        | (OpConstantNull | OpUndef), (SBool | SInt _ | SFloat | SVec _ | SMat _ | SArray _ | SStruct _) ->
+            exact 2
+            CZero
+        | (OpConstantComposite | OpSpecConstantComposite), (SVec _ | SMat _ | SArray _ | SStruct _) ->
+            let parts = Array.sub ops 2 (ops.Length - 2)
+            let count, partType =
+                match shape with
+                | SVec (e, n) | SMat (e, n) | SArray (e, n) -> n, (fun _ -> e)
+                | SStruct (members, _) -> members.Length, (fun i -> members.[i])
+                | _ -> fail "unexpected composite type"
+            if parts.Length <> count then
+                fail (sprintf "constant %%%u has %d constituents, expected %d" id parts.Length count)
+            for i in 0 .. count - 1 do
+                let part = constInfo m parts.[i]
+                if not (sameType m part.ConstType (partType i)) then
+                    fail (sprintf "constituent %d of constant %%%u has the wrong type" i id)
+                depth <- max depth (part.ConstDepth + 1)
+            if depth > MaxTypeDepth then fail (sprintf "constant %%%u is nested more than %d deep" id MaxTypeDepth)
+            CComp parts
+        | _ -> fail (sprintf "constant %%%u does not match its type" id)
+    m.Consts.[id] <- { ConstType = tid; Value = value; ConstDepth = depth }
+    if decoration m id NoMember DecBuiltIn = Some BuiltInWorkgroupSize then
+        let word part =
+            match constInfo m part with
+            | { Value = CWord w } -> toInt "workgroup size" w
+            | _ -> fail "WorkgroupSize is not an integer vector"
+        match value with
+        | CComp [| x; y; z |] -> m.WorkgroupSize <- Some (word x, word y, word z)
+        | _ -> fail "WorkgroupSize is not a three-component vector"
+
+// --- Control flow graphs ----------------------------------------------------
+
+let private isTerminator (op: uint32) =
+    match op with
+    | OpBranch | OpBranchConditional | OpSwitch | OpReturn | OpReturnValue
+    | OpKill | OpUnreachable | OpTerminateInvocation -> true
+    | _ -> false
+
+/// The labels a terminator can branch to.
+let private branchTargets (term: RawInstr) : uint32[] =
+    let ops = term.Ops
+    let arity ok = if not ok then fail (sprintf "malformed terminator (opcode %u)" term.Op)
+    match term.Op with
+    | OpBranch ->
+        arity (ops.Length = 1)
+        [| ops.[0] |]
+    | OpBranchConditional ->
+        arity (ops.Length = 3 || ops.Length = 5)
+        [| ops.[1]; ops.[2] |]
+    | OpSwitch ->
+        // Selectors are always 32-bit here, so each literal is one word.
+        arity (ops.Length >= 2 && ops.Length % 2 = 0)
+        [| for i in 1 .. 2 .. ops.Length - 1 -> ops.[i] |]
+    | OpReturnValue ->
+        arity (ops.Length = 1)
+        [||]
+    | _ ->
+        arity (ops.Length = 0)
+        [||]
+
+let private isLoopHeader (block: BasicBlock) =
+    match block.Merge with
+    | Some m -> m.Op = OpLoopMerge
+    | Option.None -> false
+
+let private dominates (fn: FuncInfo) (a: int) (b: int) : bool =
+    fn.DomStart.[a] <= fn.DomStart.[b] && fn.DomStart.[b] < fn.DomStart.[a] + fn.DomSize.[a]
+
+/// Validate a function's blocks and compute its dominators.
+let private analyzeFunction
+    (budget: Budget) (name: uint32) (resultType: uint32) (paramTypes: uint32[]) (paramIds: uint32[])
+    (blocks: BasicBlock[]) : FuncInfo =
+    let n = blocks.Length
+    let bad msg = fail (sprintf "function %%%u: %s" name msg)
+    let index = Dictionary<uint32, int>(n)
+    for i in 0 .. n - 1 do index.Add(blocks.[i].Label, i)
+    let find (label: uint32) : int =
+        match index.TryGetValue label with
+        | true, i -> i
+        | _ -> bad (sprintf "%%%u is not a block of this function" label)
+
+    let succs = blocks |> Array.map (fun b -> branchTargets b.Term |> Array.map find |> Array.distinct)
+    let predLists = Array.init n (fun _ -> List<int>())
+    for i in 0 .. n - 1 do
+        for s in succs.[i] do
+            if s = 0 then bad "branch to the entry block"
+            predLists.[s].Add i
+    let preds = predLists |> Array.map (fun l -> l.ToArray())
+
+    // Merge instructions
+    let merges = HashSet<int>()
+    for i in 0 .. n - 1 do
+        let block = blocks.[i]
+        match block.Merge with
+        | Some m ->
+            let isLoop = (m.Op = OpLoopMerge)
+            if (if isLoop then m.Ops.Length < 3 else m.Ops.Length <> 2) then bad "malformed merge instruction"
+            let merge = find m.Ops.[0]
+            if merge = i || merge = 0 then bad "a block cannot merge at itself or at the entry block"
+            if not (merges.Add merge) then bad (sprintf "%%%u is the merge block of two constructs" m.Ops.[0])
+            match block.Term.Op with
+            | OpBranchConditional -> ()
+            | OpBranch when isLoop -> ()
+            | OpSwitch when not isLoop -> ()
+            | _ -> bad (sprintf "merge instruction of %%%u does not match its terminator" block.Label)
+            if isLoop then
+                let cont = find m.Ops.[1]
+                if cont = merge || cont = 0 then bad "invalid continue target"
+        | Option.None -> if block.Term.Op = OpSwitch then bad "OpSwitch without OpSelectionMerge"
+
+    // Depth-first search from the entry, then over what it cannot reach. Every cycle has a
+    // back edge, which must lead to a loop header.
+    let state = Array.zeroCreate<byte> n // 0 unseen, 1 on the stack, 2 finished
+    let cursor = Array.zeroCreate<int> n
+    let postorder = List<int>(n)
+    let stack = Stack<int>()
+    let visit root =
+        state.[root] <- 1uy
+        stack.Push root
+        while stack.Count > 0 do
+            let u = stack.Peek()
+            if cursor.[u] < succs.[u].Length then
+                let v = succs.[u].[cursor.[u]]
+                cursor.[u] <- cursor.[u] + 1
+                if state.[v] = 0uy then
+                    state.[v] <- 1uy
+                    stack.Push v
+                elif state.[v] = 1uy && not (isLoopHeader blocks.[v]) then
+                    bad (sprintf "cycle through %%%u, which is not a loop header" blocks.[v].Label)
+            else
+                state.[u] <- 2uy
+                postorder.Add u
+                stack.Pop() |> ignore
+    if n > 0 then visit 0
+    let order = postorder.ToArray() |> Array.rev // Reverse postorder of the reachable blocks
+    for i in 0 .. n - 1 do
+        if state.[i] = 0uy then visit i
+
+    // Dominators, by Cooper, Harvey and Kennedy's iteration
+    let rank = Array.create n (-1)
+    for i in 0 .. order.Length - 1 do rank.[order.[i]] <- i
+    let idom = Array.create n (-1)
+    if n > 0 then idom.[0] <- 0
+    let intersect a b =
+        let mutable x = a
+        let mutable y = b
+        while x <> y do
+            budget.Work 1
+            if rank.[x] > rank.[y] then x <- idom.[x] else y <- idom.[y]
+        x
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for i in 1 .. order.Length - 1 do
+            let b = order.[i]
+            let mutable best = -1
+            for p in preds.[b] do
+                budget.Work 1
+                if idom.[p] >= 0 then best <- (if best < 0 then p else intersect best p)
+            if best <> idom.[b] then
+                idom.[b] <- best
+                changed <- true
+    let domSize = Array.zeroCreate<int> n
+    for i in order.Length - 1 .. -1 .. 0 do
+        let b = order.[i]
+        domSize.[b] <- domSize.[b] + 1
+        if i > 0 then domSize.[idom.[b]] <- domSize.[idom.[b]] + domSize.[b]
+    let domStart = Array.create n (-1)
+    let free = Array.zeroCreate<int> n // Where the next child's subtree starts
+    for i in 0 .. order.Length - 1 do
+        let b = order.[i]
+        if i = 0 then domStart.[b] <- 0
+        else
+            let parent = idom.[b]
+            domStart.[b] <- free.[parent]
+            free.[parent] <- free.[parent] + domSize.[b]
+        free.[b] <- domStart.[b] + 1
+
+    let phiEdges = Dictionary<struct (uint32 * uint32), List<PhiEdge>>()
+    let fn =
+        { ResultType = resultType; ParamTypes = paramTypes; ParamIds = paramIds
+          Blocks = blocks; BlockIndex = index; Preds = preds
+          DomStart = domStart; DomSize = domSize; PhiEdges = phiEdges }
+
+    // Loops and selections
+    let backEdges = Array.zeroCreate<int> n
+    for u in order do
+        for v in succs.[u] do
+            if rank.[u] >= rank.[v] then
+                if not (isLoopHeader blocks.[v]) || not (dominates fn v u) then bad "irreducible control flow"
+                let cont = find blocks.[v].Merge.Value.Ops.[1]
+                if domSize.[cont] = 0 || not (dominates fn cont u) then
+                    bad (sprintf "back edge to %%%u is outside its continue construct" blocks.[v].Label)
+                backEdges.[v] <- backEdges.[v] + 1
+                if backEdges.[v] > 1 then bad (sprintf "loop %%%u has more than one back edge" blocks.[v].Label)
+        match blocks.[u].Merge with
+        | Some m ->
+            let owned label =
+                let b = find label
+                domSize.[b] = 0 || dominates fn u b
+            if not (owned m.Ops.[0]) || (m.Op = OpLoopMerge && not (owned m.Ops.[1])) then
+                bad (sprintf "%%%u does not dominate its merge or continue block" blocks.[u].Label)
+        | Option.None -> ()
+
+    // Phis and variables
+    for i in 0 .. n - 1 do
+        let block = blocks.[i]
+        let mutable leading = true
+        let expected = lazy (HashSet<int>(preds.[i]))
+        for ins in block.Code do
+            if ins.Op <> OpPhi then leading <- false
+            if ins.Op = OpVariable && i <> 0 then bad "OpVariable outside the entry block"
+            if ins.Op = OpPhi then
+                let ops = ins.Ops
+                if not leading || i = 0 then bad (sprintf "misplaced OpPhi in %%%u" block.Label)
+                if ops.Length % 2 <> 0 || (ops.Length - 2) / 2 <> preds.[i].Length then
+                    bad (sprintf "OpPhi %%%u does not match the predecessors of its block" ops.[1])
+                let seen = HashSet<int>()
+                for j in 2 .. 2 .. ops.Length - 2 do
+                    let p = find ops.[j + 1]
+                    if not (expected.Value.Contains p) || not (seen.Add p) then
+                        bad (sprintf "OpPhi %%%u does not match the predecessors of its block" ops.[1])
+                    let key = struct (ops.[j + 1], block.Label)
+                    let edges =
+                        match phiEdges.TryGetValue key with
+                        | true, l -> l
+                        | _ ->
+                            let l = List<PhiEdge>()
+                            phiEdges.Add(key, l)
+                            l
+                    edges.Add { PhiId = ops.[1]; PhiType = ops.[0]; Incoming = ops.[j] }
+    fn
+
+// --- Module parser ----------------------------------------------------------
+
+/// The function being read.
+type private FnBuilder = {
+    Header: uint32[]
+    ParamList: List<struct (uint32 * uint32)>
+    Finished: List<BasicBlock>
+    Body: List<RawInstr>
+    /// Zero between blocks.
+    mutable Current: uint32
+    mutable Pending: RawInstr option
+}
+
+let private finishFunction (budget: Budget) (m: ParsedModule) (b: FnBuilder) : unit =
+    let result, id, fnType = b.Header.[0], b.Header.[1], b.Header.[3]
+    let paramTypes = [| for struct (t, _) in b.ParamList -> t |]
+    let paramIds = [| for struct (_, p) in b.ParamList -> p |]
+    match shapeOf m fnType with
+    | SFunc (declared, parameters) ->
+        if not (sameType m declared result)
+           || parameters.Length <> paramTypes.Length
+           || not (Array.forall2 (sameType m) parameters paramTypes) then
+            fail (sprintf "function %%%u does not match its type" id)
+    | _ -> fail (sprintf "function %%%u does not have a function type" id)
+    m.Funcs.Add(id, analyzeFunction budget id result paramTypes paramIds (b.Finished.ToArray()))
+
+let private parseModule (budget: Budget) (words: uint32[]) : ParsedModule =
     if words.Length < 5 then
         fail (sprintf "SPIR-V binary too short (%d words)" words.Length)
+    if words.Length > MaxWords then
+        fail (sprintf "SPIR-V binary too long (%d words, limit %d)" words.Length MaxWords)
     if words.[0] <> SpvMagic then
         fail (sprintf "invalid SPIR-V magic 0x%08x (expected 0x%08x)" words.[0] SpvMagic)
-    let version = words.[1]
-    let major = (version >>> 16) &&& 0xFFu
-    let minor = (version >>> 8) &&& 0xFFu
+    if (words.[1] &&& 0xFF0000FFu) <> 0u then
+        fail (sprintf "reserved bytes of SPIR-V version word 0x%08x are not zero" words.[1])
+    if words.[4] <> 0u then fail (sprintf "unsupported SPIR-V instruction schema %u" words.[4])
+    let major = (words.[1] >>> 16) &&& 0xFFu
+    let minor = (words.[1] >>> 8) &&& 0xFFu
     if major <> 1u || minor > 5u then
         fail (sprintf "unsupported SPIR-V version %u.%u (supported: 1.0–1.5)" major minor)
+    let bound = words.[3]
+    if bound > MaxIdBound then fail (sprintf "ID bound %u exceeds %u" bound MaxIdBound)
 
-    let instrs = List<RawInstr>()
+    let m =
+        { GlslExtId = Option.None; WorkgroupSize = Option.None
+          EntryPoints = List(); LocalSizes = Dictionary()
+          FragmentModes = HashSet(); UnsupportedModes = HashSet()
+          Names = Dictionary(); Decorations = Dictionary(); Types = Dictionary()
+          Consts = Dictionary(); Globals = Dictionary(); Funcs = Dictionary() }
+
+    let defined = HashSet<uint32>()
+    let define (id: uint32) =
+        if id = 0u || id >= bound then fail (sprintf "ID %%%u is outside the bound %u" id bound)
+        if not (defined.Add id) then fail (sprintf "ID %%%u is defined twice" id)
+        if defined.Count > MaxDefinitions then fail (sprintf "more than %d definitions" MaxDefinitions)
+
+    let decorate (target: uint32) (field: uint32) (dec: uint32) (extra: int) (operand: uint32) =
+        let add expected =
+            if extra <> expected then fail (sprintf "malformed decoration %u on %%%u" dec target)
+            if not (m.Decorations.TryAdd(struct (target, field, dec), operand)) then
+                fail (sprintf "decoration %u on %%%u is repeated" dec target)
+        match dec with
+        | DecBlock | DecBufferBlock | DecRowMajor -> add 0
+        | DecArrayStride | DecMatrixStride | DecBuiltIn | DecLocation | DecComponent
+        | DecBinding | DecDescriptorSet | DecOffset -> add 1
+        | DecNoContraction -> fail (sprintf "NoContraction decoration on %%%u is not supported" target)
+        | DecFPRoundingMode -> fail (sprintf "FPRoundingMode decoration on %%%u is not supported" target)
+        | DecFPFastMathMode -> fail (sprintf "FPFastMathMode decoration on %%%u is not supported" target)
+        | _ -> ()
+
+    let moduleInstr (ins: RawInstr) : unit =
+        let ops = ins.Ops
+        let need count = if ops.Length < count then fail (sprintf "malformed instruction (opcode %u)" ins.Op)
+        let exactly count = if ops.Length <> count then fail (sprintf "malformed instruction (opcode %u)" ins.Op)
+        /// The string that ends an instruction, with nothing after it.
+        let lastString start =
+            let s, next = decodeString ops start
+            exactly next
+            s
+        match ins.Op with
+        | OpCapability -> exactly 1
+        | OpExtension | OpSourceContinued | OpSourceExtension | OpModuleProcessed -> lastString 0 |> ignore
+        | OpSource ->
+            need 2
+            if ops.Length > 3 then lastString 3 |> ignore
+        | OpDecorateString -> lastString 2 |> ignore
+        | OpMemberDecorateString -> lastString 3 |> ignore
+        | OpString ->
+            need 2
+            lastString 1 |> ignore
+            define ops.[0]
+        | OpMemoryModel ->
+            exactly 2
+            if ops.[0] <> 0u then fail "only the Logical addressing model is supported"
+        | OpExtInstImport ->
+            need 2
+            define ops.[0]
+            if lastString 1 = "GLSL.std.450" then m.GlslExtId <- Some ops.[0]
+        | OpEntryPoint ->
+            need 3
+            if m.EntryPoints.Count = MaxEntryPoints then fail (sprintf "more than %d entry points" MaxEntryPoints)
+            let name, next = decodeString ops 2
+            let interfaceIds = Array.sub ops next (ops.Length - next)
+            m.EntryPoints.Add { ExecModel = ops.[0]; EntryFn = ops.[1]; EntryName = name; InterfaceIds = interfaceIds }
+        | OpExecutionMode ->
+            need 2
+            match ops.[1] with
+            | ExecModeLocalSize ->
+                if ops.Length <> 5 then fail "malformed LocalSize"
+                let size (u: uint32) =
+                    if u = 0u then fail "workgroup size is zero"
+                    toInt "workgroup size" u
+                m.LocalSizes.[ops.[0]] <- (size ops.[2], size ops.[3], size ops.[4])
+            | ExecModeOriginUpperLeft | ExecModeDepthReplacing ->
+                exactly 2
+                m.FragmentModes.Add ops.[0] |> ignore
+            | _ -> m.UnsupportedModes.Add ops.[0] |> ignore
+        | OpName ->
+            need 2
+            m.Names.[ops.[0]] <- lastString 1
+        | OpMemberName -> lastString 2 |> ignore
+        | OpDecorate ->
+            need 2
+            decorate ops.[0] NoMember ops.[1] (ops.Length - 2) (if ops.Length > 2 then ops.[2] else 0u)
+        | OpMemberDecorate ->
+            need 3
+            decorate ops.[0] ops.[1] ops.[2] (ops.Length - 3) (if ops.Length > 3 then ops.[3] else 0u)
+        | OpTypeVoid | OpTypeBool | OpTypeInt | OpTypeFloat | OpTypeVector | OpTypeMatrix | OpTypeImage
+        | OpTypeSampler | OpTypeSampledImage | OpTypeArray | OpTypeRuntimeArray | OpTypeStruct
+        | OpTypePointer | OpTypeFunction ->
+            need 1
+            define ops.[0]
+            declareType m ins
+        | OpConstantTrue | OpConstantFalse | OpConstant | OpConstantComposite | OpConstantNull
+        | OpSpecConstantTrue | OpSpecConstantFalse | OpSpecConstant | OpSpecConstantComposite | OpUndef ->
+            need 2
+            define ops.[1]
+            declareConst m ins
+        | OpVariable ->
+            need 3
+            define ops.[1]
+            match shapeOf m ops.[0] with
+            | SPtr (storage, pointee) when storage = ops.[2] && storage <> SCFunction ->
+                let init = if ops.Length > 3 then Some ops.[3] else Option.None
+                match init with
+                | Some c when not (sameType m (constInfo m c).ConstType pointee) ->
+                    fail (sprintf "initializer of %%%u has the wrong type" ops.[1])
+                | _ -> ()
+                m.Globals.Add(ops.[1], { PtrType = ops.[0]; Pointee = pointee; Storage = storage; Init = init })
+            | _ -> fail (sprintf "variable %%%u does not match its pointer type" ops.[1])
+        | op -> fail (sprintf "unsupported module-level opcode %u" op)
+
+    let mutable current : FnBuilder option = Option.None
+    let mutable blockCount = 0
     let mutable off = 5
     while off < words.Length do
-        let hdr = words.[off]
-        let wc = int (hdr >>> 16)
-        let op = hdr &&& 0xFFFFu
-        if wc < 1 then
+        let wordCount = int (words.[off] >>> 16)
+        let op = words.[off] &&& 0xFFFFu
+        if wordCount < 1 then
             fail (sprintf "invalid wordCount 0 at word %d" off)
-        if off + wc > words.Length then
-            fail (sprintf "instruction opcode %u at word %d overruns buffer (wc=%d, len=%d)" op off wc words.Length)
-        let ops =
-            if wc = 1 then [||]
-            else Array.sub words (off + 1) (wc - 1)
-        instrs.Add { Op = op; Ops = ops }
-        off <- off + wc
-
-    let mutable glslExtId = Option.None
-    let entryPoints = List<EntryPointInfo>()
-    let localSizes = Dictionary<uint32, int * int * int>()
-    let names = Dictionary<uint32, string>()
-    let memberNames = Dictionary<uint32 * uint32, string>()
-    let decs = Dictionary<uint32, List<uint32 * uint32[]>>()
-    let mDecs = Dictionary<uint32 * uint32, List<uint32 * uint32[]>>()
-    let rawTypes = Dictionary<uint32, RawInstr>()
-    let rawConsts = Dictionary<uint32, RawInstr>()
-    let globalVars = List<uint32 * uint32 * uint32 * uint32 option>()
-    let funcs = Dictionary<uint32, FuncInfo>()
-
-    let addDec target d extra =
-        match decs.TryGetValue target with
-        | true, l -> l.Add(d, extra)
-        | _ ->
-            let l = List()
-            l.Add(d, extra)
-            decs.[target] <- l
-
-    let addMDec sty midx d extra =
-        let k = (sty, midx)
-        match mDecs.TryGetValue k with
-        | true, l -> l.Add(d, extra)
-        | _ ->
-            let l = List()
-            l.Add(d, extra)
-            mDecs.[k] <- l
-
-    let mutable curFunc : FuncInfo option = Option.None
-    let mutable curBlk : BasicBlock option = Option.None
-
-    for ins in instrs do
-        match curFunc with
-        | Option.None ->
-            match ins.Op with
-            | op when op = OpCapability || op = OpMemoryModel || op = OpNop -> ()
-            | op when op = OpExtInstImport && ins.Ops.Length >= 2 ->
-                let s, _ = decodeString ins.Ops 1
-                if s = "GLSL.std.450" then glslExtId <- Some ins.Ops.[0]
-            | op when op = OpEntryPoint && ins.Ops.Length >= 3 ->
-                let model = ins.Ops.[0]
-                let fnId = ins.Ops.[1]
-                let name, nextIdx = decodeString ins.Ops 2
-                let iface = if nextIdx < ins.Ops.Length then Array.sub ins.Ops nextIdx (ins.Ops.Length - nextIdx) else [||]
-                entryPoints.Add { ExecModel = model; FnId = fnId; Name = name; InterfaceIds = iface }
-            | op when op = OpExecutionMode && ins.Ops.Length >= 2 ->
-                let fnId = ins.Ops.[0]
-                let mode = ins.Ops.[1]
-                if mode = ExecModeLocalSize && ins.Ops.Length >= 5 then
-                    localSizes.[fnId] <- (int ins.Ops.[2], int ins.Ops.[3], int ins.Ops.[4])
-            | op when op = OpName && ins.Ops.Length >= 2 ->
-                let s, _ = decodeString ins.Ops 1
-                names.[ins.Ops.[0]] <- s
-            | op when op = OpMemberName && ins.Ops.Length >= 3 ->
-                let s, _ = decodeString ins.Ops 2
-                memberNames.[(ins.Ops.[0], ins.Ops.[1])] <- s
-            | op when op = OpDecorate && ins.Ops.Length >= 2 ->
-                let extra = if ins.Ops.Length > 2 then Array.sub ins.Ops 2 (ins.Ops.Length - 2) else [||]
-                addDec ins.Ops.[0] ins.Ops.[1] extra
-            | op when op = OpMemberDecorate && ins.Ops.Length >= 3 ->
-                let extra = if ins.Ops.Length > 3 then Array.sub ins.Ops 3 (ins.Ops.Length - 3) else [||]
-                addMDec ins.Ops.[0] ins.Ops.[1] ins.Ops.[2] extra
-            | op when op = OpTypeVoid || op = OpTypeBool || op = OpTypeInt || op = OpTypeFloat
-                   || op = OpTypeVector || op = OpTypeMatrix || op = OpTypeImage || op = OpTypeSampler
-                   || op = OpTypeSampledImage || op = OpTypeArray || op = OpTypeRuntimeArray
-                   || op = OpTypeStruct || op = OpTypePointer || op = OpTypeFunction ->
-                if ins.Ops.Length >= 1 then rawTypes.[ins.Ops.[0]] <- ins
-            | op when op = OpConstantTrue || op = OpConstantFalse || op = OpConstant
-                   || op = OpConstantComposite || op = OpConstantNull
-                   || op = OpSpecConstantTrue || op = OpSpecConstantFalse
-                   || op = OpSpecConstant || op = OpSpecConstantComposite || op = OpUndef ->
-                if ins.Ops.Length >= 2 then rawConsts.[ins.Ops.[1]] <- ins
-            | op when op = OpVariable && ins.Ops.Length >= 3 ->
-                let initOpt = if ins.Ops.Length >= 4 then Some ins.Ops.[3] else Option.None
-                globalVars.Add(ins.Ops.[0], ins.Ops.[1], ins.Ops.[2], initOpt)
-            | op when op = OpFunction && ins.Ops.Length >= 4 ->
-                let fi = { FnId = ins.Ops.[1]; EntryLabel = 0u; Blocks = Dictionary(); BlockOrder = List() }
-                curFunc <- Some fi
-                curBlk <- Option.None
-            | _ -> ()
-        | Some fi ->
-            match ins.Op with
-            | op when op = OpFunctionParameter -> ()
-            | op when op = OpLabel && ins.Ops.Length >= 1 ->
-                let lbl = ins.Ops.[0]
-                if fi.BlockOrder.Count = 0 then
-                    funcs.[fi.FnId] <- fi
-                let blk = { LabelId = lbl; Instrs = []; MergeOp = Option.None; Term = Option.None }
-                let fi' = if fi.EntryLabel = 0u then { fi with EntryLabel = lbl } else fi
-                funcs.[fi'.FnId] <- fi'
-                fi'.Blocks.[lbl] <- blk
-                fi'.BlockOrder.Add lbl
-                curFunc <- Some fi'
-                curBlk <- Some blk
-            | op when op = OpFunctionEnd ->
-                funcs.[fi.FnId] <- fi
-                curFunc <- Option.None
-                curBlk <- Option.None
-            | op when op = OpSelectionMerge || op = OpLoopMerge ->
-                curBlk |> Option.iter (fun b -> b.MergeOp <- Some ins)
-            | op when op = OpBranch || op = OpBranchConditional || op = OpSwitch
-                   || op = OpReturn || op = OpKill || op = OpUnreachable || op = OpTerminateInvocation ->
-                curBlk |> Option.iter (fun b -> b.Term <- Some ins)
+        if wordCount > words.Length - off then
+            fail (sprintf "instruction opcode %u at word %d overruns buffer (wc=%d, len=%d)" op off wordCount words.Length)
+        let ins = { Op = op; Ops = Array.sub words (off + 1) (wordCount - 1) }
+        let ops = ins.Ops
+        off <- off + wordCount
+        match op, current with
+        | (OpNop | OpLine | OpNoLine), _ ->
+            if ops.Length <> (if op = OpLine then 3 else 0) then
+                fail (sprintf "malformed instruction (opcode %u)" op)
+        | OpFunction, Option.None ->
+            if ops.Length <> 4 then fail "malformed OpFunction"
+            define ops.[1]
+            if m.Funcs.Count = MaxFunctions then fail (sprintf "more than %d functions" MaxFunctions)
+            current <-
+                Some { Header = ops; ParamList = List(); Finished = List(); Body = List()
+                       Current = 0u; Pending = Option.None }
+        | _, Option.None -> moduleInstr ins
+        | OpFunctionParameter, Some fn ->
+            if ops.Length <> 2 || fn.Current <> 0u || fn.Finished.Count > 0 then fail "misplaced OpFunctionParameter"
+            define ops.[1]
+            fn.ParamList.Add(struct (ops.[0], ops.[1]))
+        | OpLabel, Some fn ->
+            if ops.Length <> 1 then fail "malformed OpLabel"
+            if fn.Current <> 0u then fail (sprintf "block %%%u has no terminator" fn.Current)
+            define ops.[0]
+            blockCount <- blockCount + 1
+            if blockCount > MaxBlocks then fail (sprintf "more than %d blocks" MaxBlocks)
+            fn.Current <- ops.[0]
+        | OpFunctionEnd, Some fn ->
+            if fn.Current <> 0u then fail (sprintf "block %%%u has no terminator" fn.Current)
+            finishFunction budget m fn
+            current <- Option.None
+        | _, Some fn ->
+            if fn.Current = 0u then fail (sprintf "opcode %u outside a block" op)
+            match op with
+            | OpFunction -> fail "nested OpFunction"
+            | OpSelectionMerge | OpLoopMerge ->
+                if fn.Pending.IsSome then fail (sprintf "block %%%u has two merge instructions" fn.Current)
+                fn.Pending <- Some ins
+            | _ when isTerminator op ->
+                fn.Finished.Add { Label = fn.Current; Code = fn.Body.ToArray(); Merge = fn.Pending; Term = ins }
+                fn.Body.Clear()
+                fn.Pending <- Option.None
+                fn.Current <- 0u
             | _ ->
-                match curBlk with
-                | Some b ->
-                    fi.Blocks.[b.LabelId] <- { b with Instrs = b.Instrs @ [ ins ] }
-                    curBlk <- Some fi.Blocks.[b.LabelId]
-                | Option.None -> ()
+                if fn.Pending.IsSome then
+                    fail (sprintf "merge instruction of %%%u is not followed by its terminator" fn.Current)
+                match op with
+                | OpStore | OpCopyMemory | OpCopyMemorySized | OpImageWrite | OpControlBarrier
+                | OpMemoryBarrier | OpAtomicStore | OpLifetimeStart | OpLifetimeStop -> ()
+                | _ when op >= OpEmitVertex && op <= OpEndStreamPrimitive -> ()
+                | _ ->
+                    if ops.Length < 2 then fail (sprintf "malformed instruction (opcode %u)" op)
+                    define ops.[1]
+                fn.Body.Add ins
+    if current.IsSome then fail "missing OpFunctionEnd"
+    m
 
-    // Resolve types & constants lazily (handles forward pointer references in structs)
-    let types = Dictionary<uint32, SpvTy>()
-    let consts = Dictionary<uint32, SpvConst>()
+// --- Lowering representation ------------------------------------------------
 
-    let rec resolveConst (cid: uint32) : SpvConst =
-        match consts.TryGetValue cid with
-        | true, c -> c
-        | _ ->
-            match rawConsts.TryGetValue cid with
-            | false, _ -> fail (sprintf "unknown constant %%%u" cid)
-            | true, ins ->
-                let c =
-                    match ins.Op with
-                    | op when op = OpConstantTrue || op = OpSpecConstantTrue -> CTrue
-                    | op when op = OpConstantFalse || op = OpSpecConstantFalse -> CFalse
-                    | op when op = OpConstantNull || op = OpUndef -> CNull
-                    | op when op = OpConstant || op = OpSpecConstant ->
-                        let ty = resolveTy ins.Ops.[0]
-                        let bits = if ins.Ops.Length >= 3 then ins.Ops.[2] else 0u
-                        match ty with
-                        | SFloat _ -> CFloat bits
-                        | SInt (_, s) -> CInt(bits, s)
-                        | SBool -> if bits <> 0u then CTrue else CFalse
-                        | _ -> CInt(bits, false)
-                    | op when op = OpConstantComposite || op = OpSpecConstantComposite ->
-                        let ms = if ins.Ops.Length > 2 then Array.sub ins.Ops 2 (ins.Ops.Length - 2) else [||]
-                        CComp ms
-                    | _ -> CNull
-                consts.[cid] <- c
-                c
+type private Index =
+    | Fixed of int
+    /// An unsigned IR value.
+    | Dynamic of ValueId
 
-    and evalConstU32 (cid: uint32) : uint32 =
-        match resolveConst cid with
-        | CInt (b, _) -> b
-        | CNull -> 0u
-        | CTrue -> 1u
-        | CFalse -> 0u
-        | other -> fail (sprintf "expected integer constant %%%u, got %A" cid other)
+/// Function-scope storage of any expandable type.
+type private LocalTarget =
+    | LScalar of slot: ValueId * ty: Ty
+    | LMat of columnSlots: ValueId[] * columnTy: Ty
+    | LAgg of LocalTarget[]
 
-    and resolveTy (tid: uint32) : SpvTy =
-        match types.TryGetValue tid with
-        | true, t -> t
-        | _ ->
-            match rawTypes.TryGetValue tid with
-            | false, _ -> fail (sprintf "unknown type %%%u" tid)
-            | true, ins ->
-                let t =
-                    match ins.Op with
-                    | op when op = OpTypeVoid -> SVoid
-                    | op when op = OpTypeBool -> SBool
-                    | op when op = OpTypeInt -> SInt(int ins.Ops.[1], ins.Ops.[2] <> 0u)
-                    | op when op = OpTypeFloat -> SFloat(int ins.Ops.[1])
-                    | op when op = OpTypeVector -> SVec(resolveTy ins.Ops.[1], int ins.Ops.[2])
-                    | op when op = OpTypeMatrix -> SMat(resolveTy ins.Ops.[1], int ins.Ops.[2])
-                    | op when op = OpTypeImage ->
-                        let sampledTy = resolveTy ins.Ops.[1]
-                        let dim = ins.Ops.[2]
-                        let sampled = if ins.Ops.Length >= 7 then ins.Ops.[6] else 1u
-                        SImage(sampledTy, dim, sampled)
-                    | op when op = OpTypeSampler -> SSampler
-                    | op when op = OpTypeSampledImage -> SSampledImage(resolveTy ins.Ops.[1])
-                    | op when op = OpTypeArray -> SArray(resolveTy ins.Ops.[1], int (evalConstU32 ins.Ops.[2]))
-                    | op when op = OpTypeRuntimeArray -> SRuntimeArray(resolveTy ins.Ops.[1])
-                    | op when op = OpTypeStruct ->
-                        let members =
-                            if ins.Ops.Length > 1 then
-                                Array.init (ins.Ops.Length - 1) (fun i -> resolveTy ins.Ops.[i + 1])
-                            else [||]
-                        SStruct(tid, members)
-                    | op when op = OpTypePointer -> SPtr(ins.Ops.[1], resolveTy ins.Ops.[2])
-                    | op when op = OpTypeFunction ->
-                        let ret = resolveTy ins.Ops.[1]
-                        let ps =
-                            if ins.Ops.Length > 2 then
-                                Array.init (ins.Ops.Length - 2) (fun i -> resolveTy ins.Ops.[i + 2])
-                            else [||]
-                        SFunc(ret, ps)
-                    | op -> fail (sprintf "unsupported type opcode %u" op)
-                types.[tid] <- t
-                t
+type private IoSink =
+    | Location of int
+    | SystemValue of uint32
 
-    // Resolve all types and constants eagerly now
-    for kv in rawTypes do resolveTy kv.Key |> ignore
-    for kv in rawConsts do resolveConst kv.Key |> ignore
+/// One scalar or vector stage input or output. Outputs are write-only in the IR, so each has
+/// a local that always holds what was last stored.
+type private IoSlot = { Sink: IoSink; SlotTy: Ty; Shadow: LocalTarget option }
 
-    {
-        GlslExtId = glslExtId
-        EntryPoints = List.ofSeq entryPoints
-        LocalSizes = localSizes
-        Names = names
-        MemberNames = memberNames
-        Decorations = decs
-        MemberDecorations = mDecs
-        Types = types
-        Consts = consts
-        GlobalVars = globalVars
-        Funcs = funcs
-    }
+type private MemSpace =
+    | MUniform of set: int * binding: int
+    | MBuffer of binding: int * elem: Ty
+    | MShared
+
+/// A byte address, as a constant plus an optional unsigned value.
+type private MemLoc = {
+    Base: int
+    Offset: ValueId option
+    /// MatrixStride of the enclosing member, or zero.
+    MatStride: int
+}
+
+type private LowerVal =
+    | VScalar of ValueId * Ty // Or a vector
+    | VMat of columns: ValueId[] * columnTy: Ty
+    | VAgg of LowerVal[]
+    | VImage of binding: int
+    | VSampler of binding: int
+    | VSampled of binding: int * sampler: int option
+    | VPtr of Pointer * pointee: uint32
+
+and private Pointer =
+    | PLocal of LocalTarget * path: Index list
+    | PIo of IoSlot * path: Index list
+    /// A whole interface block. Its members are resolved when they are accessed.
+    | PIoBlock of variable: uint32
+    | PMemory of MemSpace * MemLoc
+    | PResource of LowerVal
+
+[<Struct>]
+type private Definition = { ValueType: uint32; Lowered: LowerVal; DefinedIn: int }
+
+/// The state of one inlined call. Repeated calls share nothing.
+type private Frame = {
+    Fn: FuncInfo
+    IsEntry: bool
+    Values: Dictionary<uint32, Definition>
+    PhiSlots: Dictionary<uint32, LocalTarget>
+    Visited: HashSet<uint32>
+    ReturnSlot: LocalTarget option
+    /// Index of the block being lowered.
+    mutable At: int
+}
+
+/// How control leaves a region that has been lowered.
+type private Flow =
+    /// At the end of the IR block, to the region's own stop label.
+    | Falls
+    /// Never at the end of the IR block.
+    | Leaves
+    /// At the end of the IR block, to the merge block of an enclosing construct, or out of an
+    /// inlined function if the label is zero. Nothing else may run before that.
+    | Escapes of uint32
+
+type private LoopMode =
+    /// The continue target does nothing, so continuing is an IR Continue.
+    | Direct
+    /// There is one edge to the continue target, which is lowered in place.
+    | Inline
+    /// The body is an inner IR loop that breaks to the continue construct after it.
+    | Split
+
+type private LoopContext = {
+    LoopHeader: uint32
+    LoopMerge: uint32
+    LoopContinue: uint32
+    Mode: LoopMode
+    /// False in the continue construct.
+    InBody: bool
+    MergeReached: bool ref
+    ContinueReached: bool ref
+    /// Set before breaking out of a Split body to the merge block.
+    ExitFlag: ValueId option ref
+}
+
+type private SwitchContext = {
+    SwitchMerge: uint32
+    Targets: HashSet<uint32>
+    Started: HashSet<uint32>
+    /// Flags of the targets that an earlier case falls through to.
+    FallFlags: Dictionary<uint32, ValueId>
+}
+
+type private Context = {
+    /// Label at which the region ends, or zero.
+    Stop: uint32
+    /// Enclosing merge blocks, up to the innermost loop.
+    Outer: uint32 list
+    Loop: LoopContext option
+    Switch: SwitchContext option
+}
+
+type private Step =
+    | Enter of uint32 * Context
+    | Done of Flow
+
+let private combine (a: Flow) (b: Flow) : Flow =
+    match a, b with
+    | Leaves, other | other, Leaves -> other
+    | _ when a = b -> a
+    | _ -> fail "unsupported control flow: a return or break is not the last thing its construct does"
+
+/// The value an IR instruction defines.
+let private resultOf (i: Instr) : struct (ValueId * Ty) voption =
+    match i with
+    | Instr.Const (v, t, _) | Instr.Bin (v, t, _, _, _) | Instr.Un (v, t, _, _) | Instr.Extract (v, t, _, _)
+    | Instr.Insert (v, t, _, _, _) | Instr.Compose (v, t, _) | Instr.Select (v, t, _, _, _)
+    | Instr.AllocLocal (v, t) | Instr.LoadLocal (v, t, _) | Instr.LoadInput (v, t, _) | Instr.LoadBuiltin (v, t, _)
+    | Instr.LoadUniform (v, t, _, _) | Instr.LoadUniformOffset (v, t, _, _, _) | Instr.LoadBuffer (v, t, _, _)
+    | Instr.SampleTexture (v, t, _, _) | Instr.SampleTextureLod (v, t, _, _, _)
+    | Instr.SampleTextureWithSampler (v, t, _, _, _) | Instr.SampleTextureLodWithSampler (v, t, _, _, _, _)
+    | Instr.TexelFetch (v, t, _, _, _) | Instr.TextureSize (v, t, _, _) | Instr.Dfdx (v, t, _) | Instr.Dfdy (v, t, _)
+    | Instr.LoadShared (v, t, _) | Instr.AtomicBuffer (v, t, _, _, _, _) | Instr.AtomicShared (v, t, _, _, _)
+    | Instr.LoadImage (v, t, _, _) | Instr.MatrixTimesVector (v, t, _, _) -> ValueSome (struct (v, t))
+    | _ -> ValueNone
+
+/// SPIR-V values are usable wherever their block dominates, such as after the loop that
+/// defines them, but IR values only within their own IR block. Pass the others through locals.
+let private repairScopes (budget: Budget) (nextId: int) (body: Block) : Block * int =
+    let mutable next = nextId
+    let fresh () =
+        let v = next
+        next <- next + 1
+        v
+    let visible = HashSet<ValueId>()
+    let types = Dictionary<ValueId, Ty>()
+    let slots = Dictionary<ValueId, ValueId>()
+    let hide (scope: List<ValueId>) = for v in scope do visible.Remove v |> ignore
+
+    let note v =
+        if not (visible.Contains v) && not (slots.ContainsKey v) then slots.Add(v, fresh ())
+        v
+    let rec scan (block: Block) =
+        let scope = List<ValueId>()
+        for i in block.Instrs do
+            match i with
+            | Instr.If (c, t, e) ->
+                note c |> ignore
+                scan t
+                scan e
+            | Instr.Loop b -> scan b
+            | _ -> Optimize.mapInstr note i |> ignore
+            match resultOf i with
+            | ValueSome (struct (v, t)) ->
+                visible.Add v |> ignore
+                types.[v] <- t
+                scope.Add v
+            | ValueNone -> ()
+        hide scope
+    scan body
+
+    if slots.Count = 0 then (body, next)
+    else
+        let rec rewrite (block: Block) : Block =
+            let scope = List<ValueId>()
+            let out = List<Instr>()
+            let add i =
+                budget.Instruction()
+                out.Add i
+            let read v =
+                if visible.Contains v then v
+                else
+                    let r = fresh ()
+                    add (Instr.LoadLocal (r, types.[v], slots.[v]))
+                    r
+            for i in block.Instrs do
+                match i with
+                | Instr.If (c, t, e) ->
+                    let cond = read c
+                    out.Add(Instr.If (cond, rewrite t, rewrite e))
+                | Instr.Loop b -> out.Add(Instr.Loop (rewrite b))
+                | _ ->
+                    let renamed = Optimize.mapInstr read i
+                    out.Add renamed
+                match resultOf i with
+                | ValueSome (struct (v, _)) ->
+                    visible.Add v |> ignore
+                    scope.Add v
+                    match slots.TryGetValue v with
+                    | true, slot -> add (Instr.StoreLocal (slot, v))
+                    | _ -> ()
+                | ValueNone -> ()
+            hide scope
+            { Instrs = List.ofSeq out }
+        let rewritten = rewrite body
+        let allocs = [ for KeyValue (v, slot) in slots -> Instr.AllocLocal (slot, types.[v]) ]
+        { Instrs = allocs @ rewritten.Instrs }, next
 
 // --- Entry point lowering ---------------------------------------------------
 
-let private decodeEntryPoint (pm: ParsedModule) (ep: EntryPointInfo) : Kernel =
-    let stage =
-        match ep.ExecModel with
-        | m when m = ExecVertex -> Stage.Vertex
-        | m when m = ExecFragment -> Stage.Fragment
-        | m when m = ExecGLCompute ->
-            match pm.LocalSizes.TryGetValue ep.FnId with
-            | true, sz -> Stage.Compute sz
-            | _ -> Stage.Compute (1, 1, 1)
-        | other -> fail (sprintf "unsupported execution model %u" other)
+let private stageOf (m: ParsedModule) (ep: EntryPointInfo) : Stage =
+    match ep.ExecModel with
+    | ExecVertex -> Stage.Vertex
+    | ExecFragment -> Stage.Fragment
+    | ExecGLCompute ->
+        match m.WorkgroupSize, m.LocalSizes.TryGetValue(ep.EntryFn) with
+        | Some size, _ -> Stage.Compute size
+        | _, (true, size) -> Stage.Compute size
+        | _ -> Stage.Compute (1, 1, 1)
+    | other -> fail (sprintf "unsupported execution model %u" other)
 
-    let fn =
-        match pm.Funcs.TryGetValue ep.FnId with
-        | true, f -> f
-        | _ -> fail (sprintf "entry point function %%%u not found" ep.FnId)
+let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointInfo) : Kernel =
+    let stage = stageOf m ep
+    let shape id = shapeOf m id
+    let irOf id = irType m id
 
-    let getDec target decId =
-        match pm.Decorations.TryGetValue target with
-        | true, ls ->
-            ls |> Seq.tryPick (fun (d, extra) -> if d = decId then Some extra else Option.None)
-        | _ -> Option.None
+    let functionOf (id: uint32) : FuncInfo =
+        match m.Funcs.TryGetValue id with
+        | true, f when f.Blocks.Length > 0 -> f
+        | true, _ -> fail (sprintf "function %%%u has no body" id)
+        | _ -> fail (sprintf "function %%%u not found" id)
+    let entryFn = functionOf ep.EntryFn
+    if shape entryFn.ResultType <> SVoid || entryFn.ParamIds.Length > 0 then
+        fail (sprintf "entry point '%s' has parameters or a result" ep.EntryName)
+    if m.UnsupportedModes.Contains ep.EntryFn then
+        fail (sprintf "entry point '%s' has an unsupported execution mode" ep.EntryName)
+    if (ep.ExecModel <> ExecFragment && m.FragmentModes.Contains ep.EntryFn)
+       || (ep.ExecModel <> ExecGLCompute && m.LocalSizes.ContainsKey ep.EntryFn) then
+        fail (sprintf "entry point '%s' has an execution mode of another stage" ep.EntryName)
 
-    let hasDec target decId = (getDec target decId).IsSome
+    // --- IR emission ---
 
-    let getMDec sty midx decId =
-        match pm.MemberDecorations.TryGetValue((sty, uint32 midx)) with
-        | true, ls ->
-            ls |> Seq.tryPick (fun (d, extra) -> if d = decId then Some extra else Option.None)
-        | _ -> Option.None
+    let mutable nextId = 0
+    let fresh () : ValueId =
+        let v = nextId
+        nextId <- nextId + 1
+        v
+    /// Runs once before the body: locals, their initial values, and constants.
+    let prologue = List<Instr>()
+    let mutable out = prologue
+    let mutable nesting = 0
+    let emit (i: Instr) =
+        budget.Instruction()
+        out.Add i
+    let value (make: ValueId -> Instr) : ValueId =
+        let v = fresh ()
+        emit (make v)
+        v
+    let inPrologue (f: unit -> 'T) : 'T =
+        let saved = out
+        out <- prologue
+        let result = f ()
+        out <- saved
+        result
+    let nested (f: unit -> 'T) : 'T =
+        nesting <- nesting + 1
+        if nesting > MaxNesting then fail (sprintf "control flow and calls are nested more than %d deep" MaxNesting)
+        let result = f ()
+        nesting <- nesting - 1
+        result
+    let capture (f: unit -> unit) : Block =
+        nested (fun () ->
+            let saved = out
+            let mine = List<Instr>()
+            out <- mine
+            f ()
+            out <- saved
+            { Instrs = List.ofSeq mine })
+    let emptyBlock : Block = { Instrs = [] }
 
-    let getIntDec target decId defaultVal =
-        match getDec target decId with
-        | Some e when e.Length >= 1 -> int e.[0]
-        | _ -> defaultVal
+    let constant ty c = value (fun v -> Instr.Const (v, ty, c))
+    let u32 (n: int) = constant (Scalar U32) (CU32 (uint32 n))
+    let bin ty op a b = value (fun v -> Instr.Bin (v, ty, op, a, b))
+    let un ty op a = value (fun v -> Instr.Un (v, ty, op, a))
+    let select ty c a b = value (fun v -> Instr.Select (v, ty, c, a, b))
+    let extract (x: ValueId) (ty: Ty) (lane: int) = value (fun v -> Instr.Extract (v, Scalar (irTyScalar ty), x, lane))
+    let loadSlot ty slot = value (fun v -> Instr.LoadLocal (v, ty, slot))
+    let newSlot (ty: Ty) : ValueId = inPrologue (fun () -> value (fun v -> Instr.AllocLocal (v, ty)))
+    /// A local boolean that is initially false.
+    let newFlag () : ValueId =
+        let slot = newSlot (Scalar Bool)
+        inPrologue (fun () -> emit (Instr.StoreLocal (slot, constant (Scalar Bool) (CBool false))))
+        slot
+    let setFlag slot b = emit (Instr.StoreLocal (slot, constant (Scalar Bool) (CBool b)))
 
-    let getName id fallback =
-        match pm.Names.TryGetValue id with
+    /// Vectors composed of one repeated scalar.
+    let splats = Dictionary<ValueId, ValueId>()
+    let compose (ty: Ty) (lanes: ValueId list) : ValueId =
+        let v = value (fun v -> Instr.Compose (v, ty, lanes))
+        if List.length (List.distinct lanes) = 1 then splats.[v] <- List.head lanes
+        v
+
+    /// Reinterpret the bits of each lane.
+    let castKind (x: ValueId) (ty: Ty) (kind: ScalarTy) : ValueId =
+        let from = irTyScalar ty
+        let width = irTyWidth ty
+        if from = kind then x
+        else
+            let asFloat =
+                match from with
+                | F32 -> x
+                | I32 -> un (shaped F32 width) UnOp.BitcastIToF x
+                | U32 -> un (shaped F32 width) UnOp.BitcastUToF x
+                | Bool -> fail "cannot reinterpret a boolean"
+            match kind with
+            | F32 -> asFloat
+            | I32 -> un (shaped I32 width) UnOp.BitcastFToI asFloat
+            | U32 -> un (shaped U32 width) UnOp.BitcastFToU asFloat
+            | Bool -> fail "cannot reinterpret as a boolean"
+
+    // --- Aggregates and locals ---
+
+    let requireExpandable (tid: uint32) =
+        let nodes = (typeInfo m tid).Nodes
+        if nodes > MaxAggregateNodes then
+            fail (sprintf "type %%%u is too large to expand (limit %d values)" tid MaxAggregateNodes)
+        budget.Work(int nodes)
+
+    let rec allocate (tid: uint32) : LocalTarget =
+        match shape tid with
+        | SBool | SInt _ | SFloat | SVec _ ->
+            let ty = irOf tid
+            LScalar (newSlot ty, ty)
+        | SMat (column, n) ->
+            let ty = irOf column
+            LMat (Array.init n (fun _ -> newSlot ty), ty)
+        | SArray (elem, n) -> LAgg (Array.init n (fun _ -> allocate elem))
+        | SStruct (members, _) -> LAgg (Array.map allocate members)
+        | _ -> fail (sprintf "type %%%u cannot be held in a local variable or value" tid)
+    let newLocal (tid: uint32) : LocalTarget =
+        requireExpandable tid
+        allocate tid
+
+    let zeroVector ty = constant ty (filled ty (zeroOf (irTyScalar ty)))
+    let rec zeroValue (tid: uint32) : LowerVal =
+        match shape tid with
+        | SBool | SInt _ | SFloat | SVec _ ->
+            let ty = irOf tid
+            VScalar (zeroVector ty, ty)
+        | SMat (column, n) ->
+            let ty = irOf column
+            VMat (Array.init n (fun _ -> zeroVector ty), ty)
+        | SArray (elem, n) -> VAgg (Array.init n (fun _ -> zeroValue elem))
+        | SStruct (members, _) -> VAgg (Array.map zeroValue members)
+        | _ -> fail (sprintf "type %%%u has no zero value" tid)
+
+    let rec selectValue (cond: ValueId) (a: LowerVal) (b: LowerVal) : LowerVal =
+        budget.Work 1
+        match a, b with
+        | VScalar (x, ty), VScalar (y, other) when ty = other -> VScalar (select ty cond x y, ty)
+        | VMat (xs, ty), VMat (ys, other) when ty = other && xs.Length = ys.Length ->
+            VMat (Array.map2 (select ty cond) xs ys, ty)
+        | VAgg xs, VAgg ys when xs.Length = ys.Length -> VAgg (Array.map2 (selectValue cond) xs ys)
+        | _ -> fail "cannot select between these values"
+
+    let isAt (index: ValueId) (i: int) = bin (Scalar Bool) BinOp.Eq index (u32 i)
+    let checkBounds i n = if i < 0 || i >= n then fail (sprintf "index %d is out of bounds (length %d)" i n)
+
+    /// One of n values. A dynamic index that is out of bounds gives the first.
+    let pick (n: int) (index: Index) (get: int -> LowerVal) : LowerVal =
+        match index with
+        | Fixed i ->
+            checkBounds i n
+            get i
+        | Dynamic d ->
+            let mutable result = get 0
+            for i in 1 .. n - 1 do
+                let candidate = get i
+                result <- selectValue (isAt d i) candidate result
+            result
+
+    let rec project (v: LowerVal) (path: Index list) : LowerVal =
+        match path, v with
+        | [], _ -> v
+        | index :: rest, VScalar (x, (Vec (k, n) as ty)) ->
+            project (pick n index (fun i -> VScalar (extract x ty i, Scalar k))) rest
+        | index :: rest, VMat (columns, ty) -> project (pick columns.Length index (fun i -> VScalar (columns.[i], ty))) rest
+        | index :: rest, VAgg parts -> project (pick parts.Length index (fun i -> parts.[i])) rest
+        | _ -> fail "index into a value that has no components"
+
+    let insertLane (vector: ValueId) (ty: Ty) (index: Index) (x: ValueId) : ValueId =
+        let insert into i = value (fun v -> Instr.Insert (v, ty, into, i, x))
+        match index with
+        | Fixed i ->
+            checkBounds i (irTyWidth ty)
+            insert vector i
+        | Dynamic d ->
+            let mutable result = vector
+            for i in 0 .. irTyWidth ty - 1 do
+                let inserted = insert result i
+                result <- select ty (isAt d i) inserted result
+            result
+
+    let rec loadLocal (target: LocalTarget) (path: Index list) : LowerVal =
+        budget.Work 1
+        match target, path with
+        | LScalar (slot, ty), _ -> project (VScalar (loadSlot ty slot, ty)) path
+        | LMat (columns, ty), [] -> VMat (Array.map (loadSlot ty) columns, ty)
+        | LMat (columns, ty), index :: rest ->
+            pick columns.Length index (fun i -> loadLocal (LScalar (columns.[i], ty)) rest)
+        | LAgg parts, [] -> VAgg (parts |> Array.map (fun part -> loadLocal part []))
+        | LAgg parts, index :: rest -> pick parts.Length index (fun i -> loadLocal parts.[i] rest)
+
+    /// Store where the guard, if any, is true. A dynamic index that is out of bounds stores nothing.
+    let rec storeLocal (target: LocalTarget) (path: Index list) (guard: ValueId option) (v: LowerVal) : unit =
+        budget.Work 1
+        let write slot ty x =
+            let stored =
+                match guard with
+                | Some g -> select ty g x (loadSlot ty slot)
+                | Option.None -> x
+            emit (Instr.StoreLocal (slot, stored))
+        let each n index (store: int -> ValueId option -> unit) =
+            match index with
+            | Fixed i ->
+                checkBounds i n
+                store i guard
+            | Dynamic d ->
+                for i in 0 .. n - 1 do
+                    let hit = isAt d i
+                    let both =
+                        match guard with
+                        | Some g -> bin (Scalar Bool) BinOp.And g hit
+                        | Option.None -> hit
+                    store i (Some both)
+        match target, path, v with
+        | LScalar (slot, ty), [], VScalar (x, other) when ty = other -> write slot ty x
+        | LScalar (slot, (Vec (k, _) as ty)), [ index ], VScalar (x, Scalar other) when k = other ->
+            write slot ty (insertLane (loadSlot ty slot) ty index x)
+        | LMat (columns, ty), [], VMat (xs, other) when ty = other && columns.Length = xs.Length ->
+            for i in 0 .. xs.Length - 1 do write columns.[i] ty xs.[i]
+        | LMat (columns, ty), index :: rest, _ ->
+            each columns.Length index (fun i g -> storeLocal (LScalar (columns.[i], ty)) rest g v)
+        | LAgg parts, [], VAgg xs when parts.Length = xs.Length ->
+            for i in 0 .. xs.Length - 1 do storeLocal parts.[i] [] guard xs.[i]
+        | LAgg parts, index :: rest, _ -> each parts.Length index (fun i g -> storeLocal parts.[i] rest g v)
+        | _ -> fail "stored value does not match its variable"
+
+    // --- Constants ---
+
+    let constants = Dictionary<uint32, LowerVal>()
+    let scalarConst (id: uint32) : Const =
+        let c = constInfo m id
+        match c.Value, irOf c.ConstType with
+        | CZero, ty -> zeroOf (irTyScalar ty)
+        | CBoolean b, _ -> CBool b
+        | CWord w, Scalar F32 -> CF32 (BitConverter.UInt32BitsToSingle w)
+        | CWord w, Scalar I32 -> CI32 (int32 w)
+        | CWord w, Scalar U32 -> CU32 w
+        | _ -> fail (sprintf "constant %%%u is not a scalar" id)
+    let rec buildConst (id: uint32) : LowerVal =
+        let c = constInfo m id
+        match c.Value, shape c.ConstType with
+        | CZero, _ -> zeroValue c.ConstType
+        | CComp parts, SVec _ ->
+            let ty = irOf c.ConstType
+            VScalar (constant ty (CVec [ for p in parts -> scalarConst p ]), ty)
+        | CComp parts, SMat (column, _) ->
+            let columnOf p =
+                match buildConst p with
+                | VScalar (v, _) -> v
+                | _ -> fail (sprintf "matrix constant %%%u has an invalid column" id)
+            VMat (Array.map columnOf parts, irOf column)
+        | CComp parts, _ -> VAgg (Array.map buildConst parts)
+        | _ ->
+            let ty = irOf c.ConstType
+            VScalar (constant ty (scalarConst id), ty)
+    let constValue (id: uint32) : LowerVal =
+        match constants.TryGetValue id with
+        | true, v -> v
+        | _ ->
+            requireExpandable (constInfo m id).ConstType
+            let v = inPrologue (fun () -> buildConst id)
+            constants.Add(id, v)
+            v
+
+    // --- Stage inputs and outputs ---
+
+    let interfaceIds = HashSet<uint32>(ep.InterfaceIds)
+    let nameOf id fallback =
+        match m.Names.TryGetValue id with
         | true, s when s <> "" -> s
         | _ -> fallback
+    let ioMembers (g: GlobalVar) : uint32[] option =
+        match shape g.Pointee with
+        | SStruct (members, _) -> Some members
+        | _ -> Option.None
+    let ioBuiltIn variable (g: GlobalVar) field =
+        if field = NoMember then decoration m variable NoMember DecBuiltIn
+        else decoration m g.Pointee field DecBuiltIn
+    let ioType (g: GlobalVar) field =
+        match ioMembers g with
+        | Some members when field <> NoMember -> members.[int field]
+        | _ -> g.Pointee
+    let ioLocation variable (g: GlobalVar) field : int =
+        // NoMember if the variable is not a block, as is right for its own decorations.
+        let owner = if field = NoMember then variable else g.Pointee
+        if defaultArg (decoration m owner field DecComponent) 0u <> 0u then
+            fail (sprintf "Component decoration on %%%u is not supported" variable)
+        let first () = toInt "location" (defaultArg (decoration m variable NoMember DecLocation) 0u)
+        if field = NoMember then first ()
+        else
+            match decoration m g.Pointee field DecLocation with
+            | Some l -> toInt "location" l
+            | Option.None -> toInt "location" (uint32 (first ()) + field)
 
-    let rec spvTySize (t: SpvTy) : int =
-        match t with
-        | SVoid -> 0
-        | SBool | SInt _ | SFloat _ -> 4
-        | SVec (_, n) -> n * 4
-        | SMat (col, cols) -> cols * (alignUp (spvTySize col) 16)
-        | SArray (elem, len) -> len * (spvTySize elem)
-        | SStruct (tid, members) ->
-            let mutable maxEnd = 0
-            for i in 0 .. members.Length - 1 do
-                let off =
-                    match getMDec tid i DecOffset with
-                    | Some e when e.Length >= 1 -> int e.[0]
-                    | _ -> maxEnd
-                let endOff = off + spvTySize members.[i]
-                if endOff > maxEnd then maxEnd <- endOff
-            maxEnd
-        | _ -> 4
+    let ioSlots = Dictionary<struct (uint32 * uint32), IoSlot>()
+    let ioSlot (variable: uint32) (field: uint32) : IoSlot =
+        match ioSlots.TryGetValue(struct (variable, field)) with
+        | true, slot -> slot
+        | _ ->
+            let g = m.Globals.[variable]
+            let tid = ioType g field
+            let ty = irOf tid
+            let sink =
+                match ioBuiltIn variable g field with
+                | Some b -> SystemValue b
+                | Option.None -> Location (ioLocation variable g field)
+            let shadow =
+                if g.Storage = SCInput then Option.None
+                else
+                    match sink, ty with
+                    | Location _, _
+                    | SystemValue BuiltInPosition, Vec (F32, 4)
+                    | SystemValue BuiltInFragDepth, Scalar F32 -> ()
+                    | SystemValue b, _ -> fail (sprintf "unsupported output BuiltIn %u, or its type" b)
+                    let local = newLocal tid
+                    // Lanes that were never stored are undefined, but should not vary between runs.
+                    inPrologue (fun () -> storeLocal local [] Option.None (zeroValue tid))
+                    Some local
+            let slot = { Sink = sink; SlotTy = ty; Shadow = shadow }
+            ioSlots.Add(struct (variable, field), slot)
+            slot
 
-    let getArrayStride (arrTypeId: uint32) (elemTy: SpvTy) : int =
-        match getDec arrTypeId DecArrayStride with
-        | Some e when e.Length >= 1 -> int e.[0]
-        | _ -> spvTySize elemTy
+    let loadSystemValue (builtin: uint32) (ty: Ty) (path: Index list) : LowerVal =
+        let load t b = value (fun v -> Instr.LoadBuiltin (v, t, b))
+        let require expected = if ty <> expected then fail (sprintf "BuiltIn %u has the wrong type" builtin)
+        let triple x y z =
+            require (Vec (U32, 3))
+            match path with
+            | [ Fixed i ] when i >= 0 && i < 3 -> VScalar (load (Scalar U32) (List.item i [ x; y; z ]), Scalar U32)
+            | _ ->
+                let lanes = [ for b in [ x; y; z ] -> load (Scalar U32) b ]
+                project (VScalar (compose ty lanes, ty)) path
+        let integer b =
+            if ty <> Scalar I32 && ty <> Scalar U32 then fail (sprintf "BuiltIn %u has the wrong type" builtin)
+            project (VScalar (load ty b, ty)) path
+        match builtin with
+        | BuiltInLocalInvocationId -> triple Builtin.WorkitemIdX Builtin.WorkitemIdY Builtin.WorkitemIdZ
+        | BuiltInWorkgroupId -> triple Builtin.WorkgroupIdX Builtin.WorkgroupIdY Builtin.WorkgroupIdZ
+        | BuiltInGlobalInvocationId ->
+            triple Builtin.GlobalInvocationIdX Builtin.GlobalInvocationIdY Builtin.GlobalInvocationIdZ
+        | BuiltInNumWorkgroups -> triple Builtin.NumWorkgroupsX Builtin.NumWorkgroupsY Builtin.NumWorkgroupsZ
+        | BuiltInVertexIndex -> integer Builtin.VertexIndex
+        | BuiltInInstanceIndex -> integer Builtin.InstanceIndex
+        | BuiltInFragCoord ->
+            require (Vec (F32, 4))
+            project (VScalar (load ty Builtin.FragCoord, ty)) path
+        | BuiltInFrontFacing ->
+            require (Scalar Bool)
+            project (VScalar (load ty Builtin.FrontFacing, ty)) path
+        | other -> fail (sprintf "unsupported input BuiltIn %u" other)
 
-    // Track raw array type IDs for stride lookup
-    let rawArrayTypeId (spvTy: SpvTy) (ptrTyIdOpt: uint32 option) = Option.None
+    let loadIo (slot: IoSlot) (path: Index list) : LowerVal =
+        match slot.Shadow, slot.Sink with
+        | Some local, _ -> loadLocal local path
+        | Option.None, Location l ->
+            project (VScalar (value (fun v -> Instr.LoadInput (v, slot.SlotTy, l)), slot.SlotTy)) path
+        | Option.None, SystemValue b -> loadSystemValue b slot.SlotTy path
 
-    // IR emission state
-    let mutable nextId = 0
-    let fresh () = let i = nextId in nextId <- nextId + 1; i
-
-    let topDecls = List<Instr>()          // AllocLocal + initializers placed at entry start
-    let mutable curOut = List<Instr>()
-    let emit ins = curOut.Add ins
-    let emitConst (t: Ty) (c: Const) =
-        let v = fresh ()
-        emit (Instr.Const(v, t, c))
-        v
-    let emitF32 f = emitConst (Scalar F32) (CF32 f)
-    let emitI32 i = emitConst (Scalar I32) (CI32 i)
-    let emitU32 u = emitConst (Scalar U32) (CU32 u)
-    let emitBool b = emitConst (Scalar Bool) (CBool b)
-
-    let withBlock (f: unit -> unit) : Block =
-        let prev = curOut
-        let next = List<Instr>()
-        curOut <- next
-        f ()
-        curOut <- prev
-        { Instrs = List.ofSeq next }
+    let storeIo (slot: IoSlot) (path: Index list) (v: LowerVal) : unit =
+        match slot.Shadow with
+        | Option.None -> fail "store to a stage input"
+        | Some local ->
+            storeLocal local path Option.None v
+            // The IR stores whole outputs, so a store to some lanes repeats the others.
+            let whole = if path.IsEmpty then v else loadLocal local []
+            match whole, slot.Sink with
+            | VScalar (x, _), Location l -> emit (Instr.StoreOutput (l, x))
+            | VScalar (x, _), SystemValue BuiltInPosition -> emit (Instr.StoreBuiltin (Builtin.Position, x))
+            | VScalar (x, _), SystemValue _ -> emit (Instr.StoreBuiltin (Builtin.FragDepth, x))
+            | _ -> fail "stage output is not a scalar or vector"
 
     let inputDecls = List<InputDecl>()
     let outputDecls = List<OutputDecl>()
+    let locations = HashSet<struct (uint32 * int)>()
+    for id in interfaceIds do
+        match m.Globals.TryGetValue id with
+        | true, g when g.Storage = SCInput || g.Storage = SCOutput ->
+            let isInput = (g.Storage = SCInput)
+            let fields =
+                match ioMembers g with
+                | Some members -> [| for i in 0 .. members.Length - 1 -> uint32 i |]
+                | Option.None -> [| NoMember |]
+            for field in fields do
+                if (ioBuiltIn id g field).IsNone then
+                    let l = ioLocation id g field
+                    let ty = irOf (ioType g field)
+                    if not (locations.Add(struct (g.Storage, l))) then fail (sprintf "location %d is used twice" l)
+                    let name =
+                        let whole = nameOf id (sprintf "%s_%d" (if isInput then "in" else "out") l)
+                        if field = NoMember then whole else sprintf "%s_%u" whole field
+                    if isInput then inputDecls.Add { Index = l; Ty = ty; Name = name }
+                    else outputDecls.Add { Index = l; Ty = ty; Name = name }
+        | true, _ -> ()
+        | _ -> fail (sprintf "interface variable %%%u not found" id)
+
+    // --- Buffers and shared memory ---
+
     let uniformDecls = List<UniformDecl>()
     let bufferDecls = List<BufferDecl>()
     let textureDecls = List<TextureDecl>()
-    let seenUniforms = HashSet<int * int>()
-    let seenBuffers = HashSet<int>()
-    let seenTextures = HashSet<int>()
     let mutable sharedBytes = 0
 
-    let vals = Dictionary<uint32, LowerVal>()
-    let arrayStrides = Dictionary<uint32, int>()
+    let addBytes (loc: MemLoc) (bytes: int64) : MemLoc =
+        let total = int64 loc.Base + bytes
+        if total < 0L || total > int64 Int32.MaxValue then fail "memory offset is out of range"
+        { loc with Base = int total }
+    let addScaled (loc: MemLoc) (index: Index) (stride: int64) : MemLoc =
+        match index with
+        | Fixed i -> addBytes loc (int64 i * stride)
+        | Dynamic d ->
+            if stride > int64 Int32.MaxValue then fail "stride is out of range"
+            let scaled = if stride = 1L then d else bin (Scalar U32) BinOp.Mul d (u32 (int stride))
+            let offset =
+                match loc.Offset with
+                | Some o -> bin (Scalar U32) BinOp.Add o scaled
+                | Option.None -> scaled
+            { loc with Offset = Some offset }
+    let byteOffset (loc: MemLoc) : ValueId =
+        match loc.Offset with
+        | Option.None -> u32 loc.Base
+        | Some o when loc.Base = 0 -> o
+        | Some o -> bin (Scalar U32) BinOp.Add o (u32 loc.Base)
 
-    // Capture ArrayStride decorations keyed by the SpvTy? No, store by typeId when walking structs/pointers!
-    let ptrTypeIds = Dictionary<uint32, uint32>() // varId -> ptrTyId
+    let arrayStride (space: MemSpace) (tid: uint32) (elem: uint32) : int64 =
+        match decoration m tid NoMember DecArrayStride, space with
+        | Some s, _ -> int64 s
+        | Option.None, MShared -> (typeInfo m elem).Bytes
+        | _ -> fail (sprintf "array %%%u in a buffer has no ArrayStride" tid)
+    let columnStride (space: MemSpace) (loc: MemLoc) (column: uint32) : int64 =
+        let size = (typeInfo m column).Bytes
+        match loc.MatStride, space with
+        | 0, MShared -> size
+        | 0, _ -> fail "matrix in a buffer has no MatrixStride"
+        | s, _ ->
+            if s % 4 <> 0 || int64 s < size then fail (sprintf "invalid MatrixStride %d" s)
+            int64 s
+    let memberLoc (space: MemSpace) (tid: uint32) (loc: MemLoc) (i: int) : MemLoc =
+        let field = uint32 i
+        match shape tid with
+        | SStruct (_, offsets) ->
+            if space <> MShared && (decoration m tid field DecOffset).IsNone then
+                fail (sprintf "member %d of %%%u in a buffer has no Offset" i tid)
+            if (decoration m tid field DecRowMajor).IsSome then fail "row-major matrices are not supported"
+            let stride = toInt "MatrixStride" (defaultArg (decoration m tid field DecMatrixStride) 0u)
+            let moved = addBytes loc offsets.[i]
+            { moved with MatStride = stride }
+        | _ -> fail (sprintf "type %%%u is not a structure" tid)
 
-    // Register global variables
-    for (ptrTyId, varId, sc, initOpt) in pm.GlobalVars do
-        ptrTypeIds.[varId] <- ptrTyId
-        let pointee =
-            match pm.Types.[ptrTyId] with
-            | SPtr (_, p) -> p
-            | other -> other
-        match sc with
-        | c when c = SCInput ->
-            match getDec varId DecBuiltIn with
-            | Some extra when extra.Length >= 1 ->
-                vals.[varId] <- VPtr (PBuiltinIn(extra.[0], Option.None))
-            | _ ->
-                match pointee with
-                | SStruct (sty, _) ->
-                    vals.[varId] <- VPtr (PBuiltinIn(BuiltInPosition, Option.None))
-                | _ ->
-                    let loc = getIntDec varId DecLocation 0
-                    let irTy = tyToIr pointee
-                    if not (inputDecls |> Seq.exists (fun d -> d.Index = loc)) then
-                        inputDecls.Add { Index = loc; Ty = irTy; Name = getName varId (sprintf "in_%d" loc) }
-                    vals.[varId] <- VPtr (PInput(loc, irTy, Option.None))
+    let stepMemory (space: MemSpace) (tid: uint32) (loc: MemLoc) (index: Index) : MemLoc =
+        match shape tid, index with
+        | SStruct _, Fixed i -> memberLoc space tid loc i
+        | (SArray (elem, _) | SRuntimeArray elem), _ -> addScaled loc index (arrayStride space tid elem)
+        | SMat (column, _), _ -> addScaled loc index (columnStride space loc column)
+        | SVec _, _ -> addScaled loc index 4L
+        | _ -> fail (sprintf "invalid index into type %%%u" tid)
 
-        | c when c = SCOutput ->
-            match getDec varId DecBuiltIn with
-            | Some extra when extra.Length >= 1 ->
-                vals.[varId] <- VPtr (PBuiltinOut extra.[0])
-            | _ ->
-                match pointee with
-                | SStruct (sty, members) ->
-                    // Check for gl_PerVertex with BuiltIn Position
-                    let hasPos =
-                        [ 0 .. members.Length - 1 ]
-                        |> List.exists (fun i ->
-                            match getMDec sty i DecBuiltIn with
-                            | Some e when e.Length >= 1 && e.[0] = BuiltInPosition -> true
-                            | _ -> false)
-                    if hasPos then
-                        vals.[varId] <- VPtr (PBuiltinOut BuiltInPosition)
-                    else
-                        let loc = getIntDec varId DecLocation 0
-                        let irTy = tyToIr members.[0]
-                        if not (outputDecls |> Seq.exists (fun d -> d.Index = loc)) then
-                            outputDecls.Add { Index = loc; Ty = irTy; Name = getName varId (sprintf "out_%d" loc) }
-                        vals.[varId] <- VPtr (POutput(loc, irTy, Option.None))
-                | _ ->
-                    let loc = getIntDec varId DecLocation 0
-                    let irTy = tyToIr pointee
-                    if not (outputDecls |> Seq.exists (fun d -> d.Index = loc)) then
-                        outputDecls.Add { Index = loc; Ty = irTy; Name = getName varId (sprintf "out_%d" loc) }
-                    vals.[varId] <- VPtr (POutput(loc, irTy, Option.None))
+    let requireHostType space ty =
+        if space <> MShared && irTyScalar ty = Bool then fail "booleans cannot be in a buffer"
+    let loadLeaf (space: MemSpace) (ty: Ty) (loc: MemLoc) : ValueId =
+        requireHostType space ty
+        let offset = byteOffset loc
+        match space with
+        | MUniform (set, binding) -> value (fun v -> Instr.LoadUniformOffset (v, ty, set, binding, offset))
+        | MShared -> value (fun v -> Instr.LoadShared (v, ty, offset))
+        | MBuffer (binding, elem) ->
+            // Backends index the buffer by its declared element, so only its kind is changed.
+            let stored = if irTyWidth ty = irTyWidth elem then elem else ty
+            let x = value (fun v -> Instr.LoadBuffer (v, stored, binding, offset))
+            castKind x stored (irTyScalar ty)
+    let storeLeaf (space: MemSpace) (ty: Ty) (loc: MemLoc) (x: ValueId) : unit =
+        requireHostType space ty
+        let offset = byteOffset loc
+        match space with
+        | MUniform _ -> fail "store to a uniform buffer"
+        | MShared -> emit (Instr.StoreShared (offset, x))
+        | MBuffer (binding, elem) ->
+            let stored = if irTyWidth ty = irTyWidth elem then castKind x ty (irTyScalar elem) else x
+            emit (Instr.StoreBuffer (binding, offset, stored))
 
-        | c when c = SCUniform || c = SCStorageBuffer ->
-            let set = getIntDec varId DecDescriptorSet 0
-            let binding = getIntDec varId DecBinding 0
-            let isSsbo =
-                c = SCStorageBuffer
-                || (match pointee with
-                    | SStruct (sty, members) ->
-                        hasDec sty DecBufferBlock
-                        || (members |> Array.exists (function SRuntimeArray _ -> true | _ -> false))
-                    | SRuntimeArray _ -> true
-                    | _ -> false)
-            if isSsbo then
-                let elemIrTy =
-                    match pointee with
-                    | SStruct (_, members) when members.Length > 0 ->
-                        match members.[0] with
-                        | SRuntimeArray el ->
-                            match tyToIrOpt el with Some t -> t | Option.None -> Scalar U32
-                        | SArray (el, _) ->
-                            match tyToIrOpt el with Some t -> t | Option.None -> Scalar U32
-                        | el ->
-                            match tyToIrOpt el with Some t -> t | Option.None -> Scalar U32
-                    | SRuntimeArray el -> match tyToIrOpt el with Some t -> t | Option.None -> Scalar U32
-                    | _ -> Scalar U32
-                if seenBuffers.Add binding then
-                    bufferDecls.Add { Binding = binding; ElementTy = elemIrTy; Name = getName varId (sprintf "buf_%d" binding) }
-                let z0 = fresh ()
-                topDecls.Add(Instr.Const(z0, Scalar U32, CU32 0u))
-                vals.[varId] <- VPtr (PBuffer(binding, elemIrTy, z0, Some 0, pointee))
-            else
-                if seenUniforms.Add(set, binding) then
-                    uniformDecls.Add { Set = set; Binding = binding; Ty = Vec(U32, 4); Name = getName varId (sprintf "ubo_%d_%d" set binding) }
-                let z0 = fresh ()
-                topDecls.Add(Instr.Const(z0, Scalar U32, CU32 0u))
-                vals.[varId] <- VPtr (PUniform(set, binding, z0, Some 0, pointee))
-
-        | c when c = SCUniformConstant ->
-            let binding = getIntDec varId DecBinding 0
-            match pointee with
-            | SSampledImage _ ->
-                if seenTextures.Add binding then
-                    textureDecls.Add { Binding = binding; Name = getName varId (sprintf "tex_%d" binding) }
-                vals.[varId] <- VImgRef(binding, false)
-            | SImage _ ->
-                if seenTextures.Add binding then
-                    textureDecls.Add { Binding = binding; Name = getName varId (sprintf "img_%d" binding) }
-                vals.[varId] <- VImgRef(binding, true)
-            | SSampler ->
-                vals.[varId] <- VSampRef binding
-            | _ -> ()
-
-        | c when c = SCWorkgroup ->
-            let byteSz = max 4 (spvTySize pointee)
-            let baseOff = alignUp sharedBytes 4
-            sharedBytes <- baseOff + byteSz
-            let z0 = fresh ()
-            topDecls.Add(Instr.Const(z0, Scalar U32, CU32 (uint32 baseOff)))
-            vals.[varId] <- VPtr (PShared(baseOff, z0, Some baseOff, pointee))
-
-        | c when c = SCPrivate ->
-            // Allocate as function-scope local in entry block
-            let rec allocLocalTarget (t: SpvTy) : LocalTarget =
-                match t with
-                | SBool | SInt _ | SFloat _ | SVec _ ->
-                    let irTy = tyToIr t
-                    let s = fresh ()
-                    topDecls.Add(Instr.AllocLocal(s, irTy))
-                    LScalar(s, irTy)
-                | SMat (SVec (el, rows), cols) ->
-                    let colTy = Vec(scalarToIr el, rows)
-                    let colsArr = Array.init cols (fun _ ->
-                        let s = fresh ()
-                        topDecls.Add(Instr.AllocLocal(s, colTy))
-                        s)
-                    LMat(colsArr, cols, rows)
-                | SArray (el, len) ->
-                    let eTy = tyToIr el
-                    let arr = Array.init len (fun _ ->
-                        let s = fresh ()
-                        topDecls.Add(Instr.AllocLocal(s, eTy))
-                        s)
-                    LArr(arr, eTy)
-                | SStruct (tid, members) ->
-                    LStruct(members |> Array.map allocLocalTarget, tid)
-                | other -> fail (sprintf "unsupported private variable type %A" other)
-            vals.[varId] <- VPtr (PLocal(allocLocalTarget pointee, []))
-
-        | _ -> ()
-
-    // Helper: emit a SPIR-V constant into current block
-    let rec emitSpvConst (cid: uint32) (ty: SpvTy) : LowerVal =
-        let rec emitZero = function
-            | SBool -> VScalar(emitBool false, Scalar Bool)
-            | SInt (_, true) -> VScalar(emitI32 0, Scalar I32)
-            | SInt (_, false) -> VScalar(emitU32 0u, Scalar U32)
-            | SFloat _ -> VScalar(emitF32 0.0f, Scalar F32)
-            | SVec (e, n) ->
-                let s = scalarToIr e
-                let z =
-                    match s with
-                    | F32 -> CF32 0.0f | I32 -> CI32 0 | U32 -> CU32 0u | Bool -> CBool false
-                VScalar(emitConst (Vec(s, n)) (CVec (List.replicate n z)), Vec(s, n))
-            | SMat (SVec (e, rows), cols) ->
-                let colTy = Vec(scalarToIr e, rows)
-                let colArr = Array.init cols (fun _ ->
-                    emitConst colTy (CVec (List.replicate rows (CF32 0.0f))))
-                VMat(colArr, cols, rows)
-            | SArray (el, len) ->
-                let eTy = tyToIr el
-                let z =
-                    match irTyScalar eTy with
-                    | F32 -> CF32 0.0f | I32 -> CI32 0 | U32 -> CU32 0u | Bool -> CBool false
-                let arr = Array.init len (fun _ ->
-                    match eTy with
-                    | Scalar _ -> emitConst eTy z
-                    | Vec (_, n) -> emitConst eTy (CVec (List.replicate n z))
-                    | _ -> emitI32 0)
-                VArr(arr, eTy)
-            | SStruct (tid, members) ->
-                VStruct(members |> Array.map emitZero, tid)
-            | other -> fail (sprintf "unsupported zero constant type %A" other)
-
-        match pm.Consts.TryGetValue cid with
-        | false, _ -> emitZero ty
-        | true, sc ->
-            match sc, ty with
-            | CNull, _ -> emitZero ty
-            | CTrue, _ -> VScalar(emitBool true, Scalar Bool)
-            | CFalse, _ -> VScalar(emitBool false, Scalar Bool)
-            | CInt (b, true), _ -> VScalar(emitI32 (int32 b), Scalar I32)
-            | CInt (b, false), _ -> VScalar(emitU32 b, Scalar U32)
-            | CFloat b, _ -> VScalar(emitF32 (BitConverter.UInt32BitsToSingle b), Scalar F32)
-            | CComp members, SVec (e, n) ->
-                let s = scalarToIr e
-                let cs =
-                    members |> Array.toList |> List.map (fun mid ->
-                        match pm.Consts.[mid] with
-                        | CTrue -> CBool true
-                        | CFalse -> CBool false
-                        | CInt (b, true) -> CI32 (int32 b)
-                        | CInt (b, false) -> CU32 b
-                        | CFloat b -> CF32 (BitConverter.UInt32BitsToSingle b)
-                        | CNull ->
-                            match s with
-                            | F32 -> CF32 0.0f | I32 -> CI32 0 | U32 -> CU32 0u | Bool -> CBool false
-                        | _ -> fail "invalid vector constant member")
-                VScalar(emitConst (Vec(s, n)) (CVec cs), Vec(s, n))
-            | CComp members, SMat (colTy, cols) ->
-                let rows = match colTy with SVec (_, r) -> r | _ -> 4
-                let colVals = members |> Array.map (fun mid ->
-                    match emitSpvConst mid colTy with
-                    | VScalar (v, _) -> v
-                    | _ -> fail "invalid matrix constant column")
-                VMat(colVals, cols, rows)
-            | CComp members, SArray (elTy, _) ->
-                let eIr = tyToIr elTy
-                let elVals = members |> Array.map (fun mid ->
-                    match emitSpvConst mid elTy with
-                    | VScalar (v, _) -> v
-                    | _ -> fail "invalid array constant element")
-                VArr(elVals, eIr)
-            | CComp members, SStruct (tid, mTys) ->
-                let fVals = Array.init members.Length (fun i -> emitSpvConst members.[i] mTys.[i])
-                VStruct(fVals, tid)
-            | _ -> emitZero ty
-
-    let getVal (id: uint32) : LowerVal =
-        match vals.TryGetValue id with
-        | true, v -> v
+    let rec loadMemory (space: MemSpace) (tid: uint32) (loc: MemLoc) : LowerVal =
+        match shape tid with
+        | SMat (column, n) ->
+            let ty = irOf column
+            VMat (Array.init n (fun i -> loadLeaf space ty (stepMemory space tid loc (Fixed i))), ty)
+        | SArray (elem, n) -> VAgg (Array.init n (fun i -> loadMemory space elem (stepMemory space tid loc (Fixed i))))
+        | SStruct (members, _) ->
+            VAgg (members |> Array.mapi (fun i t -> loadMemory space t (stepMemory space tid loc (Fixed i))))
         | _ ->
-            match pm.Consts.TryGetValue id with
-            | true, c ->
-                let ty =
-                    match c with
-                    | CTrue | CFalse -> SBool
-                    | CInt (_, s) -> SInt(32, s)
-                    | CFloat _ -> SFloat 32
-                    | _ -> fail (sprintf "composite constant %%%u needs type context" id)
-                emitSpvConst id ty
-            | _ -> fail (sprintf "undefined SPIR-V value %%%u" id)
+            let ty = irOf tid
+            VScalar (loadLeaf space ty loc, ty)
+    let rec storeMemory (space: MemSpace) (tid: uint32) (loc: MemLoc) (v: LowerVal) : unit =
+        let at i = stepMemory space tid loc (Fixed i)
+        match shape tid, v with
+        | SMat (column, n), VMat (columns, _) when columns.Length = n ->
+            columns |> Array.iteri (fun i x -> storeLeaf space (irOf column) (at i) x)
+        | SArray (elem, n), VAgg parts when parts.Length = n ->
+            parts |> Array.iteri (fun i part -> storeMemory space elem (at i) part)
+        | SStruct (members, _), VAgg parts when parts.Length = members.Length ->
+            parts |> Array.iteri (fun i part -> storeMemory space members.[i] (at i) part)
+        | (SBool | SInt _ | SFloat | SVec _), VScalar (x, ty) when ty = irOf tid -> storeLeaf space ty loc x
+        | _ -> fail "stored value does not match its type"
 
-    let getValTyped (id: uint32) (ty: SpvTy) : LowerVal =
-        match vals.TryGetValue id with
-        | true, v -> v
-        | _ ->
-            if pm.Consts.ContainsKey id then
-                emitSpvConst id ty
-            else fail (sprintf "undefined SPIR-V value %%%u" id)
+    // --- Global variables ---
 
-    let getScalarId (id: uint32) : ValueId * Ty =
-        match getVal id with
-        | VScalar (v, t) -> v, t
-        | other -> fail (sprintf "expected scalar/vector value for %%%u, got %A" id other)
+    let descriptor (variable: uint32) : int * int =
+        toInt "descriptor set" (defaultArg (decoration m variable NoMember DecDescriptorSet) 0u),
+        toInt "binding" (defaultArg (decoration m variable NoMember DecBinding) 0u)
+    /// Only uniform buffers have a descriptor set in the IR.
+    let bindingInSetZero variable =
+        let set, binding = descriptor variable
+        if set <> 0 then fail (sprintf "resource %%%u is in descriptor set %d; only uniform buffers can be" variable set)
+        binding
+    let declareTexture variable binding =
+        if not (textureDecls.Exists(fun d -> d.Binding = binding)) then
+            textureDecls.Add { Binding = binding; Name = nameOf variable (sprintf "tex_%d" binding) }
 
-    let getScalarIdTyped (id: uint32) (ty: SpvTy) : ValueId * Ty =
-        match getValTyped id ty with
-        | VScalar (v, t) -> v, t
-        | other -> fail (sprintf "expected scalar/vector value for %%%u, got %A" id other)
-
-    let getConstIntOpt (id: uint32) : int option =
-        match pm.Consts.TryGetValue id with
-        | true, CInt (b, true) -> Some (int (int32 b))
-        | true, CInt (b, false) -> Some (int b)
-        | true, CNull -> Some 0
-        | _ -> Option.None
-
-    let coerceScalarTy (v: ValueId) (actualTy: Ty) (expectedTy: Ty) : ValueId =
-        if actualTy = expectedTy then v
+    let bufferPointer (variable: uint32) (g: GlobalVar) : Pointer =
+        let members =
+            match shape g.Pointee with
+            | SStruct (members, _) when members.Length > 0 -> members
+            | _ -> fail (sprintf "buffer %%%u is not a structure" variable)
+        let isUnsized t = match shape t with SRuntimeArray _ -> true | _ -> false
+        let isStorage =
+            g.Storage = SCStorageBuffer
+            || (decoration m g.Pointee NoMember DecBufferBlock).IsSome
+            || isUnsized members.[members.Length - 1]
+        let start = { Base = 0; Offset = Option.None; MatStride = 0 }
+        if isStorage then
+            let binding = bindingInSetZero variable
+            // Aliases of one buffer are accessed through its first declaration.
+            match bufferDecls |> Seq.tryFind (fun d -> d.Binding = binding) with
+            | Some declared -> PMemory (MBuffer (binding, declared.ElementTy), start)
+            | Option.None ->
+                let first =
+                    match shape members.[0] with
+                    | SRuntimeArray e | SArray (e, _) -> e
+                    | _ -> members.[0]
+                let elem = defaultArg (irTypeOpt m first) (Scalar U32)
+                let name = nameOf variable (sprintf "buf_%d" binding)
+                bufferDecls.Add { Binding = binding; ElementTy = elem; Name = name }
+                PMemory (MBuffer (binding, elem), start)
         else
-            match actualTy, expectedTy with
-            | Scalar I32, Scalar U32 ->
-                let f = fresh ()
-                emit (Instr.Un(f, Scalar F32, UnOp.BitcastIToF, v))
-                let u = fresh ()
-                emit (Instr.Un(u, Scalar U32, UnOp.BitcastFToU, f))
-                u
-            | Scalar U32, Scalar I32 ->
-                let f = fresh ()
-                emit (Instr.Un(f, Scalar F32, UnOp.BitcastUToF, v))
-                let i = fresh ()
-                emit (Instr.Un(i, Scalar I32, UnOp.BitcastFToI, f))
-                i
-            | Scalar F32, Scalar I32 ->
-                let r = fresh () in emit (Instr.Un(r, Scalar I32, UnOp.BitcastFToI, v)); r
-            | Scalar F32, Scalar U32 ->
-                let r = fresh () in emit (Instr.Un(r, Scalar U32, UnOp.BitcastFToU, v)); r
-            | Scalar I32, Scalar F32 ->
-                let r = fresh () in emit (Instr.Un(r, Scalar F32, UnOp.BitcastIToF, v)); r
-            | Scalar U32, Scalar F32 ->
-                let r = fresh () in emit (Instr.Un(r, Scalar F32, UnOp.BitcastUToF, v)); r
-            | _ -> v
+            let set, binding = descriptor variable
+            if not (uniformDecls.Exists(fun d -> d.Set = set && d.Binding = binding)) then
+                let name = nameOf variable (sprintf "ubo_%d_%d" set binding)
+                uniformDecls.Add { Set = set; Binding = binding; Ty = Vec (U32, 4); Name = name }
+            PMemory (MUniform (set, binding), start)
 
-    let toU32Id (id: uint32) : ValueId =
-        let v, t = getScalarId id
-        coerceScalarTy v t (Scalar U32)
+    let resolveGlobal (variable: uint32) (g: GlobalVar) : Pointer =
+        match g.Storage with
+        | SCInput | SCOutput ->
+            if not (interfaceIds.Contains variable) then
+                fail (sprintf "%%%u is not in the interface of '%s'" variable ep.EntryName)
+            if (ioMembers g).IsSome then PIoBlock variable else PIo (ioSlot variable NoMember, [])
+        | SCPrivate ->
+            let local = newLocal g.Pointee
+            match g.Init with
+            | Some c ->
+                let initial = constValue c
+                inPrologue (fun () -> storeLocal local [] Option.None initial)
+            | Option.None -> ()
+            PLocal (local, [])
+        | _ when g.Init.IsSome -> fail (sprintf "initializer of %%%u is not supported" variable)
+        | SCUniform | SCStorageBuffer -> bufferPointer variable g
+        | SCUniformConstant ->
+            let binding = bindingInSetZero variable
+            match shape g.Pointee with
+            | SSampledImage _ ->
+                declareTexture variable binding
+                PResource (VSampled (binding, Option.None))
+            | SImage ->
+                declareTexture variable binding
+                PResource (VImage binding)
+            | SSampler -> PResource (VSampler binding)
+            | _ -> fail (sprintf "unsupported resource type of %%%u" variable)
+        | SCWorkgroup ->
+            let start = sharedBytes
+            let size = max 4L (typeInfo m g.Pointee).Bytes
+            if int64 start + size > int64 Int32.MaxValue then fail "too much workgroup memory"
+            sharedBytes <- start + int size
+            PMemory (MShared, { Base = start; Offset = Option.None; MatStride = 0 })
+        | other -> fail (sprintf "unsupported storage class %u" other)
 
-    let emitAddOff (baseOff: ValueId) (baseConst: int option) (delta: ValueId) (deltaConst: int option) : ValueId * int option =
-        match baseConst, deltaConst with
-        | Some b, Some d ->
-            let sum = b + d
-            emitU32 (uint32 sum), Some sum
-        | Some 0, Option.None -> delta, Option.None
-        | Option.None, Some 0 -> baseOff, Option.None
+    let globals = Dictionary<uint32, LowerVal>()
+    /// Resources are declared when they are first used, so entry points do not get each other's.
+    let globalValue (variable: uint32) (g: GlobalVar) : LowerVal =
+        match globals.TryGetValue variable with
+        | true, v -> v
         | _ ->
-            let r = fresh ()
-            emit (Instr.Bin(r, Scalar U32, BinOp.Add, baseOff, delta))
-            r, Option.None
+            let v = VPtr (resolveGlobal variable g, g.Pointee)
+            globals.Add(variable, v)
+            v
 
-    let emitMulConstU32 (idxId: ValueId) (idxConst: int option) (stride: int) : ValueId * int option =
-        match idxConst with
-        | Some i ->
-            let p = i * stride
-            emitU32 (uint32 p), Some p
-        | Option.None ->
-            if stride = 1 then idxId, Option.None
-            else
-                let st = emitU32 (uint32 stride)
-                let r = fresh ()
-                emit (Instr.Bin(r, Scalar U32, BinOp.Mul, idxId, st))
-                r, Option.None
+    // --- Pointers ---
 
-    let rec allocLocalTargetIn (t: SpvTy) : LocalTarget =
-        match t with
-        | SBool | SInt _ | SFloat _ | SVec _ ->
-            let irTy = tyToIr t
-            let s = fresh ()
-            topDecls.Add(Instr.AllocLocal(s, irTy))
-            LScalar(s, irTy)
-        | SMat (SVec (el, rows), cols) ->
-            let colTy = Vec(scalarToIr el, rows)
-            let colsArr = Array.init cols (fun _ ->
-                let s = fresh ()
-                topDecls.Add(Instr.AllocLocal(s, colTy))
-                s)
-            LMat(colsArr, cols, rows)
-        | SArray (el, len) ->
-            let eTy = tyToIr el
-            let arr = Array.init len (fun _ ->
-                let s = fresh ()
-                topDecls.Add(Instr.AllocLocal(s, eTy))
-                s)
-            LArr(arr, eTy)
-        | SStruct (tid, members) ->
-            LStruct(members |> Array.map allocLocalTargetIn, tid)
-        | other -> fail (sprintf "unsupported local variable type %A" other)
+    let loadPointer (p: Pointer) (tid: uint32) : LowerVal =
+        match p with
+        | PResource v -> v
+        | PIo (slot, path) -> loadIo slot path
+        | PIoBlock variable ->
+            let members = defaultArg (ioMembers m.Globals.[variable]) [||]
+            VAgg (members |> Array.mapi (fun i _ -> loadIo (ioSlot variable (uint32 i)) []))
+        | PLocal (local, path) ->
+            requireExpandable tid
+            loadLocal local path
+        | PMemory (space, loc) ->
+            requireExpandable tid
+            loadMemory space tid loc
 
-    let rec loadFromLocal (lt: LocalTarget) (subPath: int list) : LowerVal =
-        match lt, subPath with
-        | LScalar (s, ty), [] ->
-            let r = fresh ()
-            emit (Instr.LoadLocal(r, ty, s))
-            VScalar(r, ty)
-        | LScalar (s, ty), [ comp ] ->
-            let r = fresh ()
-            emit (Instr.LoadLocal(r, ty, s))
-            let scTy = Scalar (irTyScalar ty)
-            let e = fresh ()
-            emit (Instr.Extract(e, scTy, r, comp))
-            VScalar(e, scTy)
-        | LMat (cols, nCols, rows), [] ->
-            let colTy = Vec(F32, rows)
-            let loaded = cols |> Array.map (fun s ->
-                let r = fresh ()
-                emit (Instr.LoadLocal(r, colTy, s))
-                r)
-            VMat(loaded, nCols, rows)
-        | LMat (cols, _, rows), [ c ] ->
-            let colTy = Vec(F32, rows)
-            let r = fresh ()
-            emit (Instr.LoadLocal(r, colTy, cols.[c]))
-            VScalar(r, colTy)
-        | LMat (cols, _, rows), [ c; row ] ->
-            let colTy = Vec(F32, rows)
-            let r = fresh ()
-            emit (Instr.LoadLocal(r, colTy, cols.[c]))
-            let e = fresh ()
-            emit (Instr.Extract(e, Scalar F32, r, row))
-            VScalar(e, Scalar F32)
-        | LArr (els, eTy), [] ->
-            let loaded = els |> Array.map (fun s ->
-                let r = fresh ()
-                emit (Instr.LoadLocal(r, eTy, s))
-                r)
-            VArr(loaded, eTy)
-        | LArr (els, eTy), idx :: rest ->
-            loadFromLocal (LScalar(els.[idx], eTy)) rest
-        | LStruct (fs, tid), [] ->
-            VStruct(fs |> Array.map (fun f -> loadFromLocal f []), tid)
-        | LStruct (fs, _), idx :: rest ->
-            loadFromLocal fs.[idx] rest
-        | _ -> fail (sprintf "invalid local access path %A" subPath)
+    let storePointer (p: Pointer) (tid: uint32) (v: LowerVal) : unit =
+        match p, v with
+        | PIo (slot, path), _ -> storeIo slot path v
+        | PIoBlock variable, VAgg parts ->
+            // Check every member first, so an unsupported one is not partly stored.
+            let slots = parts |> Array.mapi (fun i _ -> ioSlot variable (uint32 i))
+            Array.iter2 (fun slot part -> storeIo slot [] part) slots parts
+        | PLocal (local, path), _ -> storeLocal local path Option.None v
+        | PMemory (space, loc), _ -> storeMemory space tid loc v
+        | _ -> fail "store through an unsupported pointer"
 
-    let rec storeToLocal (lt: LocalTarget) (subPath: int list) (v: LowerVal) : unit =
-        match lt, subPath, v with
-        | LScalar (s, ty), [], VScalar (vid, vty) ->
-            let cv = coerceScalarTy vid vty ty
-            emit (Instr.StoreLocal(s, cv))
-        | LScalar (s, ty), [ comp ], VScalar (vid, _) ->
-            let old = fresh ()
-            emit (Instr.LoadLocal(old, ty, s))
-            let upd = fresh ()
-            emit (Instr.Insert(upd, ty, old, comp, vid))
-            emit (Instr.StoreLocal(s, upd))
-        | LMat (cols, _, _), [], VMat (cVals, _, _) ->
-            for i in 0 .. cols.Length - 1 do
-                emit (Instr.StoreLocal(cols.[i], cVals.[i]))
-        | LMat (cols, _, _), [ c ], VScalar (vid, _) ->
-            emit (Instr.StoreLocal(cols.[c], vid))
-        | LMat (cols, _, rows), [ c; row ], VScalar (vid, _) ->
-            let colTy = Vec(F32, rows)
-            let old = fresh ()
-            emit (Instr.LoadLocal(old, colTy, cols.[c]))
-            let upd = fresh ()
-            emit (Instr.Insert(upd, colTy, old, row, vid))
-            emit (Instr.StoreLocal(cols.[c], upd))
-        | LArr (els, eTy), [], VArr (eVals, _) ->
-            for i in 0 .. els.Length - 1 do
-                emit (Instr.StoreLocal(els.[i], eVals.[i]))
-        | LArr (els, eTy), idx :: rest, _ ->
-            storeToLocal (LScalar(els.[idx], eTy)) rest v
-        | LStruct (fs, _), [], VStruct (fVals, _) ->
-            for i in 0 .. fs.Length - 1 do
-                storeToLocal fs.[i] [] fVals.[i]
-        | LStruct (fs, _), idx :: rest, _ ->
-            storeToLocal fs.[idx] rest v
-        | _ -> fail (sprintf "invalid local store path %A" subPath)
+    let childType (tid: uint32) (index: Index) : uint32 =
+        let within n =
+            match index with
+            | Fixed i -> checkBounds i n
+            | Dynamic _ -> ()
+        match shape tid, index with
+        | SStruct (members, _), Fixed i ->
+            checkBounds i members.Length
+            members.[i]
+        | SStruct _, Dynamic _ -> fail "structure index is not a constant"
+        | (SArray (e, n) | SMat (e, n) | SVec (e, n)), _ ->
+            within n
+            e
+        | SRuntimeArray e, _ -> e
+        | _ -> fail (sprintf "index into type %%%u, which has no components" tid)
 
-    // Builtin loads
-    let emitLoadBuiltin (btn: uint32) (comp: int option) (expectedTy: SpvTy) : LowerVal =
-        let loadVec3Comp xBtn yBtn zBtn c =
-            let b = match c with 0 -> xBtn | 1 -> yBtn | _ -> zBtn
-            let r = fresh ()
-            emit (Instr.LoadBuiltin(r, Scalar U32, b))
-            VScalar(r, Scalar U32)
-        let loadVec3 xBtn yBtn zBtn =
-            let x = fresh () in emit (Instr.LoadBuiltin(x, Scalar U32, xBtn))
-            let y = fresh () in emit (Instr.LoadBuiltin(y, Scalar U32, yBtn))
-            let z = fresh () in emit (Instr.LoadBuiltin(z, Scalar U32, zBtn))
-            let v = fresh () in emit (Instr.Compose(v, Vec(U32, 3), [ x; y; z ]))
-            VScalar(v, Vec(U32, 3))
-        match btn, comp with
-        | b, Some c when b = BuiltInLocalInvocationId ->
-            loadVec3Comp Builtin.WorkitemIdX Builtin.WorkitemIdY Builtin.WorkitemIdZ c
-        | b, Option.None when b = BuiltInLocalInvocationId ->
-            loadVec3 Builtin.WorkitemIdX Builtin.WorkitemIdY Builtin.WorkitemIdZ
-        | b, Some c when b = BuiltInWorkgroupId ->
-            loadVec3Comp Builtin.WorkgroupIdX Builtin.WorkgroupIdY Builtin.WorkgroupIdZ c
-        | b, Option.None when b = BuiltInWorkgroupId ->
-            loadVec3 Builtin.WorkgroupIdX Builtin.WorkgroupIdY Builtin.WorkgroupIdZ
-        | b, Some c when b = BuiltInGlobalInvocationId ->
-            loadVec3Comp Builtin.GlobalInvocationIdX Builtin.GlobalInvocationIdY Builtin.GlobalInvocationIdZ c
-        | b, Option.None when b = BuiltInGlobalInvocationId ->
-            loadVec3 Builtin.GlobalInvocationIdX Builtin.GlobalInvocationIdY Builtin.GlobalInvocationIdZ
-        | b, Some c when b = BuiltInNumWorkgroups ->
-            loadVec3Comp Builtin.NumWorkgroupsX Builtin.NumWorkgroupsY Builtin.NumWorkgroupsZ c
-        | b, Option.None when b = BuiltInNumWorkgroups ->
-            loadVec3 Builtin.NumWorkgroupsX Builtin.NumWorkgroupsY Builtin.NumWorkgroupsZ
-        | b, _ when b = BuiltInVertexIndex ->
-            let r = fresh ()
-            let irTy = tyToIr expectedTy
-            emit (Instr.LoadBuiltin(r, irTy, Builtin.VertexIndex))
-            VScalar(r, irTy)
-        | b, _ when b = BuiltInInstanceIndex ->
-            let r = fresh ()
-            let irTy = tyToIr expectedTy
-            emit (Instr.LoadBuiltin(r, irTy, Builtin.InstanceIndex))
-            VScalar(r, irTy)
-        | b, Some c when b = BuiltInFragCoord ->
-            let fc = fresh ()
-            emit (Instr.LoadBuiltin(fc, Vec(F32, 4), Builtin.FragCoord))
-            let r = fresh ()
-            emit (Instr.Extract(r, Scalar F32, fc, c))
-            VScalar(r, Scalar F32)
-        | b, Option.None when b = BuiltInFragCoord ->
-            let fc = fresh ()
-            emit (Instr.LoadBuiltin(fc, Vec(F32, 4), Builtin.FragCoord))
-            VScalar(fc, Vec(F32, 4))
-        | b, _ when b = BuiltInFrontFacing ->
-            let ff = fresh ()
-            emit (Instr.LoadBuiltin(ff, Scalar Bool, Builtin.FrontFacing))
-            VScalar(ff, Scalar Bool)
-        | other, _ -> fail (sprintf "unsupported BuiltIn load %u" other)
+    let stepPointer (p: Pointer) (tid: uint32) (index: Index) : Pointer =
+        match p, index with
+        | PLocal (local, path), _ -> PLocal (local, path @ [ index ])
+        | PIo (slot, path), _ -> PIo (slot, path @ [ index ])
+        | PIoBlock variable, Fixed i -> PIo (ioSlot variable (uint32 i), [])
+        | PMemory (space, loc), _ -> PMemory (space, stepMemory space tid loc index)
+        | _ -> fail "index into an unsupported pointer"
 
-    let rec loadMemoryAt (kind: int) (setOrBinding: int * int) (offId: ValueId) (offConst: int option) (spvTy: SpvTy) : LowerVal =
-        let emitLoad (irTy: Ty) (oId: ValueId) =
-            let r = fresh ()
-            match kind with
-            | 0 -> emit (Instr.LoadUniformOffset(r, irTy, fst setOrBinding, snd setOrBinding, oId))
-            | 1 -> emit (Instr.LoadBuffer(r, irTy, snd setOrBinding, oId))
-            | _ -> emit (Instr.LoadShared(r, irTy, oId))
-            r
-        match spvTy with
-        | SBool | SInt _ | SFloat _ | SVec _ ->
-            let irTy = tyToIr spvTy
-            VScalar(emitLoad irTy offId, irTy)
-        | SMat (SVec (el, rows), cols) ->
-            let colTy = Vec(scalarToIr el, rows)
-            let loaded = Array.init cols (fun c ->
-                let cOff, _ = emitAddOff offId offConst (emitU32 (uint32 (c * 16))) (Some (c * 16))
-                emitLoad colTy cOff)
-            VMat(loaded, cols, rows)
-        | SArray (el, len) ->
-            let stride = spvTySize el
-            let eTy = tyToIr el
-            let loaded = Array.init len (fun i ->
-                let iOff, _ = emitAddOff offId offConst (emitU32 (uint32 (i * stride))) (Some (i * stride))
-                emitLoad eTy iOff)
-            VArr(loaded, eTy)
-        | SStruct (tid, members) ->
-            let mutable cur = 0
-            let fVals = Array.init members.Length (fun i ->
-                let mOff =
-                    match getMDec tid i DecOffset with
-                    | Some e when e.Length >= 1 -> int e.[0]
-                    | _ -> cur
-                cur <- mOff + spvTySize members.[i]
-                let fOff, fC = emitAddOff offId offConst (emitU32 (uint32 mOff)) (Some mOff)
-                loadMemoryAt kind setOrBinding fOff fC members.[i])
-            VStruct(fVals, tid)
-        | other -> fail (sprintf "unsupported memory load type %A" other)
+    // --- Values ---
 
-    // Pre-scan OpPhi instructions across the function so we can allocate local
-    // slots once and emit edge stores before branches.
-    let phiDefs = Dictionary<uint32, List<uint32 * Ty * ValueId * (uint32 * uint32)[]>>() // blockLbl -> list of (resId, irTy, slotId, (valId, predLbl)[])
-    let phiEdgeStores = Dictionary<uint32 * uint32, List<ValueId * Ty * uint32>>()          // (predLbl, targetLbl) -> list of (slotId, irTy, valId)
-    for lbl in fn.BlockOrder do
-        let blk = fn.Blocks.[lbl]
-        for ins in blk.Instrs do
-            if ins.Op = OpPhi && ins.Ops.Length >= 2 then
-                let resTy = pm.Types.[ins.Ops.[0]]
-                let resId = ins.Ops.[1]
-                let irTy = tyToIr resTy
-                let slot = fresh ()
-                topDecls.Add(Instr.AllocLocal(slot, irTy))
-                let pairs =
-                    [| for i in 2 .. 2 .. ins.Ops.Length - 2 ->
-                        let valId = ins.Ops.[i]
-                        let predLbl = ins.Ops.[i + 1]
-                        valId, predLbl |]
-                match phiDefs.TryGetValue lbl with
-                | true, l -> l.Add(resId, irTy, slot, pairs)
-                | _ ->
-                    let l = List()
-                    l.Add(resId, irTy, slot, pairs)
-                    phiDefs.[lbl] <- l
-                for (valId, predLbl) in pairs do
-                    let key = (predLbl, lbl)
-                    match phiEdgeStores.TryGetValue key with
-                    | true, l -> l.Add(slot, irTy, valId)
-                    | _ ->
-                        let l = List()
-                        l.Add(slot, irTy, valId)
-                        phiEdgeStores.[key] <- l
+    let newFrame isEntry (fn: FuncInfo) (returnSlot: LocalTarget option) : Frame =
+        { Fn = fn; IsEntry = isEntry; Values = Dictionary(); PhiSlots = Dictionary(); Visited = HashSet()
+          ReturnSlot = returnSlot; At = 0 }
+    let mutable frame = newFrame true entryFn Option.None
 
-    let emitPhiLoads (lbl: uint32) =
-        match phiDefs.TryGetValue lbl with
-        | true, list ->
-            for (resId, irTy, slot, _) in list do
-                let r = fresh ()
-                emit (Instr.LoadLocal(r, irTy, slot))
-                vals.[resId] <- VScalar(r, irTy)
-        | _ -> ()
+    /// The type and value of an ID as seen by a block.
+    let lookupAt (at: int) (id: uint32) : uint32 * LowerVal =
+        match frame.Values.TryGetValue id with
+        | true, d ->
+            if not (dominates frame.Fn d.DefinedIn at) then fail (sprintf "%%%u is used where it is not defined" id)
+            d.ValueType, d.Lowered
+        | _ ->
+            match m.Consts.TryGetValue(id), m.Globals.TryGetValue(id) with
+            | (true, c), _ -> c.ConstType, constValue id
+            | _, (true, g) -> g.PtrType, globalValue id g
+            | _ -> fail (sprintf "undefined SPIR-V value %%%u" id)
+    let lookup id = lookupAt frame.At id
+    let operand id = snd (lookup id)
 
-    let emitPhiStores (predLbl: uint32) (targetLbl: uint32) =
-        match phiEdgeStores.TryGetValue((predLbl, targetLbl)) with
-        | true, list ->
-            // Stage values first to handle parallel swaps between phis cleanly.
-            let staged =
-                list |> Seq.map (fun (slot, irTy, valId) ->
-                    let v, vt = getScalarId valId
-                    let cv = coerceScalarTy v vt irTy
-                    slot, cv)
-                |> Seq.toArray
-            for (slot, cv) in staged do
-                emit (Instr.StoreLocal(slot, cv))
-        | _ -> ()
+    /// Define a result, checking that it has the type the module says it has.
+    let define (tid: uint32) (id: uint32) (v: LowerVal) : unit =
+        let matches =
+            match v, shape tid with
+            | VScalar (_, ty), _ -> irTypeOpt m tid = Some ty
+            | VMat (columns, ty), SMat (column, n) -> columns.Length = n && irOf column = ty
+            | VAgg parts, SArray (_, n) -> parts.Length = n
+            | VAgg parts, SStruct (members, _) -> parts.Length = members.Length
+            | VImage _, SImage | VSampler _, SSampler | VSampled _, SSampledImage _ -> true
+            | VPtr (_, pointee), SPtr (_, declared) -> sameType m pointee declared
+            | _ -> false
+        if not matches then fail (sprintf "%%%u does not have its declared type" id)
+        frame.Values.[id] <- { ValueType = tid; Lowered = v; DefinedIn = frame.At }
 
-    // Lower a single instruction
-    let emitGlslExt (resTy: SpvTy) (resId: uint32) (extOp: uint32) (args: uint32[]) =
-        let irTy = tyToIr resTy
-        let s1 () = fst (getScalarIdTyped args.[0] resTy)
-        let s2 () = fst (getScalarIdTyped args.[0] resTy), fst (getScalarIdTyped args.[1] resTy)
-        let s3 () = fst (getScalarIdTyped args.[0] resTy), fst (getScalarIdTyped args.[1] resTy), fst (getScalarIdTyped args.[2] resTy)
-        let un op =
-            let r = fresh ()
-            emit (Instr.Un(r, irTy, op, s1 ()))
-            vals.[resId] <- VScalar(r, irTy)
-        let bin op =
-            let a, b = s2 ()
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, op, a, b))
-            vals.[resId] <- VScalar(r, irTy)
-        let splatLike (targetTy: Ty) (f: float32) =
-            match targetTy with
-            | Scalar F32 -> emitF32 f
-            | Vec (F32, n) -> emitConst targetTy (CVec (List.replicate n (CF32 f)))
-            | _ -> emitF32 f
+    let typedOperand (tid: uint32) (id: uint32) : LowerVal =
+        let actual, v = lookup id
+        if not (sameType m actual tid) then fail (sprintf "operand %%%u has the wrong type" id)
+        v
+    let vector (id: uint32) : ValueId * Ty =
+        match operand id with
+        | VScalar (v, ty) -> v, ty
+        | _ -> fail (sprintf "operand %%%u is not a scalar or vector" id)
+    let matrix (id: uint32) : ValueId[] * Ty =
+        match operand id with
+        | VMat (columns, ty) -> columns, ty
+        | _ -> fail (sprintf "operand %%%u is not a matrix" id)
+    /// An operand of a given width and kind. SPIR-V lets integers of either signedness be
+    /// used where the opcode decides how they are interpreted.
+    let operandAs (kind: ScalarTy) (width: int) (id: uint32) : ValueId =
+        let v, ty = vector id
+        let compatible =
+            irTyWidth ty = width
+            && (match irTyScalar ty, kind with
+                | a, b when a = b -> true
+                | (I32 | U32), (I32 | U32) -> true
+                | _ -> false)
+        if not compatible then fail (sprintf "operand %%%u has the wrong type" id)
+        castKind v ty kind
+
+    let indexOperand (id: uint32) : Index =
+        match m.Consts.TryGetValue id with
+        | true, c ->
+            match c.Value, shape c.ConstType with
+            | CWord w, SInt _ -> Fixed (toInt "index" w)
+            | CZero, SInt _ -> Fixed 0
+            | _ -> fail (sprintf "index %%%u is not an integer" id)
+        | _ -> Dynamic (operandAs U32 1 id)
+
+    /// Select each lane by its own condition.
+    let selectLanes (cond: ValueId) (condTy: Ty) (ty: Ty) (a: ValueId) (b: ValueId) : ValueId =
+        match condTy, splats.TryGetValue(cond) with
+        | Scalar Bool, _ -> select ty cond a b
+        | Vec (Bool, n), (true, c) when n = irTyWidth ty -> select ty c a b
+        | Vec (Bool, n), _ when n = irTyWidth ty ->
+            let lane i =
+                let c = extract cond condTy i
+                let x = extract a ty i
+                let y = extract b ty i
+                select (Scalar (irTyScalar ty)) c x y
+            compose ty [ for i in 0 .. n - 1 -> lane i ]
+        | _ -> fail "invalid selection condition"
+
+    /// The matrix-vector product: columns weighted by the lanes of a vector. SPIR-V leaves the
+    /// summation order open, so it stays one instruction for the backend to order.
+    let matrixTimesVector (columns: ValueId[]) (columnTy: Ty) (weights: ValueId) (weightsTy: Ty) : ValueId =
+        let inRange n = n >= 2 && n <= 4
+        match columnTy with
+        | Vec (F32, rows) when inRange rows && inRange columns.Length -> ()
+        | _ -> fail "matrix does not have two to four float vector columns"
+        if weightsTy <> Vec (F32, columns.Length) then fail "matrix and vector sizes do not match"
+        value (fun v -> Instr.MatrixTimesVector (v, columnTy, List.ofArray columns, weights))
+
+    // --- Instructions ---
+
+    let emitGlslExt (tid: uint32) (extOp: uint32) (args: uint32[]) : LowerVal =
+        let ty = irOf tid
+        let kind, width = irTyScalar ty, irTyWidth ty
+        let count n = if args.Length <> n then fail (sprintf "GLSL.std.450 instruction %u has %d operands" extOp args.Length)
+        let arg k i = operandAs k width args.[i]
+        /// Computed as one kind, and then reinterpreted if the result is the other integer kind.
+        let result k v =
+            if (k = F32) <> (kind = F32) || kind = Bool then
+                fail (sprintf "GLSL.std.450 instruction %u has the wrong result type" extOp)
+            VScalar (castKind v (shaped k width) kind, ty)
+        let unary k op =
+            count 1
+            result k (un (shaped k width) op (arg k 0))
+        let binary k op =
+            count 2
+            let a = arg k 0
+            let b = arg k 1
+            result k (bin (shaped k width) op a b)
+        let clamp k =
+            count 3
+            let x = arg k 0
+            let lo = arg k 1
+            let hi = arg k 2
+            result k (bin (shaped k width) BinOp.Min (bin (shaped k width) BinOp.Max x lo) hi)
+        let f op a b = bin ty op a b
+        let number x = constant ty (filled ty (CF32 x))
+        let scaled k =
+            count 1
+            result F32 (f BinOp.Mul (arg F32 0) (number k))
+        let three () =
+            count 3
+            if kind <> F32 then fail (sprintf "GLSL.std.450 instruction %u has the wrong result type" extOp)
+            arg F32 0, arg F32 1, arg F32 2
         match extOp with
-        | o when o = GLSL_Round || o = GLSL_RoundEven -> un UnOp.Round
-        | o when o = GLSL_Trunc -> un UnOp.Trunc
-        | o when o = GLSL_FAbs || o = GLSL_SAbs -> un UnOp.Abs
-        | o when o = GLSL_FSign || o = GLSL_SSign -> un UnOp.Sign
-        | o when o = GLSL_Floor -> un UnOp.Floor
-        | o when o = GLSL_Ceil -> un UnOp.Ceil
-        | o when o = GLSL_Fract -> un UnOp.Fract
-        | o when o = GLSL_Radians ->
-            let a = s1 ()
-            let k = splatLike irTy (MathF.PI / 180.0f)
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Mul, a, k))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Degrees ->
-            let a = s1 ()
-            let k = splatLike irTy (180.0f / MathF.PI)
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Mul, a, k))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Sin -> un UnOp.Sin
-        | o when o = GLSL_Cos -> un UnOp.Cos
-        | o when o = GLSL_Tan -> un UnOp.Tan
-        | o when o = GLSL_Asin -> un UnOp.Asin
-        | o when o = GLSL_Acos -> un UnOp.Acos
-        | o when o = GLSL_Atan -> un UnOp.Atan
-        | o when o = GLSL_Atan2 -> bin BinOp.Atan2
-        | o when o = GLSL_Pow -> bin BinOp.Pow
-        | o when o = GLSL_Exp ->
-            let a = s1 ()
-            let k = splatLike irTy 1.4426950408889634f
-            let scaled = fresh ()
-            emit (Instr.Bin(scaled, irTy, BinOp.Mul, a, k))
-            let r = fresh ()
-            emit (Instr.Un(r, irTy, UnOp.Exp2, scaled))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Exp2 -> un UnOp.Exp2
-        | o when o = GLSL_Log ->
-            let a = s1 ()
-            let l2 = fresh ()
-            emit (Instr.Un(l2, irTy, UnOp.Log2, a))
-            let k = splatLike irTy 0.6931471805599453f
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Mul, l2, k))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Log2 -> un UnOp.Log2
-        | o when o = GLSL_Sqrt -> un UnOp.Sqrt
-        | o when o = GLSL_InverseSqrt -> un UnOp.Rsqrt
-        | o when o = GLSL_FMin || o = GLSL_UMin || o = GLSL_SMin || o = GLSL_NMin -> bin BinOp.Min
-        | o when o = GLSL_FMax || o = GLSL_UMax || o = GLSL_SMax || o = GLSL_NMax -> bin BinOp.Max
-        | o when o = GLSL_FClamp || o = GLSL_UClamp || o = GLSL_SClamp || o = GLSL_NClamp ->
-            let x, lo, hi = s3 ()
-            let t = fresh ()
-            emit (Instr.Bin(t, irTy, BinOp.Max, x, lo))
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Min, t, hi))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_FMix ->
-            let x, y = fst (getScalarIdTyped args.[0] resTy), fst (getScalarIdTyped args.[1] resTy)
-            let a, aTy = getScalarId args.[2]
-            let diff = fresh ()
-            emit (Instr.Bin(diff, irTy, BinOp.Sub, y, x))
-            let aVal =
-                match aTy, irTy with
-                | Scalar F32, Vec (F32, n) ->
-                    let c = fresh ()
-                    emit (Instr.Compose(c, irTy, List.replicate n a))
-                    c
-                | _ -> a
-            let prod = fresh ()
-            emit (Instr.Bin(prod, irTy, BinOp.Mul, diff, aVal))
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Add, x, prod))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Step ->
-            let edge, eTy = getScalarId args.[0]
-            let x, _ = getScalarIdTyped args.[1] resTy
-            let edgeVal =
-                match eTy, irTy with
-                | Scalar F32, Vec (F32, n) ->
-                    let c = fresh ()
-                    emit (Instr.Compose(c, irTy, List.replicate n edge))
-                    c
-                | _ -> edge
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Step, edgeVal, x))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_SmoothStep ->
-            let e0, e1, x = s3 ()
-            let num = fresh () in emit (Instr.Bin(num, irTy, BinOp.Sub, x, e0))
-            let den = fresh () in emit (Instr.Bin(den, irTy, BinOp.Sub, e1, e0))
-            let t0 = fresh () in emit (Instr.Bin(t0, irTy, BinOp.Div, num, den))
-            let z = splatLike irTy 0.0f
-            let one = splatLike irTy 1.0f
-            let two = splatLike irTy 2.0f
-            let three = splatLike irTy 3.0f
-            let t1 = fresh () in emit (Instr.Bin(t1, irTy, BinOp.Max, t0, z))
-            let t = fresh () in emit (Instr.Bin(t, irTy, BinOp.Min, t1, one))
-            let t2 = fresh () in emit (Instr.Bin(t2, irTy, BinOp.Mul, t, t))
-            let twoT = fresh () in emit (Instr.Bin(twoT, irTy, BinOp.Mul, two, t))
-            let s = fresh () in emit (Instr.Bin(s, irTy, BinOp.Sub, three, twoT))
-            let r = fresh () in emit (Instr.Bin(r, irTy, BinOp.Mul, t2, s))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Fma ->
-            let a, b, c = s3 ()
-            let p = fresh () in emit (Instr.Bin(p, irTy, BinOp.Mul, a, b))
-            let r = fresh () in emit (Instr.Bin(r, irTy, BinOp.Add, p, c))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Length ->
-            let x, _ = getScalarId args.[0]
-            let r = fresh ()
-            emit (Instr.Un(r, irTy, UnOp.Length, x))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Distance ->
-            let a, _ = getScalarId args.[0]
-            let b, _ = getScalarId args.[1]
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, BinOp.Distance, a, b))
-            vals.[resId] <- VScalar(r, irTy)
-        | o when o = GLSL_Cross -> bin BinOp.Cross
-        | o when o = GLSL_Normalize -> un UnOp.Normalize
-        | o when o = GLSL_Reflect -> bin BinOp.Reflect
+        | GLSL_Round -> unary F32 UnOp.Round
+        // The direction in which the IR's Round takes ties depends on the backend.
+        | GLSL_RoundEven -> fail "GLSL.std.450 RoundEven is not supported"
+        | GLSL_Trunc -> unary F32 UnOp.Trunc
+        | GLSL_FAbs -> unary F32 UnOp.Abs
+        | GLSL_SAbs -> unary I32 UnOp.Abs
+        | GLSL_FSign -> unary F32 UnOp.Sign
+        | GLSL_SSign -> unary I32 UnOp.Sign
+        | GLSL_Floor -> unary F32 UnOp.Floor
+        | GLSL_Ceil -> unary F32 UnOp.Ceil
+        | GLSL_Fract -> unary F32 UnOp.Fract
+        | GLSL_Radians -> scaled (MathF.PI / 180.0f)
+        | GLSL_Degrees -> scaled (180.0f / MathF.PI)
+        | GLSL_Sin -> unary F32 UnOp.Sin
+        | GLSL_Cos -> unary F32 UnOp.Cos
+        | GLSL_Tan -> unary F32 UnOp.Tan
+        | GLSL_Asin -> unary F32 UnOp.Asin
+        | GLSL_Acos -> unary F32 UnOp.Acos
+        | GLSL_Atan -> unary F32 UnOp.Atan
+        | GLSL_Atan2 -> binary F32 BinOp.Atan2
+        | GLSL_Pow -> binary F32 BinOp.Pow
+        | GLSL_Exp ->
+            count 1
+            result F32 (un ty UnOp.Exp2 (f BinOp.Mul (arg F32 0) (number 1.4426950408889634f)))
+        | GLSL_Exp2 -> unary F32 UnOp.Exp2
+        | GLSL_Log ->
+            count 1
+            result F32 (f BinOp.Mul (un ty UnOp.Log2 (arg F32 0)) (number 0.6931471805599453f))
+        | GLSL_Log2 -> unary F32 UnOp.Log2
+        | GLSL_Sqrt -> unary F32 UnOp.Sqrt
+        | GLSL_InverseSqrt -> unary F32 UnOp.Rsqrt
+        | GLSL_FMin | GLSL_NMin -> binary F32 BinOp.Min
+        | GLSL_UMin -> binary U32 BinOp.Min
+        | GLSL_SMin -> binary I32 BinOp.Min
+        | GLSL_FMax | GLSL_NMax -> binary F32 BinOp.Max
+        | GLSL_UMax -> binary U32 BinOp.Max
+        | GLSL_SMax -> binary I32 BinOp.Max
+        | GLSL_FClamp | GLSL_NClamp -> clamp F32
+        | GLSL_UClamp -> clamp U32
+        | GLSL_SClamp -> clamp I32
+        | GLSL_FMix ->
+            let x, y, a = three ()
+            let delta = f BinOp.Mul (f BinOp.Sub y x) a
+            VScalar (f BinOp.Add x delta, ty)
+        | GLSL_Step -> binary F32 BinOp.Step
+        | GLSL_SmoothStep ->
+            let e0, e1, x = three ()
+            let ratio = f BinOp.Div (f BinOp.Sub x e0) (f BinOp.Sub e1 e0)
+            let t = f BinOp.Min (f BinOp.Max ratio (number 0.0f)) (number 1.0f)
+            let slope = f BinOp.Sub (number 3.0f) (f BinOp.Mul (number 2.0f) t)
+            VScalar (f BinOp.Mul (f BinOp.Mul t t) slope, ty)
+        // The IR has no fused operation, and a separate multiply and add may round twice.
+        | GLSL_Fma -> fail "GLSL.std.450 Fma is not supported"
+        | GLSL_Length | GLSL_Distance ->
+            count (if extOp = GLSL_Length then 1 else 2)
+            let a, aTy = vector args.[0]
+            if ty <> Scalar F32 || irTyScalar aTy <> F32 then fail "invalid operands of Length or Distance"
+            if extOp = GLSL_Length then VScalar (un ty UnOp.Length a, ty)
+            else VScalar (bin ty BinOp.Distance a (operandAs F32 (irTyWidth aTy) args.[1]), ty)
+        | GLSL_Cross ->
+            if ty <> Vec (F32, 3) then fail "Cross needs three-component vectors"
+            binary F32 BinOp.Cross
+        | GLSL_Normalize -> unary F32 UnOp.Normalize
+        | GLSL_Reflect -> binary F32 BinOp.Reflect
         | other -> fail (sprintf "unsupported GLSL.std.450 instruction %u" other)
 
-    let emitMatVecMul (matId: uint32) (vecId: uint32) (resTy: SpvTy) : ValueId =
-        let mVal = getVal matId
-        let vId, _ = getScalarId vecId
-        match mVal with
-        | VMat (cols, nCols, rows) ->
-            let colTy = Vec(F32, rows)
-            let mutable acc = 0
-            for c in 0 .. nCols - 1 do
-                let sc = fresh ()
-                emit (Instr.Extract(sc, Scalar F32, vId, c))
-                let scaled = fresh ()
-                emit (Instr.Bin(scaled, colTy, BinOp.Mul, cols.[c], sc))
-                if c = 0 then acc <- scaled
-                else
-                    let s = fresh ()
-                    emit (Instr.Bin(s, colTy, BinOp.Add, acc, scaled))
-                    acc <- s
-            acc
-        | other -> fail (sprintf "expected matrix for OpMatrixTimesVector, got %A" other)
+    let emitArithmetic (op: uint32) (tid: uint32) (aId: uint32) (bId: uint32) : LowerVal =
+        let ty = irOf tid
+        let kind, width = irTyScalar ty, irTyWidth ty
+        let wrongType () = fail (sprintf "opcode %u has the wrong result type" op)
+        let operands k =
+            let a = operandAs k width aId
+            let b = operandAs k width bId
+            a, b
+        let isInteger = (kind = I32 || kind = U32)
+        /// Integer arithmetic as one signedness, reinterpreted as the result's.
+        let integer k bop =
+            if not isInteger then wrongType ()
+            let a, b = operands k
+            VScalar (castKind (bin (shaped k width) bop a b) (shaped k width) kind, ty)
+        let float bop =
+            if kind <> F32 then wrongType ()
+            let a, b = operands F32
+            VScalar (bin ty bop a b, ty)
+        let compare k bop =
+            if kind <> Bool then wrongType ()
+            let a, b = operands k
+            VScalar (bin ty bop a b, ty)
+        /// True for unordered operands, as the opposite ordered comparison is false.
+        let unordered opposite =
+            match compare F32 opposite with
+            | VScalar (v, _) -> VScalar (un ty UnOp.Not v, ty)
+            | other -> other
+        /// Whether floats are ordered and different. Backends disagree on whether Ne is true for NaN.
+        let lessOrGreater () =
+            if kind <> Bool then wrongType ()
+            let a, b = operands F32
+            let less = bin ty BinOp.Lt a b
+            let greater = bin ty BinOp.Gt a b
+            bin ty BinOp.Or less greater
+        /// Either signedness, but both operands the same.
+        let compareIntegers bop =
+            match irTyScalar (snd (vector aId)) with
+            | (I32 | U32) as k -> compare k bop
+            | _ -> fail (sprintf "opcode %u needs integers" op)
+        match op with
+        | OpIAdd -> integer kind BinOp.Add
+        | OpISub -> integer kind BinOp.Sub
+        | OpIMul -> integer kind BinOp.Mul
+        | OpUDiv -> integer U32 BinOp.Div
+        | OpSDiv -> integer I32 BinOp.Div
+        | OpUMod -> integer U32 BinOp.Rem
+        | OpSRem -> integer I32 BinOp.Rem
+        | OpSMod ->
+            // The remainder has the sign of the dividend, but the modulus that of the divisor.
+            if not isInteger then wrongType ()
+            let a, b = operands I32
+            let ints, bools = shaped I32 width, shaped Bool width
+            let rem = bin ints BinOp.Rem a b
+            let zero = zeroVector ints
+            let differs = bin bools BinOp.Lt (bin ints BinOp.Xor rem b) zero
+            let adjust = bin bools BinOp.And (bin bools BinOp.Ne rem zero) differs
+            let adjusted = bin ints BinOp.Add rem b
+            VScalar (castKind (selectLanes adjust bools ints adjusted rem) ints kind, ty)
+        | OpBitwiseAnd -> integer kind BinOp.And
+        | OpBitwiseOr -> integer kind BinOp.Or
+        | OpBitwiseXor -> integer kind BinOp.Xor
+        | OpShiftLeftLogical -> integer kind BinOp.Shl
+        | OpShiftRightLogical -> integer kind BinOp.LShr
+        | OpShiftRightArithmetic -> integer kind BinOp.AShr
+        | OpFAdd -> float BinOp.Add
+        | OpFSub -> float BinOp.Sub
+        | OpFMul -> float BinOp.Mul
+        | OpFDiv -> float BinOp.Div
+        | OpFRem -> float BinOp.Rem
+        | OpFMod ->
+            if kind <> F32 then wrongType ()
+            let a, b = operands F32
+            let quotient = un ty UnOp.Floor (bin ty BinOp.Div a b)
+            VScalar (bin ty BinOp.Sub a (bin ty BinOp.Mul b quotient), ty)
+        | OpLogicalAnd -> compare Bool BinOp.And
+        | OpLogicalOr -> compare Bool BinOp.Or
+        | OpLogicalEqual -> compare Bool BinOp.Eq
+        | OpLogicalNotEqual -> compare Bool BinOp.Ne
+        | OpIEqual -> compareIntegers BinOp.Eq
+        | OpINotEqual -> compareIntegers BinOp.Ne
+        | OpUGreaterThan -> compare U32 BinOp.Gt
+        | OpSGreaterThan -> compare I32 BinOp.Gt
+        | OpUGreaterThanEqual -> compare U32 BinOp.Ge
+        | OpSGreaterThanEqual -> compare I32 BinOp.Ge
+        | OpULessThan -> compare U32 BinOp.Lt
+        | OpSLessThan -> compare I32 BinOp.Lt
+        | OpULessThanEqual -> compare U32 BinOp.Le
+        | OpSLessThanEqual -> compare I32 BinOp.Le
+        | OpFOrdEqual -> compare F32 BinOp.Eq
+        | OpFOrdNotEqual -> VScalar (lessOrGreater (), ty)
+        | OpFOrdLessThan -> compare F32 BinOp.Lt
+        | OpFOrdGreaterThan -> compare F32 BinOp.Gt
+        | OpFOrdLessThanEqual -> compare F32 BinOp.Le
+        | OpFOrdGreaterThanEqual -> compare F32 BinOp.Ge
+        | OpFUnordNotEqual -> unordered BinOp.Eq
+        | OpFUnordLessThan -> unordered BinOp.Ge
+        | OpFUnordGreaterThan -> unordered BinOp.Le
+        | OpFUnordLessThanEqual -> unordered BinOp.Gt
+        | OpFUnordGreaterThanEqual -> unordered BinOp.Lt
+        | OpFUnordEqual -> VScalar (un ty UnOp.Not (lessOrGreater ()), ty)
+        | other -> fail (sprintf "unsupported SPIR-V opcode %u" other)
 
-    let emitInstr (ins: RawInstr) =
+    let construct (tid: uint32) (parts: uint32[]) : LowerVal =
+        let exactly n = if parts.Length <> n then fail (sprintf "composite has %d constituents, expected %d" parts.Length n)
+        match shape tid with
+        | SVec (_, n) ->
+            let ty = irOf tid
+            let lanes = List<ValueId>()
+            for part in parts do
+                let v, partTy = vector part
+                if irTyScalar partTy <> irTyScalar ty then fail "vector constituent has the wrong type"
+                match partTy with
+                | Vec (_, w) -> for i in 0 .. w - 1 do lanes.Add(extract v partTy i)
+                | _ -> lanes.Add v
+                if lanes.Count > n then fail "too many vector constituents"
+            if lanes.Count <> n then fail "too few vector constituents"
+            VScalar (compose ty (List.ofSeq lanes), ty)
+        | SMat (column, n) ->
+            exactly n
+            let ty = irOf column
+            VMat (parts |> Array.map (operandAs F32 (irTyWidth ty)), ty)
+        | SArray (elem, n) ->
+            exactly n
+            VAgg (parts |> Array.map (typedOperand elem))
+        | SStruct (members, _) ->
+            exactly members.Length
+            VAgg (Array.map2 typedOperand members parts)
+        | _ -> fail (sprintf "type %%%u is not a composite" tid)
+
+    let rec insertInto (composite: LowerVal) (path: int list) (part: LowerVal) : LowerVal =
+        let replaced (xs: 'T[]) i x =
+            checkBounds i xs.Length
+            budget.Work xs.Length
+            let copy = Array.copy xs
+            copy.[i] <- x
+            copy
+        match composite, path, part with
+        | _, [], _ -> part
+        | VScalar (v, (Vec (k, _) as ty)), [ i ], VScalar (x, Scalar other) when k = other ->
+            VScalar (insertLane v ty (Fixed i) x, ty)
+        | VMat (columns, ty), i :: rest, _ ->
+            checkBounds i columns.Length
+            match insertInto (VScalar (columns.[i], ty)) rest part with
+            | VScalar (x, other) when other = ty -> VMat (replaced columns i x, ty)
+            | _ -> fail "inserted column has the wrong type"
+        | VAgg parts, i :: rest, _ ->
+            checkBounds i parts.Length
+            VAgg (replaced parts i (insertInto parts.[i] rest part))
+        | _ -> fail "inserted value does not match its composite"
+
+    let sampledImage (id: uint32) =
+        match operand id with
+        | VSampled (binding, sampler) -> binding, sampler
+        | _ -> fail (sprintf "%%%u is not a sampled image" id)
+    let imageBinding (id: uint32) =
+        match operand id with
+        | VImage binding -> binding
+        | _ -> fail (sprintf "%%%u is not an image" id)
+    /// The first two lanes. SPIR-V ignores the rest for 2D images.
+    let coordinate (isFloat: bool) (id: uint32) : ValueId =
+        let v, ty = vector id
+        if (irTyScalar ty = F32) <> isFloat || irTyScalar ty = Bool || irTyWidth ty < 2 then
+            fail (sprintf "invalid image coordinate %%%u" id)
+        if irTyWidth ty = 2 then v
+        else
+            let x = extract v ty 0
+            let y = extract v ty 1
+            compose (Vec (irTyScalar ty, 2)) [ x; y ]
+    let requireTexel ty = if ty <> Vec (F32, 4) then fail "image operation does not give four floats"
+    /// The Lod image operand, which is the only one supported.
+    let lodOperand (ops: uint32[]) (at: int) : uint32 option =
+        if ops.Length <= at then Option.None
+        elif ops.[at] = 0u && ops.Length = at + 1 then Option.None
+        elif ops.[at] = ImgOperandLod && ops.Length = at + 2 then Some ops.[at + 1]
+        else fail (sprintf "unsupported image operands 0x%x" ops.[at])
+
+    let emitAtomic (op: uint32) (ty: Ty) (pointer: LowerVal) (xId: uint32) : LowerVal =
+        let kind, atomic =
+            match op with
+            | OpAtomicSMin -> I32, AMin
+            | OpAtomicUMin -> U32, AMin
+            | OpAtomicSMax -> I32, AMax
+            | OpAtomicUMax -> U32, AMax
+            | OpAtomicIAdd -> irTyScalar ty, AAdd
+            | OpAtomicAnd -> irTyScalar ty, AAnd
+            | OpAtomicOr -> irTyScalar ty, AOr
+            | OpAtomicXor -> irTyScalar ty, AXor
+            | _ -> irTyScalar ty, AXchg
+        if ty <> Scalar I32 && ty <> Scalar U32 then fail "atomic operation is not on an integer"
+        let x = operandAs kind 1 xId
+        let old =
+            match pointer with
+            | VPtr (PMemory (space, loc), pointee) when irTypeOpt m pointee = Some ty ->
+                let offset = byteOffset loc
+                match space with
+                | MBuffer (binding, _) ->
+                    value (fun v -> Instr.AtomicBuffer (v, Scalar kind, atomic, binding, offset, x))
+                | MShared -> value (fun v -> Instr.AtomicShared (v, Scalar kind, atomic, offset, x))
+                | MUniform _ -> fail "atomic operation on a uniform buffer"
+            | _ -> fail "atomic operation on an unsupported pointer"
+        VScalar (castKind old (Scalar kind) (irTyScalar ty), ty)
+
+    /// Lower one instruction other than OpPhi, OpFunctionCall and OpMemoryBarrier.
+    let emitInstr (ins: RawInstr) : unit =
         let ops = ins.Ops
+        let need n = if ops.Length < n then fail (sprintf "malformed instruction (opcode %u)" ins.Op)
+        let exactly n = if ops.Length <> n then fail (sprintf "malformed instruction (opcode %u)" ins.Op)
+        let result v = define ops.[0] ops.[1] v
+        let resultScalar v = result (VScalar (v, irOf ops.[0]))
+        let pointerOperand id =
+            match operand id with
+            | VPtr (p, pointee) -> p, pointee
+            | _ -> fail (sprintf "%%%u is not a pointer" id)
         match ins.Op with
-        | op when op = OpPhi -> () // already lowered at block entry
-        | op when op = OpNop || op = OpMemoryBarrier -> ()
+        | OpUndef ->
+            exactly 2
+            requireExpandable ops.[0]
+            result (zeroValue ops.[0])
 
-        | op when op = OpVariable && ops.Length >= 3 ->
-            let ptrTy = pm.Types.[ops.[0]]
-            let varId = ops.[1]
-            let pointee = match ptrTy with SPtr (_, p) -> p | o -> o
-            let lt = allocLocalTargetIn pointee
-            vals.[varId] <- VPtr (PLocal(lt, []))
-            if ops.Length >= 4 then
-                let initVal = getValTyped ops.[3] pointee
-                storeToLocal lt [] initVal
+        | OpVariable ->
+            need 3
+            match shape ops.[0] with
+            | SPtr (SCFunction, pointee) when ops.[2] = SCFunction ->
+                let local = newLocal pointee
+                if ops.Length > 3 then storeLocal local [] Option.None (typedOperand pointee ops.[3])
+                result (VPtr (PLocal (local, []), pointee))
+            | _ -> fail (sprintf "variable %%%u does not match its pointer type" ops.[1])
 
-        | op when op = OpAccessChain || op = OpInBoundsAccessChain ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let basePtr = getVal ops.[2]
-            let idxIds = Array.sub ops 3 (ops.Length - 3)
-            match basePtr with
-            | VPtr (PBuiltinIn (btn, compOpt)) ->
-                let mutable c = compOpt
-                for iid in idxIds do
-                    c <- getConstIntOpt iid
-                vals.[resId] <- VPtr (PBuiltinIn(btn, c))
-            | VPtr (PBuiltinOut btn) ->
-                vals.[resId] <- VPtr (PBuiltinOut btn)
-            | VPtr (PInput (loc, ty, compOpt)) ->
-                let mutable c = compOpt
-                for iid in idxIds do c <- getConstIntOpt iid
-                vals.[resId] <- VPtr (PInput(loc, ty, c))
-            | VPtr (POutput (loc, ty, compOpt)) ->
-                let mutable c = compOpt
-                for iid in idxIds do c <- getConstIntOpt iid
-                vals.[resId] <- VPtr (POutput(loc, ty, c))
-            | VPtr (PLocal (lt, path)) ->
-                let extra = idxIds |> Array.map (fun iid ->
-                    match getConstIntOpt iid with
-                    | Some i -> i
-                    | Option.None -> fail "dynamic index into local variable is not supported")
-                vals.[resId] <- VPtr (PLocal(lt, path @ Array.toList extra))
-            | VPtr (PUniform (set, binding, offId, offConst, curTy)) ->
-                let mutable oId, oC, cTy = offId, offConst, curTy
-                for iid in idxIds do
-                    match cTy with
-                    | SStruct (tid, members) ->
-                        let mIdx = match getConstIntOpt iid with Some i -> i | Option.None -> fail "dynamic struct index"
-                        let mOff =
-                            match getMDec tid mIdx DecOffset with
-                            | Some e when e.Length >= 1 -> int e.[0]
-                            | _ ->
-                                let mutable acc = 0
-                                for k in 0 .. mIdx - 1 do acc <- acc + spvTySize members.[k]
-                                acc
-                        let o2, c2 = emitAddOff oId oC (emitU32 (uint32 mOff)) (Some mOff)
-                        oId <- o2; oC <- c2; cTy <- members.[mIdx]
-                    | SArray (el, _) | SRuntimeArray el ->
-                        let stride = spvTySize el
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC stride
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | SMat (colTy, _) ->
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC 16
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- colTy
-                    | SVec (el, _) ->
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC 4
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | other -> fail (sprintf "OpAccessChain into uniform type %A" other)
-                vals.[resId] <- VPtr (PUniform(set, binding, oId, oC, cTy))
-            | VPtr (PBuffer (binding, elemIrTy, offId, offConst, curTy)) ->
-                let mutable oId, oC, cTy = offId, offConst, curTy
-                for iid in idxIds do
-                    match cTy with
-                    | SStruct (tid, members) ->
-                        let mIdx = match getConstIntOpt iid with Some i -> i | Option.None -> fail "dynamic struct index"
-                        let mOff =
-                            match getMDec tid mIdx DecOffset with
-                            | Some e when e.Length >= 1 -> int e.[0]
-                            | _ ->
-                                let mutable acc = 0
-                                for k in 0 .. mIdx - 1 do acc <- acc + spvTySize members.[k]
-                                acc
-                        let o2, c2 = emitAddOff oId oC (emitU32 (uint32 mOff)) (Some mOff)
-                        oId <- o2; oC <- c2; cTy <- members.[mIdx]
-                    | SArray (el, _) | SRuntimeArray el ->
-                        let stride = spvTySize el
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC stride
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | SVec (el, _) ->
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC 4
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | other -> fail (sprintf "OpAccessChain into buffer type %A" other)
-                vals.[resId] <- VPtr (PBuffer(binding, elemIrTy, oId, oC, cTy))
-            | VPtr (PShared (baseOff, offId, offConst, curTy)) ->
-                let mutable oId, oC, cTy = offId, offConst, curTy
-                for iid in idxIds do
-                    match cTy with
-                    | SArray (el, _) | SRuntimeArray el ->
-                        let stride = spvTySize el
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC stride
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | SVec (el, _) ->
-                        let iU = toU32Id iid
-                        let iC = getConstIntOpt iid
-                        let dId, dC = emitMulConstU32 iU iC 4
-                        let o2, c2 = emitAddOff oId oC dId dC
-                        oId <- o2; oC <- c2; cTy <- el
-                    | other -> fail (sprintf "OpAccessChain into shared type %A" other)
-                vals.[resId] <- VPtr (PShared(baseOff, oId, oC, cTy))
-            | other -> fail (sprintf "OpAccessChain on non-pointer %A" other)
-
-        | op when op = OpLoad ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let ptrVal = getVal ops.[2]
-            match ptrVal with
-            | VImgRef (b, sep) -> vals.[resId] <- if sep then VImgRef(b, true) else VSampledImg(b, Option.None)
-            | VSampRef sb -> vals.[resId] <- VSampRef sb
-            | VPtr (PBuiltinIn (btn, comp)) -> vals.[resId] <- emitLoadBuiltin btn comp resTy
-            | VPtr (PInput (loc, ty, compOpt)) ->
-                let r = fresh ()
-                emit (Instr.LoadInput(r, ty, loc))
-                match compOpt with
-                | Option.None -> vals.[resId] <- VScalar(r, ty)
-                | Some c ->
-                    let scTy = Scalar (irTyScalar ty)
-                    let e = fresh ()
-                    emit (Instr.Extract(e, scTy, r, c))
-                    vals.[resId] <- VScalar(e, scTy)
-            | VPtr (PLocal (lt, path)) -> vals.[resId] <- loadFromLocal lt path
-            | VPtr (PUniform (set, binding, offId, offConst, sTy)) ->
-                vals.[resId] <- loadMemoryAt 0 (set, binding) offId offConst sTy
-            | VPtr (PBuffer (binding, _, offId, offConst, sTy)) ->
-                vals.[resId] <- loadMemoryAt 1 (0, binding) offId offConst sTy
-            | VPtr (PShared (_, offId, offConst, sTy)) ->
-                vals.[resId] <- loadMemoryAt 2 (0, 0) offId offConst sTy
-            | other -> fail (sprintf "OpLoad on unsupported value %A" other)
-
-        | op when op = OpStore ->
-            let ptrVal = getVal ops.[0]
-            let irTyToSpv = function
-                | Scalar F32 -> SFloat 32
-                | Scalar I32 -> SInt(32, true)
-                | Scalar U32 -> SInt(32, false)
-                | Scalar Bool -> SBool
-                | Vec (F32, n) -> SVec(SFloat 32, n)
-                | Vec (I32, n) -> SVec(SInt(32, true), n)
-                | Vec (U32, n) -> SVec(SInt(32, false), n)
-                | Vec (Bool, n) -> SVec(SBool, n)
-                | _ -> SFloat 32
-            let rec localTargetTy (lt: LocalTarget) (path: int list) : SpvTy =
-                match lt, path with
-                | LScalar (_, ty), [] -> irTyToSpv ty
-                | LScalar (_, ty), [ _ ] -> irTyToSpv (Scalar (irTyScalar ty))
-                | LMat (_, cols, rows), [] -> SMat(SVec(SFloat 32, rows), cols)
-                | LMat (_, _, rows), [ _ ] -> SVec(SFloat 32, rows)
-                | LMat _, [ _; _ ] -> SFloat 32
-                | LArr (els, eTy), [] -> SArray(irTyToSpv eTy, els.Length)
-                | LArr (_, eTy), _ :: rest ->
-                    if rest.IsEmpty then irTyToSpv eTy else irTyToSpv (Scalar (irTyScalar eTy))
-                | LStruct (fs, tid), idx :: rest -> localTargetTy fs.[idx] rest
-                | _ -> SFloat 32
-            let valTy =
-                match ptrVal with
-                | VPtr (PUniform (_, _, _, _, t)) -> t
-                | VPtr (PBuffer (_, _, _, _, t)) -> t
-                | VPtr (PShared (_, _, _, t)) -> t
-                | VPtr (PBuiltinOut b) when b = BuiltInPosition -> SVec(SFloat 32, 4)
-                | VPtr (PBuiltinOut b) when b = BuiltInFragDepth -> SFloat 32
-                | VPtr (POutput (_, ty, _)) -> irTyToSpv ty
-                | VPtr (PLocal (lt, path)) -> localTargetTy lt path
-                | _ -> SFloat 32
-            let rhsVal = getValTyped ops.[1] valTy
-            match ptrVal with
-            | VPtr (PBuiltinOut btn) ->
-                let v, _ = match rhsVal with VScalar(x, t) -> x, t | _ -> fail "expected scalar/vec for builtin output"
-                if btn = BuiltInPosition then emit (Instr.StoreBuiltin(Builtin.Position, v))
-                elif btn = BuiltInFragDepth then emit (Instr.StoreBuiltin(Builtin.FragDepth, v))
-                else fail (sprintf "unsupported BuiltIn store %u" btn)
-            | VPtr (POutput (loc, ty, compOpt)) ->
-                let v, vt = match rhsVal with VScalar(x, t) -> x, t | _ -> fail "expected scalar/vec for output"
-                match compOpt with
-                | Option.None -> emit (Instr.StoreOutput(loc, coerceScalarTy v vt ty))
-                | Some _ -> emit (Instr.StoreOutput(loc, v))
-            | VPtr (PLocal (lt, path)) -> storeToLocal lt path rhsVal
-            | VPtr (PBuffer (binding, elemIrTy, offId, _, _)) ->
-                let v, vt = match rhsVal with VScalar(x, t) -> x, t | _ -> fail "expected scalar/vec for buffer store"
-                let cv = if irTyWidth vt = irTyWidth elemIrTy then coerceScalarTy v vt elemIrTy else v
-                emit (Instr.StoreBuffer(binding, offId, cv))
-            | VPtr (PShared (_, offId, _, _)) ->
-                let v, _ = match rhsVal with VScalar(x, t) -> x, t | _ -> fail "expected scalar/vec for shared store"
-                emit (Instr.StoreShared(offId, v))
-            | other -> fail (sprintf "OpStore on unsupported pointer %A" other)
-
-        | op when op = OpCopyObject ->
-            vals.[ops.[1]] <- getVal ops.[2]
-
-        | op when op = OpCompositeConstruct ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let partIds = Array.sub ops 2 (ops.Length - 2)
-            match resTy with
-            | SVec (elemSpv, n) ->
-                let sIr = scalarToIr elemSpv
-                let irTy = Vec(sIr, n)
-                let scalars = List<ValueId>()
-                for pid in partIds do
-                    let pv, pt = getScalarIdTyped pid elemSpv
-                    match pt with
-                    | Scalar _ -> scalars.Add pv
-                    | Vec (_, w) ->
-                        for c in 0 .. w - 1 do
-                            let ex = fresh ()
-                            emit (Instr.Extract(ex, Scalar sIr, pv, c))
-                            scalars.Add ex
-                    | _ -> ()
-                let r = fresh ()
-                emit (Instr.Compose(r, irTy, List.ofSeq scalars))
-                vals.[resId] <- VScalar(r, irTy)
-            | SMat (colTy, cols) ->
-                let rows = match colTy with SVec (_, r) -> r | _ -> 4
-                let cVals = partIds |> Array.map (fun pid -> fst (getScalarIdTyped pid colTy))
-                vals.[resId] <- VMat(cVals, cols, rows)
-            | SArray (elTy, _) ->
-                let eIr = tyToIr elTy
-                let eVals = partIds |> Array.map (fun pid -> fst (getScalarIdTyped pid elTy))
-                vals.[resId] <- VArr(eVals, eIr)
-            | SStruct (tid, mTys) ->
-                let fVals = Array.init partIds.Length (fun i -> getValTyped partIds.[i] mTys.[i])
-                vals.[resId] <- VStruct(fVals, tid)
-            | other -> fail (sprintf "OpCompositeConstruct unsupported type %A" other)
-
-        | op when op = OpCompositeExtract ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let mutable cur = getVal ops.[2]
+        | OpAccessChain | OpInBoundsAccessChain ->
+            need 3
+            let baseType = fst (lookup ops.[2])
+            match shape baseType, shape ops.[0] with
+            | SPtr (a, _), SPtr (b, _) when a = b -> ()
+            | _ -> fail (sprintf "access chain %%%u changes storage class" ops.[1])
+            let mutable pointer, tid = pointerOperand ops.[2]
             for i in 3 .. ops.Length - 1 do
-                let idx = int ops.[i]
-                match cur with
-                | VScalar (v, vt) ->
-                    let scTy = Scalar (irTyScalar vt)
-                    let r = fresh ()
-                    emit (Instr.Extract(r, scTy, v, idx))
-                    cur <- VScalar(r, scTy)
-                | VMat (cols, _, rows) ->
-                    cur <- VScalar(cols.[idx], Vec(F32, rows))
-                | VArr (els, eTy) ->
-                    cur <- VScalar(els.[idx], eTy)
-                | VStruct (fs, _) ->
-                    cur <- fs.[idx]
-                | other -> fail (sprintf "OpCompositeExtract on %A" other)
-            vals.[resId] <- cur
+                let index = indexOperand ops.[i]
+                let child = childType tid index
+                pointer <- stepPointer pointer tid index
+                tid <- child
+            result (VPtr (pointer, tid))
 
-        | op when op = OpCompositeInsert ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let objVal = getVal ops.[2]
-            let compVal = getVal ops.[3]
-            let idx = int ops.[4]
-            match objVal, compVal with
-            | VScalar (v, vt), VScalar (cv, _) ->
-                let r = fresh ()
-                emit (Instr.Insert(r, vt, v, idx, cv))
-                vals.[resId] <- VScalar(r, vt)
-            | VMat (cols, nC, nR), VScalar (cv, _) when ops.Length = 5 ->
-                let copy = Array.copy cols
-                copy.[idx] <- cv
-                vals.[resId] <- VMat(copy, nC, nR)
-            | VArr (els, eTy), VScalar (cv, _) ->
-                let copy = Array.copy els
-                copy.[idx] <- cv
-                vals.[resId] <- VArr(copy, eTy)
-            | _ -> fail "unsupported OpCompositeInsert"
+        | OpLoad ->
+            need 3
+            let pointer, tid = pointerOperand ops.[2]
+            if not (sameType m tid ops.[0]) then fail (sprintf "load %%%u has the wrong type" ops.[1])
+            result (loadPointer pointer tid)
 
-        | op when op = OpVectorShuffle ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let v1, t1 = getScalarId ops.[2]
-            let v2, _ = getScalarId ops.[3]
-            let w1 = irTyWidth t1
-            let irTy = tyToIr resTy
-            let sIr = irTyScalar irTy
-            let parts =
-                [ for i in 4 .. ops.Length - 1 ->
-                    let idx = ops.[i]
-                    if idx = 0xFFFFFFFFu then
-                        match sIr with
-                        | F32 -> emitF32 0.0f | I32 -> emitI32 0 | U32 -> emitU32 0u | Bool -> emitBool false
-                    elif int idx < w1 then
-                        let r = fresh () in emit (Instr.Extract(r, Scalar sIr, v1, int idx)); r
+        | OpStore ->
+            need 2
+            let pointer, tid = pointerOperand ops.[0]
+            storePointer pointer tid (typedOperand tid ops.[1])
+
+        | OpCopyMemory ->
+            need 2
+            let target, tid = pointerOperand ops.[0]
+            let source, sourceType = pointerOperand ops.[1]
+            if not (sameType m tid sourceType) then fail "OpCopyMemory between different types"
+            storePointer target tid (loadPointer source sourceType)
+
+        | OpCopyObject ->
+            exactly 3
+            result (typedOperand ops.[0] ops.[2])
+
+        | OpCompositeConstruct ->
+            need 3
+            result (construct ops.[0] (Array.sub ops 2 (ops.Length - 2)))
+
+        | OpCompositeExtract ->
+            need 4
+            result (project (operand ops.[2]) [ for i in 3 .. ops.Length - 1 -> Fixed (toInt "index" ops.[i]) ])
+
+        | OpCompositeInsert ->
+            need 5
+            let path = [ for i in 4 .. ops.Length - 1 -> toInt "index" ops.[i] ]
+            let part = operand ops.[2]
+            result (insertInto (typedOperand ops.[0] ops.[3]) path part)
+
+        | OpVectorShuffle ->
+            need 6
+            let a, aTy = vector ops.[2]
+            let b, bTy = vector ops.[3]
+            let ty = irOf ops.[0]
+            if irTyWidth ty <> ops.Length - 4 || irTyScalar aTy <> irTyScalar ty || irTyScalar bTy <> irTyScalar ty then
+                fail (sprintf "OpVectorShuffle %%%u has the wrong type" ops.[1])
+            let lane (literal: uint32) =
+                if literal = 0xFFFFFFFFu then zeroVector (Scalar (irTyScalar ty)) // Undefined
+                else
+                    let i = toInt "shuffle index" literal
+                    if i < irTyWidth aTy then extract a aTy i
                     else
-                        let r = fresh () in emit (Instr.Extract(r, Scalar sIr, v2, int idx - w1)); r ]
-            let r = fresh ()
-            emit (Instr.Compose(r, irTy, parts))
-            vals.[resId] <- VScalar(r, irTy)
+                        checkBounds (i - irTyWidth aTy) (irTyWidth bTy)
+                        extract b bTy (i - irTyWidth aTy)
+            resultScalar (compose ty [ for i in 4 .. ops.Length - 1 -> lane ops.[i] ])
 
-        | op when op = OpVectorExtractDynamic ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let vec, vt = getScalarId ops.[2]
-            let scTy = tyToIr resTy
-            match getConstIntOpt ops.[3] with
-            | Some i ->
-                let r = fresh ()
-                emit (Instr.Extract(r, scTy, vec, i))
-                vals.[resId] <- VScalar(r, scTy)
-            | Option.None ->
-                let idxV, _ = getScalarId ops.[3]
-                let mutable acc =
-                    let r = fresh () in emit (Instr.Extract(r, scTy, vec, 0)); r
-                for c in 1 .. irTyWidth vt - 1 do
-                    let ec = fresh () in emit (Instr.Extract(ec, scTy, vec, c))
-                    let ci = emitI32 c
-                    let cmp = fresh () in emit (Instr.Bin(cmp, Scalar Bool, BinOp.Eq, idxV, ci))
-                    let sel = fresh () in emit (Instr.Select(sel, scTy, cmp, ec, acc))
-                    acc <- sel
-                vals.[resId] <- VScalar(acc, scTy)
+        | OpVectorExtractDynamic ->
+            exactly 4
+            let v, ty = vector ops.[2]
+            result (project (VScalar (v, ty)) [ indexOperand ops.[3] ])
 
-        | op when op = OpVectorInsertDynamic ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let vec, vt = getScalarId ops.[2]
-            let comp, _ = getScalarId ops.[3]
-            match getConstIntOpt ops.[4] with
-            | Some i ->
-                let r = fresh ()
-                emit (Instr.Insert(r, vt, vec, i, comp))
-                vals.[resId] <- VScalar(r, vt)
-            | Option.None ->
-                let idxV, _ = getScalarId ops.[4]
-                let mutable acc = vec
-                for c in 0 .. irTyWidth vt - 1 do
-                    let ci = emitI32 c
-                    let cmp = fresh () in emit (Instr.Bin(cmp, Scalar Bool, BinOp.Eq, idxV, ci))
-                    let insV = fresh () in emit (Instr.Insert(insV, vt, acc, c, comp))
-                    let sel = fresh () in emit (Instr.Select(sel, vt, cmp, insV, acc))
-                    acc <- sel
-                vals.[resId] <- VScalar(acc, vt)
+        | OpVectorInsertDynamic ->
+            exactly 5
+            let v, ty = vector ops.[2]
+            let part = operandAs (irTyScalar ty) 1 ops.[3]
+            if irTyWidth ty < 2 then fail "OpVectorInsertDynamic into a scalar"
+            result (VScalar (insertLane v ty (indexOperand ops.[4]) part, ty))
 
-        | op when op = OpTranspose ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            match getVal ops.[2], resTy with
-            | VMat (cols, nC, nR), SMat (_, outCols) ->
-                let outColTy = Vec(F32, nC)
-                let out = Array.init outCols (fun r ->
-                    let parts = [ for c in 0 .. nC - 1 ->
-                                    let e = fresh ()
-                                    emit (Instr.Extract(e, Scalar F32, cols.[c], r))
-                                    e ]
-                    let cv = fresh ()
-                    emit (Instr.Compose(cv, outColTy, parts))
-                    cv)
-                vals.[resId] <- VMat(out, outCols, nC)
-            | _ -> fail "invalid OpTranspose"
+        | OpTranspose ->
+            exactly 3
+            let columns, ty = matrix ops.[2]
+            let rowTy = Vec (F32, columns.Length)
+            let row r = compose rowTy [ for c in columns -> extract c ty r ]
+            result (VMat (Array.init (irTyWidth ty) row, rowTy))
 
-        | op when op = OpSampledImage ->
-            let resId = ops.[1]
-            match getVal ops.[2], getVal ops.[3] with
-            | VImgRef (tb, _), VSampRef sb -> vals.[resId] <- VSampledImg(tb, Some sb)
+        | OpSampledImage ->
+            exactly 4
+            match operand ops.[2], operand ops.[3] with
+            | VImage image, VSampler sampler -> result (VSampled (image, Some sampler))
             | _ -> fail "invalid OpSampledImage operands"
 
-        | op when op = OpImage ->
-            vals.[ops.[1]] <-
-                match getVal ops.[2] with
-                | VSampledImg (tb, _) -> VImgRef(tb, false)
-                | other -> other
+        | OpImage ->
+            exactly 3
+            result (VImage (fst (sampledImage ops.[2])))
 
-        | op when op = OpImageSampleImplicitLod ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let uv, _ = getScalarId ops.[3]
-            let r = fresh ()
-            match getVal ops.[2] with
-            | VSampledImg (tb, Some sb) -> emit (Instr.SampleTextureWithSampler(r, irTy, tb, sb, uv))
-            | VSampledImg (tb, Option.None) -> emit (Instr.SampleTexture(r, irTy, tb, uv))
-            | VImgRef (tb, _) -> emit (Instr.SampleTexture(r, irTy, tb, uv))
-            | other -> fail (sprintf "invalid OpImageSampleImplicitLod target %A" other)
-            vals.[resId] <- VScalar(r, irTy)
+        | OpImageSampleImplicitLod ->
+            need 4
+            if stage <> Stage.Fragment then fail "implicit level of detail outside a fragment shader"
+            if ops.Length > 4 && (ops.[4] <> 0u || ops.Length > 5) then
+                fail (sprintf "unsupported image operands 0x%x" ops.[4])
+            let ty = irOf ops.[0]
+            requireTexel ty
+            let texture, sampler = sampledImage ops.[2]
+            let uv = coordinate true ops.[3]
+            match sampler with
+            | Some s -> resultScalar (value (fun v -> Instr.SampleTextureWithSampler (v, ty, texture, s, uv)))
+            | Option.None -> resultScalar (value (fun v -> Instr.SampleTexture (v, ty, texture, uv)))
 
-        | op when op = OpImageSampleExplicitLod ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let uv, _ = getScalarId ops.[3]
+        | OpImageSampleExplicitLod ->
+            need 4
+            let ty = irOf ops.[0]
+            requireTexel ty
+            let texture, sampler = sampledImage ops.[2]
+            let uv = coordinate true ops.[3]
             let lod =
-                if ops.Length >= 6 && (ops.[4] &&& ImgOperandLod) <> 0u then
-                    fst (getScalarId ops.[5])
-                else emitF32 0.0f
-            let r = fresh ()
-            match getVal ops.[2] with
-            | VSampledImg (tb, Some sb) -> emit (Instr.SampleTextureLodWithSampler(r, irTy, tb, sb, uv, lod))
-            | VSampledImg (tb, Option.None) -> emit (Instr.SampleTextureLod(r, irTy, tb, uv, lod))
-            | VImgRef (tb, _) -> emit (Instr.SampleTextureLod(r, irTy, tb, uv, lod))
-            | other -> fail (sprintf "invalid OpImageSampleExplicitLod target %A" other)
-            vals.[resId] <- VScalar(r, irTy)
+                match lodOperand ops 4 with
+                | Some id -> operandAs F32 1 id
+                | Option.None -> fail "OpImageSampleExplicitLod without a level of detail"
+            match sampler with
+            | Some s -> resultScalar (value (fun v -> Instr.SampleTextureLodWithSampler (v, ty, texture, s, uv, lod)))
+            | Option.None -> resultScalar (value (fun v -> Instr.SampleTextureLod (v, ty, texture, uv, lod)))
 
-        | op when op = OpImageFetch ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let coord, _ = getScalarId ops.[3]
+        | OpImageFetch ->
+            need 4
+            let ty = irOf ops.[0]
+            requireTexel ty
+            let texture = imageBinding ops.[2]
+            let at = coordinate false ops.[3]
             let lod =
-                if ops.Length >= 6 && (ops.[4] &&& ImgOperandLod) <> 0u then
-                    fst (getScalarId ops.[5])
-                else emitI32 0
-            let tb =
-                match getVal ops.[2] with
-                | VImgRef (b, _) | VSampledImg (b, _) -> b
-                | other -> fail (sprintf "invalid OpImageFetch target %A" other)
-            let r = fresh ()
-            emit (Instr.TexelFetch(r, irTy, tb, coord, lod))
-            vals.[resId] <- VScalar(r, irTy)
+                match lodOperand ops 4 with
+                | Some id -> operandAs I32 1 id
+                | Option.None -> constant (Scalar I32) (CI32 0)
+            resultScalar (value (fun v -> Instr.TexelFetch (v, ty, texture, at, lod)))
 
-        | op when op = OpImageQuerySizeLod ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let lod, _ = getScalarId ops.[3]
-            let tb =
-                match getVal ops.[2] with
-                | VImgRef (b, _) | VSampledImg (b, _) -> b
-                | other -> fail (sprintf "invalid OpImageQuerySizeLod target %A" other)
-            let r = fresh ()
-            emit (Instr.TextureSize(r, irTy, tb, lod))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpImageQuerySizeLod ->
+            exactly 4
+            let ty = irOf ops.[0]
+            if ty <> Vec (I32, 2) && ty <> Vec (U32, 2) then fail "OpImageQuerySizeLod does not give two integers"
+            let texture = imageBinding ops.[2]
+            let lod = operandAs I32 1 ops.[3]
+            resultScalar (value (fun v -> Instr.TextureSize (v, ty, texture, lod)))
 
-        | op when op = OpImageRead ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let coord, _ = getScalarId ops.[3]
-            let tb = match getVal ops.[2] with VImgRef(b, _) | VSampledImg(b, _) -> b | _ -> fail "invalid OpImageRead"
-            let r = fresh ()
-            emit (Instr.LoadImage(r, irTy, tb, coord))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpImageRead ->
+            exactly 4
+            let ty = irOf ops.[0]
+            requireTexel ty
+            let image = imageBinding ops.[2]
+            let at = coordinate false ops.[3]
+            resultScalar (value (fun v -> Instr.LoadImage (v, ty, image, at)))
 
-        | op when op = OpImageWrite ->
-            let tb = match getVal ops.[0] with VImgRef(b, _) | VSampledImg(b, _) -> b | _ -> fail "invalid OpImageWrite"
-            let coord, _ = getScalarId ops.[1]
-            let value, _ = getScalarId ops.[2]
-            emit (Instr.StoreImage(tb, coord, value))
+        | OpImageWrite ->
+            exactly 3
+            let image = imageBinding ops.[0]
+            let at = coordinate false ops.[1]
+            emit (Instr.StoreImage (image, at, operandAs F32 4 ops.[2]))
 
-        | op when op = OpExtInst ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let extSet = ops.[2]
-            let extOp = ops.[3]
-            let args = if ops.Length > 4 then Array.sub ops 4 (ops.Length - 4) else [||]
-            if pm.GlslExtId = Some extSet then
-                emitGlslExt resTy resId extOp args
-            else
-                fail (sprintf "unsupported OpExtInst set %%%u op %u" extSet extOp)
+        | OpExtInst ->
+            need 4
+            if m.GlslExtId <> Some ops.[2] then
+                fail (sprintf "unsupported OpExtInst set %%%u op %u" ops.[2] ops.[3])
+            result (emitGlslExt ops.[0] ops.[3] (Array.sub ops 4 (ops.Length - 4)))
 
-        // Conversions
-        | op when op = OpConvertFToS || op = OpConvertFToU || op = OpConvertSToF || op = OpConvertUToF ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let x, _ = getScalarId ops.[2]
-            let u =
-                match op with
-                | o when o = OpConvertFToS -> UnOp.FToI
-                | o when o = OpConvertFToU -> UnOp.FToU
-                | o when o = OpConvertSToF -> UnOp.IToF
-                | _ -> UnOp.UToF
-            let r = fresh ()
-            emit (Instr.Un(r, irTy, u, x))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpConvertFToS | OpConvertFToU | OpConvertSToF | OpConvertUToF ->
+            exactly 3
+            let ty = irOf ops.[0]
+            let from, target, conversion =
+                match ins.Op with
+                | OpConvertFToS -> F32, I32, UnOp.FToI
+                | OpConvertFToU -> F32, U32, UnOp.FToU
+                | OpConvertSToF -> I32, F32, UnOp.IToF
+                | _ -> U32, F32, UnOp.UToF
+            let width = irTyWidth ty
+            if (irTyScalar ty = F32) <> (target = F32) || irTyScalar ty = Bool then
+                fail (sprintf "conversion %%%u has the wrong type" ops.[1])
+            let converted = un (shaped target width) conversion (operandAs from width ops.[2])
+            resultScalar (castKind converted (shaped target width) (irTyScalar ty))
 
-        | op when op = OpUConvert || op = OpSConvert || op = OpFConvert ->
-            vals.[ops.[1]] <- getVal ops.[2]
+        | OpUConvert | OpSConvert | OpFConvert ->
+            // Every supported number has 32 bits, so there is nothing to convert.
+            exactly 3
+            let ty = irOf ops.[0]
+            resultScalar (operandAs (irTyScalar ty) (irTyWidth ty) ops.[2])
 
-        | op when op = OpBitcast ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let x, xTy = getScalarId ops.[2]
-            let r =
-                if xTy = irTy then x
-                else
-                    match irTyScalar xTy, irTyScalar irTy with
-                    | F32, I32 -> let v = fresh () in emit (Instr.Un(v, irTy, UnOp.BitcastFToI, x)); v
-                    | I32, F32 -> let v = fresh () in emit (Instr.Un(v, irTy, UnOp.BitcastIToF, x)); v
-                    | F32, U32 -> let v = fresh () in emit (Instr.Un(v, irTy, UnOp.BitcastFToU, x)); v
-                    | U32, F32 -> let v = fresh () in emit (Instr.Un(v, irTy, UnOp.BitcastUToF, x)); v
-                    | I32, U32 | U32, I32 -> coerceScalarTy x xTy irTy
-                    | _ -> x
-            vals.[resId] <- VScalar(r, irTy)
+        | OpBitcast ->
+            exactly 3
+            let ty = irOf ops.[0]
+            let x, xTy = vector ops.[2]
+            if irTyWidth ty <> irTyWidth xTy then fail (sprintf "OpBitcast %%%u changes the number of components" ops.[1])
+            resultScalar (castKind x xTy (irTyScalar ty))
 
-        // Unary ops
-        | op when op = OpSNegate || op = OpFNegate || op = OpLogicalNot || op = OpNot ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let x, _ = getScalarIdTyped ops.[2] resTy
-            let u =
-                match op with
-                | o when o = OpSNegate || o = OpFNegate -> UnOp.Neg
-                | o when o = OpLogicalNot -> UnOp.Not
-                | _ -> UnOp.BitNot
-            let r = fresh ()
-            emit (Instr.Un(r, irTy, u, x))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpSNegate | OpFNegate | OpLogicalNot | OpNot ->
+            exactly 3
+            let ty = irOf ops.[0]
+            let kind = irTyScalar ty
+            let isInteger = (kind = I32 || kind = U32)
+            let valid, unary =
+                match ins.Op with
+                | OpSNegate -> isInteger, UnOp.Neg
+                | OpFNegate -> kind = F32, UnOp.Neg
+                | OpLogicalNot -> kind = Bool, UnOp.Not
+                | _ -> isInteger, UnOp.BitNot
+            if not valid then fail (sprintf "%%%u has the wrong type" ops.[1])
+            resultScalar (un ty unary (operandAs kind (irTyWidth ty) ops.[2]))
 
-        // Binary ops
-        | op when op = OpIAdd || op = OpFAdd || op = OpISub || op = OpFSub
-               || op = OpIMul || op = OpFMul || op = OpUDiv || op = OpSDiv || op = OpFDiv
-               || op = OpUMod || op = OpSRem || op = OpSMod || op = OpFRem || op = OpFMod
-               || op = OpVectorTimesScalar || op = OpDot
-               || op = OpLogicalEqual || op = OpLogicalNotEqual || op = OpLogicalOr || op = OpLogicalAnd
-               || op = OpIEqual || op = OpINotEqual
-               || op = OpUGreaterThan || op = OpSGreaterThan || op = OpUGreaterThanEqual || op = OpSGreaterThanEqual
-               || op = OpULessThan || op = OpSLessThan || op = OpULessThanEqual || op = OpSLessThanEqual
-               || op = OpFOrdEqual || op = OpFUnordEqual || op = OpFOrdNotEqual || op = OpFUnordNotEqual
-               || op = OpFOrdLessThan || op = OpFUnordLessThan || op = OpFOrdGreaterThan || op = OpFUnordGreaterThan
-               || op = OpFOrdLessThanEqual || op = OpFUnordLessThanEqual || op = OpFOrdGreaterThanEqual || op = OpFUnordGreaterThanEqual
-               || op = OpShiftRightLogical || op = OpShiftRightArithmetic || op = OpShiftLeftLogical
-               || op = OpBitwiseOr || op = OpBitwiseXor || op = OpBitwiseAnd ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let a, _ = getScalarId ops.[2]
-            let b, _ = getScalarId ops.[3]
-            let bop =
-                match op with
-                | o when o = OpIAdd || o = OpFAdd -> BinOp.Add
-                | o when o = OpISub || o = OpFSub -> BinOp.Sub
-                | o when o = OpIMul || o = OpFMul || o = OpVectorTimesScalar -> BinOp.Mul
-                | o when o = OpUDiv || o = OpSDiv || o = OpFDiv -> BinOp.Div
-                | o when o = OpUMod || o = OpSRem || o = OpSMod || o = OpFRem || o = OpFMod -> BinOp.Rem
-                | o when o = OpDot -> BinOp.Dot
-                | o when o = OpLogicalAnd || o = OpBitwiseAnd -> BinOp.And
-                | o when o = OpLogicalOr || o = OpBitwiseOr -> BinOp.Or
-                | o when o = OpBitwiseXor -> BinOp.Xor
-                | o when o = OpShiftLeftLogical -> BinOp.Shl
-                | o when o = OpShiftRightLogical -> BinOp.LShr
-                | o when o = OpShiftRightArithmetic -> BinOp.AShr
-                | o when o = OpLogicalEqual || o = OpIEqual || o = OpFOrdEqual || o = OpFUnordEqual -> BinOp.Eq
-                | o when o = OpLogicalNotEqual || o = OpINotEqual || o = OpFOrdNotEqual || o = OpFUnordNotEqual -> BinOp.Ne
-                | o when o = OpULessThan || o = OpSLessThan || o = OpFOrdLessThan || o = OpFUnordLessThan -> BinOp.Lt
-                | o when o = OpULessThanEqual || o = OpSLessThanEqual || o = OpFOrdLessThanEqual || o = OpFUnordLessThanEqual -> BinOp.Le
-                | o when o = OpUGreaterThan || o = OpSGreaterThan || o = OpFOrdGreaterThan || o = OpFUnordGreaterThan -> BinOp.Gt
-                | o when o = OpUGreaterThanEqual || o = OpSGreaterThanEqual || o = OpFOrdGreaterThanEqual || o = OpFUnordGreaterThanEqual -> BinOp.Ge
-                | _ -> fail "unreachable binop"
-            let r = fresh ()
-            emit (Instr.Bin(r, irTy, bop, a, b))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpDot ->
+            exactly 4
+            let a, aTy = vector ops.[2]
+            if irOf ops.[0] <> Scalar F32 || irTyScalar aTy <> F32 then fail "OpDot is not on float vectors"
+            resultScalar (bin (Scalar F32) BinOp.Dot a (operandAs F32 (irTyWidth aTy) ops.[3]))
 
-        | op when op = OpMatrixTimesScalar ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let s, _ = getScalarId ops.[3]
-            match getVal ops.[2] with
-            | VMat (cols, nC, nR) ->
-                let colTy = Vec(F32, nR)
-                let scaled = cols |> Array.map (fun c ->
-                    let r = fresh ()
-                    emit (Instr.Bin(r, colTy, BinOp.Mul, c, s))
-                    r)
-                vals.[resId] <- VMat(scaled, nC, nR)
-            | other -> fail (sprintf "expected matrix for OpMatrixTimesScalar, got %A" other)
+        | OpVectorTimesScalar ->
+            exactly 4
+            let ty = irOf ops.[0]
+            match ty with
+            | Vec (F32, _) -> ()
+            | _ -> fail "OpVectorTimesScalar does not give a float vector"
+            let v = operandAs F32 (irTyWidth ty) ops.[2]
+            let s = operandAs F32 1 ops.[3]
+            resultScalar (bin ty BinOp.Mul v s)
 
-        | op when op = OpMatrixTimesVector ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let r = emitMatVecMul ops.[2] ops.[3] resTy
-            vals.[resId] <- VScalar(r, irTy)
+        | OpMatrixTimesScalar ->
+            exactly 4
+            let columns, ty = matrix ops.[2]
+            let s = operandAs F32 1 ops.[3]
+            result (VMat (columns |> Array.map (fun c -> bin ty BinOp.Mul c s), ty))
 
-        | op when op = OpVectorTimesMatrix ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let v, _ = getScalarId ops.[2]
-            match getVal ops.[3] with
-            | VMat (cols, nC, _) ->
-                let parts = [ for c in 0 .. nC - 1 ->
-                                let d = fresh ()
-                                emit (Instr.Bin(d, Scalar F32, BinOp.Dot, v, cols.[c]))
-                                d ]
-                let r = fresh ()
-                emit (Instr.Compose(r, tyToIr resTy, parts))
-                vals.[resId] <- VScalar(r, tyToIr resTy)
-            | other -> fail (sprintf "expected matrix for OpVectorTimesMatrix, got %A" other)
+        | OpMatrixTimesVector ->
+            exactly 4
+            let columns, ty = matrix ops.[2]
+            let v, vTy = vector ops.[3]
+            result (VScalar (matrixTimesVector columns ty v vTy, ty))
 
-        | op when op = OpMatrixTimesMatrix ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            match getVal ops.[2], getVal ops.[3] with
-            | VMat (aCols, _, aRows), VMat (bCols, bNC, _) ->
-                let colTy = Vec(F32, aRows)
-                let outCols = Array.init bNC (fun c ->
-                    let mutable acc = 0
-                    for k in 0 .. aCols.Length - 1 do
-                        let sc = fresh ()
-                        emit (Instr.Extract(sc, Scalar F32, bCols.[c], k))
-                        let scaled = fresh ()
-                        emit (Instr.Bin(scaled, colTy, BinOp.Mul, aCols.[k], sc))
-                        if k = 0 then acc <- scaled
-                        else
-                            let s = fresh ()
-                            emit (Instr.Bin(s, colTy, BinOp.Add, acc, scaled))
-                            acc <- s
-                    acc)
-                vals.[resId] <- VMat(outCols, bNC, aRows)
-            | _ -> fail "invalid OpMatrixTimesMatrix operands"
+        | OpVectorTimesMatrix ->
+            exactly 4
+            let columns, ty = matrix ops.[3]
+            let v = operandAs F32 (irTyWidth ty) ops.[2]
+            let rowTy = Vec (F32, columns.Length)
+            result (VScalar (compose rowTy [ for c in columns -> bin (Scalar F32) BinOp.Dot v c ], rowTy))
 
-        | op when op = OpOuterProduct ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let u, uTy = getScalarId ops.[2]
-            let v, vTy = getScalarId ops.[3]
-            let nC = irTyWidth vTy
-            let nR = irTyWidth uTy
-            let outCols = Array.init nC (fun c ->
-                let vc = fresh ()
-                emit (Instr.Extract(vc, Scalar F32, v, c))
-                let r = fresh ()
-                emit (Instr.Bin(r, uTy, BinOp.Mul, u, vc))
-                r)
-            vals.[resId] <- VMat(outCols, nC, nR)
+        | OpMatrixTimesMatrix ->
+            exactly 4
+            let a, aTy = matrix ops.[2]
+            let b, bTy = matrix ops.[3]
+            result (VMat (b |> Array.map (fun column -> matrixTimesVector a aTy column bTy), aTy))
 
-        | op when op = OpSelect ->
-            let resTy = pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let irTy = tyToIr resTy
-            let c, cTy = getScalarId ops.[2]
-            let a, _ = getScalarIdTyped ops.[3] resTy
-            let b, _ = getScalarIdTyped ops.[4] resTy
-            let cScalar =
-                match cTy with
-                | Scalar Bool -> c
-                | Vec (Bool, _) ->
-                    let r = fresh () in emit (Instr.Extract(r, Scalar Bool, c, 0)); r
-                | _ -> c
-            let r = fresh ()
-            emit (Instr.Select(r, irTy, cScalar, a, b))
-            vals.[resId] <- VScalar(r, irTy)
+        | OpOuterProduct ->
+            exactly 4
+            let u, uTy = vector ops.[2]
+            let v, vTy = vector ops.[3]
+            match uTy, vTy with
+            | Vec (F32, _), Vec (F32, _) -> ()
+            | _ -> fail "OpOuterProduct is not on float vectors"
+            let column i = bin uTy BinOp.Mul u (extract v vTy i)
+            result (VMat (Array.init (irTyWidth vTy) column, uTy))
 
-        | op when op = OpDPdx || op = OpDPdxFine || op = OpDPdxCoarse ->
-            let irTy = tyToIr pm.Types.[ops.[0]]
-            let x, _ = getScalarId ops.[2]
-            let r = fresh ()
-            emit (Instr.Dfdx(r, irTy, x))
-            vals.[ops.[1]] <- VScalar(r, irTy)
+        | OpSelect ->
+            exactly 5
+            let cond, condTy = vector ops.[2]
+            let a = typedOperand ops.[0] ops.[3]
+            let b = typedOperand ops.[0] ops.[4]
+            match a, b, condTy with
+            | VScalar (x, ty), VScalar (y, _), _ -> result (VScalar (selectLanes cond condTy ty x y, ty))
+            | _, _, Scalar Bool -> result (selectValue cond a b)
+            | _ -> fail "invalid selection condition"
 
-        | op when op = OpDPdy || op = OpDPdyFine || op = OpDPdyCoarse ->
-            let irTy = tyToIr pm.Types.[ops.[0]]
-            let x, _ = getScalarId ops.[2]
-            let r = fresh ()
-            emit (Instr.Dfdy(r, irTy, x))
-            vals.[ops.[1]] <- VScalar(r, irTy)
+        | OpDPdxFine | OpDPdxCoarse | OpDPdyFine | OpDPdyCoarse ->
+            // The IR's derivatives leave the choice between fine and coarse to the backend.
+            fail (sprintf "explicit fine or coarse derivative (opcode %u) is not supported" ins.Op)
 
-        | op when op = OpControlBarrier ->
-            emit Instr.Barrier
+        | OpDPdx | OpDPdy ->
+            exactly 3
+            let ty = irOf ops.[0]
+            if irTyScalar ty <> F32 then fail "derivative of a value that is not float"
+            let x = operandAs F32 (irTyWidth ty) ops.[2]
+            match ins.Op with
+            | OpDPdx -> resultScalar (value (fun v -> Instr.Dfdx (v, ty, x)))
+            | _ -> resultScalar (value (fun v -> Instr.Dfdy (v, ty, x)))
 
-        | op when op = OpAtomicExchange || op = OpAtomicIAdd
-               || op = OpAtomicSMin || op = OpAtomicUMin
-               || op = OpAtomicSMax || op = OpAtomicUMax
-               || op = OpAtomicAnd || op = OpAtomicOr || op = OpAtomicXor ->
-            let irTy = tyToIr pm.Types.[ops.[0]]
-            let resId = ops.[1]
-            let ptrVal = getVal ops.[2]
-            let xVal, _ = getScalarId ops.[5]
-            let aop =
-                match op with
-                | o when o = OpAtomicIAdd -> AAdd
-                | o when o = OpAtomicSMin || o = OpAtomicUMin -> AMin
-                | o when o = OpAtomicSMax || o = OpAtomicUMax -> AMax
-                | o when o = OpAtomicAnd -> AAnd
-                | o when o = OpAtomicOr -> AOr
-                | o when o = OpAtomicXor -> AXor
-                | _ -> AXchg
-            let r = fresh ()
-            match ptrVal with
-            | VPtr (PBuffer (binding, _, offId, _, _)) ->
-                emit (Instr.AtomicBuffer(r, irTy, aop, binding, offId, xVal))
-            | VPtr (PShared (_, offId, _, _)) ->
-                emit (Instr.AtomicShared(r, irTy, aop, offId, xVal))
-            | other -> fail (sprintf "atomic on unsupported pointer %A" other)
-            vals.[resId] <- VScalar(r, irTy)
+        | OpControlBarrier ->
+            exactly 3
+            match m.Consts.TryGetValue ops.[0] with
+            | true, { Value = CWord scope } when scope = ScopeWorkgroup -> emit Instr.Barrier
+            | _ -> fail "only workgroup control barriers are supported"
 
-        | op when op = OpFunctionCall ->
-            fail "SPIR-V helper function calls (OpFunctionCall) are not yet supported; inline helpers before compiling"
+        | OpAtomicExchange | OpAtomicIAdd | OpAtomicSMin | OpAtomicUMin | OpAtomicSMax | OpAtomicUMax
+        | OpAtomicAnd | OpAtomicOr | OpAtomicXor ->
+            exactly 6
+            result (emitAtomic ins.Op (irOf ops.[0]) (operand ops.[2]) ops.[5])
 
-        | other ->
-            fail (sprintf "unsupported SPIR-V opcode %u" other)
+        | op ->
+            // Every remaining supported instruction has two operands. The others are rejected.
+            if ops.Length <> 4 then fail (sprintf "unsupported or malformed SPIR-V opcode %u" op)
+            result (emitArithmetic op ops.[0] ops.[2] ops.[3])
 
-    // Structured control flow lowerer
-    let rec lowerFrom (lbl: uint32) (stopSet: Set<uint32>) (loopCtx: (uint32 * uint32) option) : unit =
-        if stopSet.Contains lbl then () else
-        let blk =
-            match fn.Blocks.TryGetValue lbl with
-            | true, b -> b
-            | _ -> fail (sprintf "missing basic block label %%%u" lbl)
+    // --- Structured control flow ---
 
-        // Check if this block is a loop header
-        match blk.MergeOp with
-        | Some m when m.Op = OpLoopMerge ->
-            let lMerge = m.Ops.[0]
-            let lCont = m.Ops.[1]
-            let innerStop = stopSet.Add lMerge |> Set.add lCont |> Set.add lbl
-            let bodyBlk = withBlock (fun () ->
-                emitPhiLoads lbl
-                for ins in blk.Instrs do emitInstr ins
-                match blk.Term with
-                | Some t when t.Op = OpBranch ->
-                    let tgt = t.Ops.[0]
-                    emitPhiStores lbl tgt
-                    if tgt = lMerge then emit Instr.Break
-                    elif tgt <> lbl then lowerFrom tgt innerStop (Some (lMerge, lCont))
-                | Some t when t.Op = OpBranchConditional ->
-                    let condId = fst (getScalarId t.Ops.[0])
-                    let tLbl = t.Ops.[1]
-                    let fLbl = t.Ops.[2]
-                    if fLbl = lMerge then
-                        let thn = withBlock (fun () -> emitPhiStores lbl tLbl; if tLbl <> lbl && tLbl <> lCont then lowerFrom tLbl innerStop (Some (lMerge, lCont)))
-                        let els = withBlock (fun () -> emitPhiStores lbl fLbl; emit Instr.Break)
-                        emit (Instr.If(condId, thn, els))
-                    elif tLbl = lMerge then
-                        let thn = withBlock (fun () -> emitPhiStores lbl tLbl; emit Instr.Break)
-                        let els = withBlock (fun () -> emitPhiStores lbl fLbl; if fLbl <> lbl && fLbl <> lCont then lowerFrom fLbl innerStop (Some (lMerge, lCont)))
-                        emit (Instr.If(condId, thn, els))
-                    else
-                        let thn = withBlock (fun () -> emitPhiStores lbl tLbl; lowerFrom tLbl innerStop (Some (lMerge, lCont)))
-                        let els = withBlock (fun () -> emitPhiStores lbl fLbl; lowerFrom fLbl innerStop (Some (lMerge, lCont)))
-                        emit (Instr.If(condId, thn, els))
-                | _ -> ()
-                // Lower continue block if distinct from header and merge
-                if lCont <> lbl && lCont <> lMerge then
-                    let cBlk = fn.Blocks.[lCont]
-                    emitPhiLoads lCont
-                    for ins in cBlk.Instrs do emitInstr ins
-                    match cBlk.Term with
-                    | Some t when t.Op = OpBranch -> emitPhiStores lCont t.Ops.[0]
-                    | _ -> ()
-            )
-            emit (Instr.Loop bodyBlk)
-            lowerFrom lMerge stopSet loopCtx
-
+    let phiSlot (id: uint32) (tid: uint32) : LocalTarget =
+        match frame.PhiSlots.TryGetValue id with
+        | true, slot -> slot
         | _ ->
-            emitPhiLoads lbl
-            for ins in blk.Instrs do emitInstr ins
+            let slot = newLocal tid
+            frame.PhiSlots.Add(id, slot)
+            slot
 
-            match blk.MergeOp with
-            | Some m when m.Op = OpSelectionMerge ->
-                let sMerge = m.Ops.[0]
-                let brStop = stopSet.Add sMerge
-                match blk.Term with
-                | Some t when t.Op = OpBranchConditional ->
-                    let condId = fst (getScalarId t.Ops.[0])
-                    let tLbl = t.Ops.[1]
-                    let fLbl = t.Ops.[2]
-                    let branchTo tgt =
-                        emitPhiStores lbl tgt
-                        match loopCtx with
-                        | Some (lm, _) when tgt = lm -> emit Instr.Break
-                        | Some (_, lc) when tgt = lc -> emit Instr.Continue
-                        | _ when tgt = sMerge -> ()
-                        | _ -> lowerFrom tgt brStop loopCtx
-                    let thn = withBlock (fun () -> branchTo tLbl)
-                    let els = withBlock (fun () -> branchTo fLbl)
-                    emit (Instr.If(condId, thn, els))
-                    lowerFrom sMerge stopSet loopCtx
-                | Some t when t.Op = OpSwitch ->
-                    let sel, selTy = getScalarId t.Ops.[0]
-                    let defLbl = t.Ops.[1]
-                    let cases = [ for i in 2 .. 2 .. t.Ops.Length - 2 -> t.Ops.[i], t.Ops.[i + 1] ]
-                    let branchTo tgt =
-                        emitPhiStores lbl tgt
-                        match loopCtx with
-                        | Some (lm, _) when tgt = lm -> emit Instr.Break
-                        | Some (_, lc) when tgt = lc -> emit Instr.Continue
-                        | _ when tgt = sMerge -> ()
-                        | _ -> lowerFrom tgt brStop loopCtx
-                    let rec buildChain cs =
-                        match cs with
-                        | [] -> branchTo defLbl
-                        | (lit, tgt) :: rest ->
-                            let litV =
-                                match selTy with
-                                | Scalar I32 -> emitI32 (int32 lit)
-                                | _ -> emitU32 lit
-                            let cmp = fresh ()
-                            emit (Instr.Bin(cmp, Scalar Bool, BinOp.Eq, sel, litV))
-                            let thn = withBlock (fun () -> branchTo tgt)
-                            let els = withBlock (fun () -> buildChain rest)
-                            emit (Instr.If(cmp, thn, els))
-                    buildChain cases
-                    lowerFrom sMerge stopSet loopCtx
-                | Some t when t.Op = OpBranch ->
-                    emitPhiStores lbl t.Ops.[0]
-                    lowerFrom t.Ops.[0] stopSet loopCtx
-                | _ -> ()
+    /// Assign the phis of a block for one of its incoming edges.
+    let emitPhiStores (from: uint32) (target: uint32) : unit =
+        match frame.Fn.PhiEdges.TryGetValue(struct (from, target)) with
+        | true, edges ->
+            let at = frame.Fn.BlockIndex.[from]
+            for edge in edges do
+                budget.Work 1
+                let tid, v = lookupAt at edge.Incoming
+                if not (sameType m tid edge.PhiType) then fail (sprintf "OpPhi %%%u has an operand of the wrong type" edge.PhiId)
+                // The operands are values, not slots, so phis can be exchanged.
+                storeLocal (phiSlot edge.PhiId edge.PhiType) [] Option.None v
+        | _ -> ()
 
+    let enclosing (ctx: Context) : uint32 list = if ctx.Stop = 0u then ctx.Outer else ctx.Stop :: ctx.Outer
+    let isReachable (label: uint32) = frame.Fn.DomSize.[frame.Fn.BlockIndex.[label]] > 0
+
+    /// Continue at a label. The phi stores of the edge have already been emitted.
+    let rec resolve (ctx: Context) (target: uint32) : Step =
+        if target = ctx.Stop then Done Falls
+        else
+            match ctx.Loop with
+            | Some l when target = l.LoopMerge ->
+                l.MergeReached.Value <- true
+                if l.InBody && l.Mode = Split then
+                    let flag =
+                        match l.ExitFlag.Value with
+                        | Some flag -> flag
+                        | Option.None ->
+                            let flag = newFlag ()
+                            l.ExitFlag.Value <- Some flag
+                            flag
+                    setFlag flag true
+                emit Instr.Break
+                Done Leaves
+            | Some l when target = l.LoopContinue && l.InBody ->
+                l.ContinueReached.Value <- true
+                match l.Mode with
+                | Direct ->
+                    if l.LoopContinue <> l.LoopHeader then emitPhiStores l.LoopContinue l.LoopHeader
+                    emit Instr.Continue
+                    Done Leaves
+                | Split ->
+                    emit Instr.Break
+                    Done Leaves
+                | Inline -> Enter (target, continueContext l)
+            | Some l when target = l.LoopHeader ->
+                if l.InBody then fail "back edge from outside the continue construct"
+                emit Instr.Continue
+                Done Leaves
             | _ ->
-                match blk.Term with
-                | Option.None -> ()
-                | Some t when t.Op = OpReturn -> emit Instr.Return
-                | Some t when t.Op = OpKill || t.Op = OpTerminateInvocation -> emit Instr.Discard
-                | Some t when t.Op = OpUnreachable -> ()
-                | Some t when t.Op = OpBranch ->
-                    let tgt = t.Ops.[0]
-                    emitPhiStores lbl tgt
-                    match loopCtx with
-                    | Some (lm, _) when tgt = lm -> emit Instr.Break
-                    | Some (_, lc) when tgt = lc -> emit Instr.Continue
-                    | _ when stopSet.Contains tgt -> ()
-                    | _ -> lowerFrom tgt stopSet loopCtx
-                | Some t when t.Op = OpBranchConditional ->
-                    let condId = fst (getScalarId t.Ops.[0])
-                    let tLbl = t.Ops.[1]
-                    let fLbl = t.Ops.[2]
-                    let branchTo tgt =
-                        emitPhiStores lbl tgt
-                        match loopCtx with
-                        | Some (lm, _) when tgt = lm -> emit Instr.Break
-                        | Some (_, lc) when tgt = lc -> emit Instr.Continue
-                        | _ when stopSet.Contains tgt -> ()
-                        | _ -> lowerFrom tgt stopSet loopCtx
-                    let thn = withBlock (fun () -> branchTo tLbl)
-                    let els = withBlock (fun () -> branchTo fLbl)
-                    emit (Instr.If(condId, thn, els))
-                | _ -> ()
+                if List.contains target ctx.Outer then Done (Escapes target)
+                else
+                    match ctx.Switch with
+                    | Some s when s.Targets.Contains target ->
+                        // Falling through ends this case like a break, but also selects the other.
+                        if s.Started.Contains target then fail "switch case falls through to an earlier one"
+                        let flag =
+                            match s.FallFlags.TryGetValue target with
+                            | true, flag -> flag
+                            | _ ->
+                                let flag = newFlag ()
+                                s.FallFlags.Add(target, flag)
+                                flag
+                        setFlag flag true
+                        // Not resolved: the merge block may be the loop's continue target, and
+                        // continuing there would skip the other case.
+                        Done (if ctx.Stop = s.SwitchMerge then Falls else Escapes s.SwitchMerge)
+                    | _ -> Enter (target, ctx)
 
-    let bodyInstrs = withBlock (fun () -> lowerFrom fn.EntryLabel Set.empty Option.None)
-    let fullBody = { Instrs = List.ofSeq topDecls @ bodyInstrs.Instrs }
+    and continueContext (l: LoopContext) : Context =
+        { Stop = 0u; Outer = []; Loop = Some { l with InBody = false }; Switch = Option.None }
 
+    let branch (from: uint32) (target: uint32) (ctx: Context) : Step =
+        emitPhiStores from target
+        resolve ctx target
+
+    /// Continue after a construct, given how its regions end.
+    let afterConstruct (ctx: Context) (merge: uint32) (flow: Flow) : Step =
+        match flow with
+        | Falls -> if isReachable merge then resolve ctx merge else Done Leaves
+        | Escapes label when label <> 0u && label = ctx.Stop -> Done Falls
+        | other -> Done other
+
+    /// Branching there leaves the IR block immediately, so the other branch need not be nested.
+    let leavesLoop (ctx: Context) (target: uint32) : bool =
+        match ctx.Loop with
+        | Some l when target <> ctx.Stop ->
+            target = l.LoopMerge
+            || (target = l.LoopContinue && l.InBody && l.Mode <> Inline)
+            || (target = l.LoopHeader && not l.InBody)
+        | _ -> false
+
+    let condition (id: uint32) : ValueId =
+        match vector id with
+        | v, Scalar Bool -> v
+        | _ -> fail (sprintf "branch condition %%%u is not a boolean" id)
+
+    let calls = HashSet<uint32>([ ep.EntryFn ])
+
+    /// Lower blocks until control leaves the region.
+    let rec run (start: Step) : Flow =
+        let mutable step = start
+        let mutable flow = Leaves
+        let mutable running = true
+        while running do
+            match step with
+            | Enter (label, ctx) -> step <- lowerBlock label ctx
+            | Done f ->
+                flow <- f
+                running <- false
+        flow
+
+    /// Lower a region into an IR block of its own.
+    and region (start: unit -> Step) : Block * Flow =
+        let mutable flow = Leaves
+        let block = capture (fun () -> flow <- run (start ()))
+        block, flow
+
+    and lowerBlock (label: uint32) (ctx: Context) : Step =
+        if not (frame.Visited.Add label) then
+            fail (sprintf "unsupported control flow: block %%%u is reached from more than one construct" label)
+        let index = frame.Fn.BlockIndex.[label]
+        let block = frame.Fn.Blocks.[index]
+        frame.At <- index
+        if isLoopHeader block then lowerLoop block ctx
+        else
+            lowerCode block
+            lowerTerminator block ctx
+
+    and lowerCode (block: BasicBlock) : unit =
+        let code = block.Code
+        for i in 0 .. code.Length - 1 do
+            let ins = code.[i]
+            budget.Work(1 + ins.Ops.Length / 8)
+            match ins.Op with
+            | OpPhi -> define ins.Ops.[0] ins.Ops.[1] (loadLocal (phiSlot ins.Ops.[1] ins.Ops.[0]) [])
+            | OpFunctionCall -> lowerCall ins.Ops
+            | OpMemoryBarrier ->
+                // The IR has no fence of its own, but its Barrier includes one.
+                let next = if i + 1 < code.Length then code.[i + 1].Op else OpNop
+                if next <> OpMemoryBarrier && next <> OpControlBarrier then
+                    fail "OpMemoryBarrier is only supported directly before OpControlBarrier"
+            | _ -> emitInstr ins
+
+    and lowerTerminator (block: BasicBlock) (ctx: Context) : Step =
+        let ops = block.Term.Ops
+        let returned () =
+            // An inlined return can only be the end of the code, not a jump out of a loop.
+            if ctx.Loop.IsSome then fail "return from inside a loop of a called function is not supported"
+            Done (Escapes 0u)
+        match block.Term.Op with
+        | OpBranch -> branch block.Label ops.[0] ctx
+        | OpBranchConditional -> lowerConditional block ctx
+        | OpSwitch -> lowerSwitch block ctx
+        | OpReturn ->
+            if shape frame.Fn.ResultType <> SVoid then fail "OpReturn from a function that has a result"
+            if frame.IsEntry then
+                emit Instr.Return
+                Done Leaves
+            else returned ()
+        | OpReturnValue ->
+            match frame.ReturnSlot with
+            | Some slot ->
+                storeLocal slot [] Option.None (typedOperand frame.Fn.ResultType ops.[0])
+                returned ()
+            | Option.None -> fail "OpReturnValue from a function that has no result"
+        | OpKill | OpTerminateInvocation ->
+            emit Instr.Discard
+            Done Leaves
+        | _ ->
+            // Reaching OpUnreachable is undefined, so end the invocation.
+            emit Instr.Return
+            Done Leaves
+
+    and lowerConditional (block: BasicBlock) (ctx: Context) : Step =
+        let ops = block.Term.Ops
+        let cond = condition ops.[0]
+        let onTrue, onFalse = ops.[1], ops.[2]
+        let arm target context = region (fun () -> branch block.Label target context)
+        match block.Merge with
+        | Some merge when merge.Op = OpSelectionMerge ->
+            let mergeLabel = merge.Ops.[0]
+            let inner = { ctx with Stop = mergeLabel; Outer = enclosing ctx }
+            if onTrue = onFalse then
+                // The edge must only be lowered once.
+                afterConstruct ctx mergeLabel (nested (fun () -> run (branch block.Label onTrue inner)))
+            else
+                let thenBlock, thenFlow = arm onTrue inner
+                let elseBlock, elseFlow = arm onFalse inner
+                /// The rest of the region, from the merge block on, at the end of the arm that
+                /// reaches it. The other arm has returned from the inlined function.
+                let continued (arm: Block) : Block * Flow =
+                    let rest, restFlow = region (fun () -> resolve ctx mergeLabel)
+                    { Instrs = arm.Instrs @ rest.Instrs }, restFlow
+                match thenFlow, elseFlow with
+                | Escapes 0u, Falls ->
+                    let guarded, restFlow = continued elseBlock
+                    emit (Instr.If (cond, thenBlock, guarded))
+                    Done (combine thenFlow restFlow)
+                | Falls, Escapes 0u ->
+                    let guarded, restFlow = continued thenBlock
+                    emit (Instr.If (cond, guarded, elseBlock))
+                    Done (combine restFlow elseFlow)
+                | _ ->
+                    emit (Instr.If (cond, thenBlock, elseBlock))
+                    afterConstruct ctx mergeLabel (combine thenFlow elseFlow)
+        | _ when onTrue = onFalse -> branch block.Label onTrue ctx
+        | _ when leavesLoop ctx onFalse ->
+            emit (Instr.If (cond, emptyBlock, fst (arm onFalse ctx)))
+            branch block.Label onTrue ctx
+        | _ ->
+            let thenBlock, thenFlow = arm onTrue ctx
+            if thenFlow = Leaves then
+                emit (Instr.If (cond, thenBlock, emptyBlock))
+                branch block.Label onFalse ctx
+            else
+                let elseBlock, elseFlow = arm onFalse ctx
+                emit (Instr.If (cond, thenBlock, elseBlock))
+                Done (combine thenFlow elseFlow)
+
+    /// Lower a switch to a sequence of conditionals, one for each distinct target, so that the
+    /// number of cases does not affect nesting. The default comes last.
+    and lowerSwitch (block: BasicBlock) (ctx: Context) : Step =
+        let ops = block.Term.Ops
+        let merge = block.Merge.Value.Ops.[0]
+        let selector, selectorTy = vector ops.[0]
+        let literal (w: uint32) =
+            match selectorTy with
+            | Scalar I32 -> constant selectorTy (CI32 (int32 w))
+            | Scalar U32 -> constant selectorTy (CU32 w)
+            | _ -> fail "switch selector is not an integer"
+        let defaultTarget = ops.[1]
+        let either a b =
+            match a with
+            | Some x -> Some (bin (Scalar Bool) BinOp.Or x b)
+            | Option.None -> Some b
+        let targets = List<uint32>()
+        let conditions = Dictionary<uint32, ValueId>()
+        let literals = HashSet<uint32>()
+        let mutable anyCase : ValueId option = Option.None
+        for i in 2 .. 2 .. ops.Length - 2 do
+            let target = ops.[i + 1]
+            if not (literals.Add ops.[i]) then fail (sprintf "switch has two cases for %u" ops.[i])
+            if target <> defaultTarget then
+                let hit = bin (Scalar Bool) BinOp.Eq selector (literal ops.[i])
+                anyCase <- either anyCase hit
+                match conditions.TryGetValue target with
+                | true, c -> conditions.[target] <- bin (Scalar Bool) BinOp.Or c hit
+                | _ ->
+                    conditions.Add(target, hit)
+                    targets.Add target
+        targets.Add defaultTarget
+        let noCase =
+            match anyCase with
+            | Some any -> un (Scalar Bool) UnOp.Not any
+            | Option.None -> constant (Scalar Bool) (CBool true)
+        conditions.Add(defaultTarget, noCase)
+        // Only the target reads these, so they are harmless if another is taken. They come
+        // first so that falling through can replace them.
+        for target in targets do emitPhiStores block.Label target
+
+        let cases =
+            { SwitchMerge = merge
+              Targets = HashSet<uint32>(targets |> Seq.filter (fun t -> t <> merge))
+              Started = HashSet(); FallFlags = Dictionary() }
+        let inner = { ctx with Stop = merge; Outer = enclosing ctx; Switch = Some cases }
+        let mutable flow = Leaves
+        for target in targets do
+            if target = merge then flow <- combine flow Falls
+            else
+                cases.Started.Add target |> ignore
+                let fallFlag =
+                    match cases.FallFlags.TryGetValue target with
+                    | true, flag -> Some flag
+                    | _ -> Option.None
+                let cond =
+                    match fallFlag with
+                    | Some flag -> bin (Scalar Bool) BinOp.Or conditions.[target] (loadSlot (Scalar Bool) flag)
+                    | Option.None -> conditions.[target]
+                let body, caseFlow =
+                    region (fun () ->
+                        fallFlag |> Option.iter (fun flag -> setFlag flag false)
+                        // Without the switch, or this would count as falling through to itself.
+                        match resolve { inner with Switch = Option.None } target with
+                        | Enter (label, entered) when label = target && entered.Stop = merge -> Enter (label, inner)
+                        | other -> other)
+                emit (Instr.If (cond, body, emptyBlock))
+                flow <- combine flow caseFlow
+        afterConstruct ctx merge flow
+
+    and lowerLoop (header: BasicBlock) (ctx: Context) : Step =
+        let fn = frame.Fn
+        let merge, cont = header.Merge.Value.Ops.[0], header.Merge.Value.Ops.[1]
+        let mode =
+            if cont = header.Label then Direct
+            else
+                let index = fn.BlockIndex.[cont]
+                let block = fn.Blocks.[index]
+                if block.Code.Length = 0 && block.Merge.IsNone
+                   && block.Term.Op = OpBranch && block.Term.Ops.[0] = header.Label then Direct
+                else
+                    let entries =
+                        fn.Preds.[index] |> Seq.filter (fun p -> fn.DomSize.[p] > 0 && not (dominates fn index p)) |> Seq.length
+                    if entries <= 1 then Inline else Split
+        let l =
+            { LoopHeader = header.Label; LoopMerge = merge; LoopContinue = cont; Mode = mode; InBody = true
+              MergeReached = ref false; ContinueReached = ref false; ExitFlag = ref Option.None }
+        let finish (start: Step) =
+            if run start <> Leaves then fail "unsupported exit from a loop"
+        let body =
+            capture (fun () ->
+                lowerCode header
+                finish (lowerTerminator header { Stop = 0u; Outer = []; Loop = Some l; Switch = Option.None }))
+        if mode = Split then
+            let whole =
+                capture (fun () ->
+                    emit (Instr.Loop body)
+                    match l.ExitFlag.Value with
+                    | Some flag ->
+                        let exits = loadSlot (Scalar Bool) flag
+                        let leave =
+                            capture (fun () ->
+                                setFlag flag false
+                                emit Instr.Break)
+                        emit (Instr.If (exits, leave, emptyBlock))
+                    | Option.None -> ()
+                    if l.ContinueReached.Value then finish (Enter (cont, continueContext l)))
+            emit (Instr.Loop whole)
+        else emit (Instr.Loop body)
+        if l.MergeReached.Value then resolve ctx merge else Done Leaves
+
+    and lowerCall (ops: uint32[]) : unit =
+        if ops.Length < 3 then fail "malformed OpFunctionCall"
+        let fnId = ops.[2]
+        let callee = functionOf fnId
+        if not (sameType m callee.ResultType ops.[0]) then fail (sprintf "call %%%u has the wrong result type" ops.[1])
+        if ops.Length - 3 <> callee.ParamIds.Length then fail (sprintf "call %%%u has the wrong number of arguments" ops.[1])
+        if not (calls.Add fnId) then fail (sprintf "recursive call of %%%u" fnId)
+        if calls.Count > MaxCallDepth + 1 then fail (sprintf "calls are nested more than %d deep" MaxCallDepth)
+        // Pointers are passed as they are, so the callee accesses the caller's variables.
+        let args = Array.init callee.ParamIds.Length (fun i -> typedOperand callee.ParamTypes.[i] ops.[i + 3])
+        let isVoid = (shape callee.ResultType = SVoid)
+        let caller = frame
+        let slot = if isVoid then Option.None else Some (newLocal callee.ResultType)
+        frame <- newFrame false callee slot
+        args |> Array.iteri (fun i arg -> define callee.ParamTypes.[i] callee.ParamIds.[i] arg)
+        let start = Enter (callee.Blocks.[0].Label, { Stop = 0u; Outer = []; Loop = Option.None; Switch = Option.None })
+        nested (fun () -> run start) |> ignore
+        frame <- caller
+        calls.Remove fnId |> ignore
+        match slot with
+        | Some s -> define ops.[0] ops.[1] (loadLocal s [])
+        | Option.None -> ()
+
+    // --- Kernel ---
+
+    let body = List<Instr>()
+    out <- body
+    // Initialized outputs are written even if nothing else accesses them.
+    for id in interfaceIds do
+        match m.Globals.TryGetValue id with
+        | true, g when g.Storage = SCOutput ->
+            match g.Init with
+            | Some c ->
+                let pointer = if (ioMembers g).IsSome then PIoBlock id else PIo (ioSlot id NoMember, [])
+                storePointer pointer g.Pointee (constValue c)
+            | Option.None -> ()
+        | true, g when g.Storage = SCInput && g.Init.IsSome -> fail (sprintf "stage input %%%u has an initializer" id)
+        | _ -> ()
+    run (Enter (entryFn.Blocks.[0].Label, { Stop = 0u; Outer = []; Loop = Option.None; Switch = Option.None })) |> ignore
+
+    prologue.AddRange body
+    let repaired, finalId = repairScopes budget nextId { Instrs = List.ofSeq prologue }
     let k : Kernel = {
-        Name = ep.Name
+        Name = ep.EntryName
         Stage = stage
         Inputs = List.ofSeq inputDecls |> List.sortBy (fun d -> d.Index)
         Outputs = List.ofSeq outputDecls |> List.sortBy (fun d -> d.Index)
         Uniforms = List.ofSeq uniformDecls |> List.sortBy (fun u -> u.Set, u.Binding)
         Buffers = List.ofSeq bufferDecls |> List.sortBy (fun b -> b.Binding)
         Textures = List.ofSeq textureDecls |> List.sortBy (fun t -> t.Binding)
-        Body = fullBody
-        NextId = nextId
+        Body = repaired
+        NextId = finalId
         SharedBytes = sharedBytes
     }
     match Validate.kernel k with
     | Ok () -> k
-    | Error e -> fail (sprintf "decoded IR validation failed for '%s': %s" ep.Name e)
+    | Error e -> fail (sprintf "decoded IR validation failed for '%s': %s" ep.EntryName e)
 
 // --- Public API -------------------------------------------------------------
 
-/// Decode all entry points in a SPIR-V 1.0–1.5 binary word stream into Gpu.Ir.Kernels.
-let decodeModule (words: uint32[]) : Result<Kernel list, string> =
+let private decodeWith (words: uint32[]) (f: Budget -> ParsedModule -> 'T) : Result<'T, string> =
     try
-        let pm = parseModule words
-        if pm.EntryPoints.IsEmpty then
-            Error "SPIR-V module contains no OpEntryPoint"
-        else
-            let kernels = pm.EntryPoints |> List.map (decodeEntryPoint pm)
-            Ok kernels
+        let budget = Budget()
+        let m = parseModule budget words
+        if m.EntryPoints.Count = 0 then fail "SPIR-V module contains no OpEntryPoint"
+        Ok (f budget m)
     with
     | DecodeError msg -> Error (sprintf "SpirVReader: %s" msg)
     | ex -> Error (sprintf "SpirVReader: %s" ex.Message)
 
-/// Decode a named entry point from a SPIR-V 1.0–1.5 binary word stream.
+let private decodeOnly (what: string) (matches: EntryPointInfo -> bool) (words: uint32[]) : Result<Kernel, string> =
+    decodeWith words (fun budget m ->
+        match m.EntryPoints |> Seq.filter matches |> List.ofSeq with
+        | [ ep ] -> decodeEntryPoint budget m ep
+        | [] -> fail (sprintf "%s not found" what)
+        | several -> fail (sprintf "%s is ambiguous (%d entry points)" what several.Length))
+
+/// Decode all entry points in a SPIR-V 1.0–1.5 binary word stream into Gpu.Ir.Kernels.
+let decodeModule (words: uint32[]) : Result<Kernel list, string> =
+    decodeWith words (fun budget m -> [ for ep in m.EntryPoints -> decodeEntryPoint budget m ep ])
+
+/// Decode a named entry point from a SPIR-V 1.0–1.5 binary word stream. The name must be
+/// unique; use decodeStageEntry if several stages share it.
 let decodeEntry (entryName: string) (words: uint32[]) : Result<Kernel, string> =
-    try
-        let pm = parseModule words
-        match pm.EntryPoints |> List.tryFind (fun ep -> ep.Name = entryName) with
-        | Some ep -> Ok (decodeEntryPoint pm ep)
-        | Option.None -> Error (sprintf "SpirVReader: entry point '%s' not found" entryName)
-    with
-    | DecodeError msg -> Error (sprintf "SpirVReader: %s" msg)
-    | ex -> Error (sprintf "SpirVReader: %s" ex.Message)
+    decodeOnly (sprintf "entry point '%s'" entryName) (fun ep -> ep.EntryName = entryName) words
+
+/// Decode the entry point with a given stage and name. The local size of a compute stage is
+/// not compared: the kernel has the module's.
+let decodeStageEntry (stage: Stage) (entryName: string) (words: uint32[]) : Result<Kernel, string> =
+    let model, stageName =
+        match stage with
+        | Stage.Vertex -> ExecVertex, "vertex"
+        | Stage.Fragment -> ExecFragment, "fragment"
+        | Stage.Compute _ -> ExecGLCompute, "compute"
+    decodeOnly
+        (sprintf "%s entry point '%s'" stageName entryName)
+        (fun ep -> ep.ExecModel = model && ep.EntryName = entryName)
+        words
 
 /// Decode the first entry point in a SPIR-V 1.0–1.5 binary word stream into a Gpu.Ir.Kernel.
 let decode (words: uint32[]) : Result<Kernel, string> =
-    try
-        let pm = parseModule words
-        match pm.EntryPoints with
-        | ep :: _ -> Ok (decodeEntryPoint pm ep)
-        | [] -> Error "SPIR-V module contains no OpEntryPoint"
-    with
-    | DecodeError msg -> Error (sprintf "SpirVReader: %s" msg)
-    | ex -> Error (sprintf "SpirVReader: %s" ex.Message)
+    decodeWith words (fun budget m -> decodeEntryPoint budget m m.EntryPoints.[0])
 
 /// Decode a little-endian SPIR-V byte array into a Gpu.Ir.Kernel.
 let decodeBytes (bytes: byte[]) : Result<Kernel, string> =
     if bytes.Length % 4 <> 0 then
         Error (sprintf "SpirVReader: byte length %d is not a multiple of 4" bytes.Length)
+    elif bytes.Length / 4 > MaxWords then
+        Error (sprintf "SpirVReader: SPIR-V binary too long (%d words, limit %d)" (bytes.Length / 4) MaxWords)
     else
         let words = Array.init (bytes.Length / 4) (fun i -> BitConverter.ToUInt32(bytes, i * 4))
         decode words

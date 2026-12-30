@@ -142,11 +142,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     match Gpu.Wgsl.compileEntryPoint (Some "main") Option.None src with
     | Error e -> Error (sprintf "wgsl: %s" e)
     | Ok ep ->
-    match roundTrip ep.Kernel with
-    | Error e -> Error e
-    | Ok (decoded, tgsi) ->
-        if not (tgsi.StartsWith "COMP") || not (tgsi.Contains "CONST[0]") then
-            Error (sprintf "unexpected TGSI:\n%s" tgsi)
+    match SpirV.emit ep.Kernel with
+    | Error e -> Error (sprintf "SpirV.emit: %s" e)
+    | Ok spvWords ->
+    match SpirVReader.decode spvWords with
+    | Error e -> Error (sprintf "SpirVReader.decode: %s" e)
+    | Ok decoded ->
+    match Virgl.emitTgsiWithInfo decoded with
+    | Error e -> Error (sprintf "Virgl.emitTgsiWithInfo: %s" e)
+    | Ok shader ->
+    match Map.tryFind (0, 0) shader.UniformMap with
+    | Option.None -> Error (sprintf "no TGSI uniform slot for set 0 binding 0:\n%s" shader.Text)
+    | Some slot ->
+        // The physical slot is the emitter's choice; the declaration and the read must agree on it.
+        let constReg = sprintf "CONST[%d][" slot
+        let declLines, bodyLines =
+            shader.Text.Split('\n')
+            |> Array.partition (fun line -> line.StartsWith "DCL ")
+        let declared = declLines |> Array.exists (fun line -> line.StartsWith ("DCL " + constReg))
+        let isRead = bodyLines |> Array.exists (fun line -> line.Contains (", " + constReg))
+        if not (shader.Text.StartsWith "COMP") then
+            Error (sprintf "expected COMP TGSI header:\n%s" shader.Text)
+        elif not declared then
+            Error (sprintf "uniform slot %d is not declared:\n%s" slot shader.Text)
+        elif not isRead then
+            Error (sprintf "uniform slot %d is never read:\n%s" slot shader.Text)
         else
         withDevice (fun dev ->
             match dev.CreateShaderModule { Source = IrKernel decoded; Label = "spv_rt_saxpy" } with
@@ -201,7 +221,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mutable err = Option.None
             for i in 0 .. n - 1 do
                 let exp = alpha * xs.[i] + ys.[i]
-                if err.IsNone && abs (got.[i] - exp) > 1e-4f then
+                // Negated so that a NaN result fails.
+                if err.IsNone && not (abs (got.[i] - exp) <= 1e-4f) then
                     err <- Some (sprintf "rt_saxpy[%d]: expected %g got %g" i exp got.[i])
             match err with Some e -> Error e | Option.None -> Ok ())
 

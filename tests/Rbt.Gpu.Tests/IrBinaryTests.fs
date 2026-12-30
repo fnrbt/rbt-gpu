@@ -116,6 +116,9 @@ let private expectErr (label: string) (r: Result<_, string>) =
     | Error _ -> Ok ()
     | Ok () -> Error (sprintf "expected error for %s" label)
 
+let private allOk (checks: Result<unit, string> list) =
+    checks |> List.fold (fun acc c -> Result.bind (fun () -> c) acc) (Ok ())
+
 let private testRejections () =
     let baseK : Kernel = {
         Name = "k"; Stage = Vertex; Inputs = []; Outputs = []; Uniforms = []
@@ -138,9 +141,227 @@ let private testRejections () =
         expectErr "redef" (Validate.kernel { baseK with Body = { Instrs = [ Instr.Const(0, Scalar I32, CI32 1); Instr.Const(0, Scalar I32, CI32 2) ] } })
         expectErr "fragcoord in vertex" (Validate.kernel { baseK with Body = { Instrs = [ Instr.LoadBuiltin(0, Vec(F32, 4), Builtin.FragCoord) ] } })
     ]
-    checks |> List.fold (fun acc c -> Result.bind (fun () -> c) acc) (Ok ())
+    allOk checks
+
+let private vec2 = Vec(F32, 2)
+let private vec3 = Vec(F32, 3)
+
+let private product id ty columns weights = Instr.MatrixTimesVector(id, ty, columns, weights)
+
+/// Shared operands use ids 0..12; tests define results from 13 up to NextId = 16.
+let private matrixKernel (instrs: Instr list) : Kernel =
+    let operands = [
+        Instr.Const(0, Scalar F32, CF32 1.0f)
+        Instr.Const(1, Scalar F32, CF32 2.0f)
+        Instr.Const(2, Scalar F32, CF32 3.0f)
+        Instr.Compose(3, vec3, [ 0; 1; 2 ])
+        Instr.Compose(4, vec3, [ 2; 0; 1 ])
+        Instr.Compose(5, vec2, [ 1; 2 ])
+        Instr.AllocLocal(6, vec3)
+        Instr.AllocLocal(7, vec2)
+        Instr.Const(8, Scalar I32, CI32 1)
+        Instr.Compose(9, Vec(I32, 3), [ 8; 8; 8 ])
+        Instr.Bin(10, Scalar Bool, BinOp.Lt, 0, 1)
+        Instr.Compose(11, vec2, [ 0; 2 ])
+        Instr.Compose(12, Vec(F32, 4), [ 0; 1; 2; 0 ]) ]
+    { Name = "matrix_product"
+      Stage = Compute (1, 1, 1)
+      Inputs = []; Outputs = []; Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0
+      Body = { Instrs = operands @ instrs @ [ Instr.Return ] }
+      NextId = 16 }
+
+let private nestedMatrixKernel () =
+    matrixKernel [
+        Instr.Loop { Instrs = [
+            Instr.If(10,
+                { Instrs = [ product 13 vec3 [ 3; 4 ] 5 ] },
+                { Instrs = [
+                    Instr.If(10,
+                        { Instrs = [ product 14 vec2 [ 5; 11; 5 ] 3 ] },
+                        { Instrs = [ product 15 vec3 [ 4; 3 ] 5 ] }) ] })
+            Instr.Break ] } ]
+
+let private testMatrixRoundTrips () =
+    allOk [
+        roundTrip (matrixKernel [ product 13 vec3 [ 3; 4 ] 5 ])
+        roundTrip (matrixKernel [ product 13 vec3 [ 3; 3 ] 5 ])
+        roundTrip (matrixKernel [ product 13 vec2 [ 5; 11; 5; 11 ] 12 ])
+        roundTrip (nestedMatrixKernel ())
+    ]
+
+let private testMatrixWireRejections () =
+    let bytes = encode (matrixKernel [ product 13 vec3 [ 3; 4 ] 5 ])
+    let int32At i = System.BitConverter.ToInt32(bytes, i)
+    // tag, result @1, type @5, column count @8, columns @12 and @16, weights @20
+    let size = 24
+    let isProduct i =
+        bytes.[i] = 39uy
+        && [ 1, 13; 8, 2; 12, 3; 16, 4; 20, 5 ]
+           |> List.forall (fun (offset, value) -> int32At (i + offset) = value)
+    match Seq.tryFind isProduct (seq { 0 .. bytes.Length - size }) with
+    | None -> Error "matrix product not found with the expected v1 layout"
+    | Some start ->
+        let rejects label data = expectErr label (decode data |> Result.map ignore)
+        let corrupt label offset (value: int) =
+            let copy = Array.copy bytes
+            Array.blit (System.BitConverter.GetBytes value) 0 copy (start + offset) 4
+            rejects (sprintf "%s = %d" label value) copy
+        allOk [
+            for count in [ -1; 0; 1; 5; System.Int32.MaxValue ] do
+                corrupt "wire column count" 8 count
+            for length in 1 .. size - 1 do
+                rejects (sprintf "product truncated to %d bytes" length) bytes.[0 .. start + length - 1]
+            for id in [ -1; 13; 99 ] do
+                corrupt "wire column id" 12 id
+                corrupt "wire weights id" 20 id
+            corrupt "wire duplicate result id" 1 3
+        ]
+
+let private testMatrixValidation () =
+    let rejects label instrs = expectErr label (Validate.kernel (matrixKernel instrs))
+    allOk [
+        rejects "column width" [ product 13 vec3 [ 3; 5 ] 5 ]
+        rejects "weights width" [ product 13 vec3 [ 3; 4 ] 3 ]
+        rejects "output width" [ product 13 vec2 [ 3; 4 ] 5 ]
+        rejects "scalar output" [ product 13 (Scalar F32) [ 3; 4 ] 5 ]
+        rejects "integer output" [ product 13 (Vec(I32, 3)) [ 3; 4 ] 5 ]
+        rejects "scalar column" [ product 13 vec3 [ 3; 0 ] 5 ]
+        rejects "integer column" [ product 13 vec3 [ 3; 9 ] 5 ]
+        rejects "scalar weights" [ product 13 vec3 [ 3; 4 ] 0 ]
+        rejects "integer weights" [ product 13 vec3 [ 3; 4; 3 ] 9 ]
+        rejects "one column" [ product 13 vec3 [ 3 ] 5 ]
+        rejects "five columns" [ product 13 vec3 [ 3; 4; 3; 4; 3 ] 12 ]
+        rejects "slot as column" [ product 13 vec3 [ 3; 6 ] 5 ]
+        rejects "slot as weights" [ product 13 vec3 [ 3; 4 ] 7 ]
+        rejects "forward column" [ product 13 vec3 [ 3; 14 ] 5; Instr.Compose(14, vec3, [ 0; 1; 2 ]) ]
+        rejects "forward weights" [ product 13 vec3 [ 3; 4 ] 14; Instr.Compose(14, vec2, [ 0; 1 ]) ]
+        rejects "duplicate result" [ product 3 vec3 [ 3; 4 ] 5 ]
+        rejects "negative result" [ product (-1) vec3 [ 3; 4 ] 5 ]
+        rejects "negative column" [ product 13 vec3 [ 3; -1 ] 5 ]
+        rejects "negative weights" [ product 13 vec3 [ 3; 4 ] (-1) ]
+        rejects "result out of range" [ product 16 vec3 [ 3; 4 ] 5 ]
+        rejects "column out of range" [ product 13 vec3 [ 3; 16 ] 5 ]
+        rejects "weights out of range" [ product 13 vec3 [ 3; 4 ] 16 ]
+        rejects "branch escape" [
+            Instr.If(10, { Instrs = [ product 13 vec3 [ 3; 4 ] 5 ] }, { Instrs = [] })
+            product 14 vec3 [ 3; 13 ] 5 ]
+    ]
+
+let rec private flatten (instrs: Instr list) : Instr list =
+    instrs |> List.collect (fun instr ->
+        match instr with
+        | Instr.If(_, yes, no) -> flatten yes.Instrs @ flatten no.Instrs
+        | Instr.Loop body -> flatten body.Instrs
+        | _ -> [ instr ])
+
+/// Evaluates flattened code, so both arms run once; other instructions are ignored.
+let private evaluate (instrs: Instr list) =
+    (Map.empty, instrs) ||> List.fold (fun (env: Map<ValueId, float32 list>) instr ->
+        match instr with
+        | Instr.Const(id, _, CF32 x) -> Map.add id [ x ] env
+        | Instr.Const(id, _, CI32 x) -> Map.add id [ float32 x ] env
+        | Instr.Extract(id, _, v, i) -> Map.add id [ List.item i env.[v] ] env
+        | Instr.Compose(id, _, parts) -> Map.add id (parts |> List.collect (fun p -> env.[p])) env
+        | Instr.Bin(id, _, BinOp.Mul, a, b) -> Map.add id (List.map2 ( * ) env.[a] env.[b]) env
+        | Instr.Bin(id, _, BinOp.Add, a, b) -> Map.add id (List.map2 (+) env.[a] env.[b]) env
+        | _ -> env)
+
+let private testMatrixLowering () =
+    let source = nestedMatrixKernel ()
+    let lowered = Lower.matrixProducts source
+    let instrs = flatten lowered.Body.Instrs
+    let isProduct = function Instr.MatrixTimesVector _ -> true | _ -> false
+    let definedIds =
+        instrs |> List.choose (function
+            | Instr.Const(id, _, _) | Instr.AllocLocal(id, _) | Instr.Extract(id, _, _, _)
+            | Instr.Compose(id, _, _) | Instr.Bin(id, _, _, _, _) -> Some id
+            | _ -> None)
+    let check label ok = if ok then Ok () else Error label
+    let checkValues () =
+        let env = evaluate instrs
+        [ 3, [ 1.0f; 2.0f; 3.0f ]
+          4, [ 3.0f; 1.0f; 2.0f ]
+          5, [ 2.0f; 3.0f ]
+          11, [ 1.0f; 3.0f ]
+          13, [ 11.0f; 7.0f; 12.0f ]
+          14, [ 10.0f; 18.0f ]
+          15, [ 9.0f; 8.0f; 13.0f ] ]
+        |> List.map (fun (id, expected) ->
+            let actual = Map.tryFind id env
+            check (sprintf "value %d: expected %A, got %A" id expected actual) (actual = Some expected))
+        |> allOk
+    allOk [
+        Validate.kernel source
+        check "matrix product left after lowering" (not (List.exists isProduct instrs))
+        Validate.kernel lowered
+        check "lowering reused an id" (List.distinct definedIds = definedIds)
+        check "lowered id outside NextId" (definedIds |> List.forall (fun id -> id >= 0 && id < lowered.NextId))
+    ]
+    |> Result.bind checkValues
+    |> Result.bind (fun () ->
+        let arithmetic = sampleCompute ()
+        check "lowering changed explicit arithmetic" (Lower.matrixProducts arithmetic = arithmetic))
+
+let private testMatrixIdBudget () =
+    let check label ok = if ok then Ok () else Error label
+    let raisesArgument (action: unit -> unit) =
+        try
+            action ()
+            false
+        with :? System.ArgumentException -> true
+    let maxId = System.Int32.MaxValue
+    let source = nestedMatrixKernel ()
+    // Column counts of the three products in nestedMatrixKernel.
+    let extra = [ 2; 3; 2 ] |> List.sumBy Lower.matrixProductExtraIds
+    let instrCount (k: Kernel) = List.length (flatten k.Body.Instrs)
+    let checkExpansion label (k: Kernel) =
+        let lowered = Lower.matrixProducts k
+        allOk [
+            check (sprintf "%s: NextId grew by %d, expected %d" label (lowered.NextId - k.NextId) extra)
+                (lowered.NextId - k.NextId = extra)
+            check (sprintf "%s: instruction growth differs from %d" label extra)
+                (instrCount lowered - instrCount k = extra)
+            Validate.kernel lowered
+        ]
+    let exactFit = { source with NextId = maxId - extra }
+    // One id short in total, though any single product would still fit.
+    let oneShort = { source with NextId = maxId - extra + 1 }
+    let fiveColumns = { matrixKernel [ product 13 vec3 [ 3; 4; 3; 4; 3 ] 12 ] with NextId = maxId }
+    let withoutProducts = { matrixKernel [] with NextId = maxId }
+    allOk [
+        check "extra ids for 2..4 columns" (List.map Lower.matrixProductExtraIds [ 2; 3; 4 ] = [ 6; 10; 14 ])
+        for count in [ System.Int32.MinValue; -1; 0; 1; 5; maxId ] do
+            check (sprintf "column count %d accepted" count)
+                (raisesArgument (fun () -> Lower.matrixProductExtraIds count |> ignore))
+        checkExpansion "small ids" source
+        Validate.kernel exactFit
+    ]
+    |> Result.bind (fun () -> checkExpansion "exact fit" exactFit)
+    |> Result.bind (fun () ->
+        allOk [
+            check "a single product should fit" (Lower.matrixProductExtraIds 4 <= maxId - oneShort.NextId)
+            (match Validate.kernel oneShort with
+             | Error msg -> check (sprintf "unexpected error: %s" msg) (msg.Contains "exhausts value ids")
+             | Ok () -> Error "cumulative id overflow accepted")
+            check "lowering accepted cumulative id overflow"
+                (raisesArgument (fun () -> Lower.matrixProducts oneShort |> ignore))
+            expectErr "malformed product at the id limit" (Validate.kernel fiveColumns)
+            Validate.kernel withoutProducts
+        ])
+
+let private testMatrixOperandRemap () =
+    let actual = Optimize.mapInstr (fun id -> id + 100) (product 13 vec3 [ 3; 4; 3 ] 5)
+    let expected = product 13 vec3 [ 103; 104; 103 ] 105
+    if actual = expected then Ok ()
+    else Error (sprintf "operand remap: expected %A, got %A" expected actual)
 
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "irbinary_roundtrip_compute_vertex_fragment", testRoundTrips
     "irbinary_and_validator_reject_invalid", testRejections
+    "irbinary_matrix_product_roundtrip", testMatrixRoundTrips
+    "irbinary_matrix_product_rejects_malformed_bytes", testMatrixWireRejections
+    "validator_rejects_invalid_matrix_products", testMatrixValidation
+    "lower_matrix_products_in_nested_blocks", testMatrixLowering
+    "matrix_product_id_budget_is_exact_and_cumulative", testMatrixIdBudget
+    "optimize_matrix_product_remaps_only_operands", testMatrixOperandRemap
 ]

@@ -147,6 +147,8 @@ type Instr =
     | Break
     | Continue
     | Return
+    // Keep new cases last: union tags follow declaration order.
+    | MatrixTimesVector of ValueId * Ty * ValueId list * ValueId // (columns in order, weights) -> sum of column[i] * weights[i]
 
 and Block = { Instrs: Instr list }
 
@@ -175,7 +177,34 @@ type Kernel = {
     SharedBytes: int
 }
 
-// --- builder ----------------------------------------------------------------
+// --- matrix products --------------------------------------------------------
+
+/// Shape rule for MatrixTimesVector: an f32 result vector of 2..4 rows and 2..4 columns.
+let internal validMatrixShape (t: Ty) (columnCount: int) : bool =
+    match t with
+    | Vec (F32, rows) -> rows >= 2 && rows <= 4 && columnCount >= 2 && columnCount <= 4
+    | _ -> false
+
+/// Extra value ids, and equally extra instructions, from lowering one matrix product.
+/// n columns become n Extract/Compose/Mul triples and n-1 Adds: 4n-1 instructions,
+/// one of which replaces the original and keeps its result id.
+let private matrixExpansionExtra (columnCount: int) : int =
+    if columnCount < 2 || columnCount > 4 then
+        invalidArg "columnCount" (sprintf "matrix column count must be 2..4, got %d" columnCount)
+    4 * columnCount - 2
+
+/// True if any MatrixTimesVector occurs, including in nested blocks. Allocation-free.
+let rec internal containsMatrixProduct (instrs: Instr list) : bool =
+    match instrs with
+    | [] -> false
+    | Instr.MatrixTimesVector _ :: _ -> true
+    | Instr.If(_, t, e) :: rest ->
+        containsMatrixProduct t.Instrs || containsMatrixProduct e.Instrs || containsMatrixProduct rest
+    | Instr.Loop body :: rest ->
+        containsMatrixProduct body.Instrs || containsMatrixProduct rest
+    | _ :: rest -> containsMatrixProduct rest
+
+// --- builder----------------------------------------------------------------
 
 type Builder() =
     let mutable next : ValueId = 0
@@ -343,6 +372,9 @@ module Print =
         | Instr.Return  -> line "ret"
         | Instr.Break   -> line "break"
         | Instr.Continue-> line "continue"
+        | Instr.MatrixTimesVector(v, t, columns, weights) ->
+            let args = columns |> List.map (sprintf "%%%d") |> String.concat ", "
+            line (sprintf "%%%d : %s = matrix_times_vector [%s] %%%d" v (ty t) args weights)
 
     let kernel (k: Kernel) : string =
         let sb = System.Text.StringBuilder()
@@ -374,23 +406,49 @@ module Validate =
     /// Check invariants: every SSA value is defined before use, no redefinitions,
     /// referenced bindings/slots exist, locals target AllocLocal, stage-specific
     /// builtins/ops match the kernel stage, and Break/Continue appear inside a Loop.
+    /// Kernels containing MatrixTimesVector are additionally held to block scoping
+    /// and to ids in 0..NextId-1, and must leave enough ids to expand every product;
+    /// Lower.matrixProducts relies on all three.
     let kernel (k: Kernel) : Result<unit, string> =
         let bufBindings = k.Buffers |> List.map (fun b -> b.Binding) |> Set.ofList
         let imgBindings = k.Textures |> List.map (fun b -> b.Binding) |> Set.ofList
         let uniBindings = k.Uniforms |> List.map (fun u -> u.Set, u.Binding) |> Set.ofList
         let inputSlots = k.Inputs |> List.map (fun d -> d.Index) |> Set.ofList
         let outputSlots = k.Outputs |> List.map (fun d -> d.Index) |> Set.ofList
-        let defined = System.Collections.Generic.HashSet<ValueId>()
+        let hasMatrix = containsMatrixProduct k.Body.Instrs
+        // Every definition so far with its type (Ptr for local slots). Entries are
+        // never removed, so ids stay unique across sibling blocks.
+        let defined = System.Collections.Generic.Dictionary<ValueId, Ty>()
         let locals = System.Collections.Generic.HashSet<ValueId>()
+        // Block scoping; both stay empty for matrix-free kernels.
+        let inScope = System.Collections.Generic.Stack<ValueId>()
+        let expired = System.Collections.Generic.HashSet<ValueId>()
+        // NextId after lowering the matrix products seen so far; int64 so it cannot wrap.
+        let mutable loweredNextId = int64 k.NextId
         let mutable err = None
         let fail msg =
             if err.IsNone then err <- Some msg
+        let checkScope v =
+            if expired.Contains v then
+                fail (sprintf "use of %%%d outside its defining block" v)
         let useVal v =
-            if not (defined.Contains v) then
+            if not (defined.ContainsKey v) then
                 fail (sprintf "use of undefined %%%d" v)
-        let define v =
-            if not (defined.Add v) then
+            checkScope v
+        let define v t =
+            if hasMatrix && (v < 0 || v >= k.NextId) then
+                fail (sprintf "id %%%d is outside 0..NextId-1 (NextId = %d)" v k.NextId)
+            if defined.ContainsKey v then
                 fail (sprintf "redefinition of %%%d" v)
+            else
+                defined.[v] <- t
+                if hasMatrix then inScope.Push v
+        let checkOperandTy role expected v =
+            useVal v
+            match defined.TryGetValue v with
+            | true, actual when actual <> expected ->
+                fail (sprintf "%s %%%d has type %s, expected %s" role v (Print.ty actual) (Print.ty expected))
+            | _ -> ()
         let checkBuffer b =
             if not (Set.contains b bufBindings) then
                 fail (sprintf "unknown buffer binding %d" b)
@@ -409,6 +467,7 @@ module Validate =
         let checkLocal slot =
             if not (locals.Contains slot) then
                 fail (sprintf "%%%d is not a local slot (AllocLocal)" slot)
+            checkScope slot
         let checkLoadBuiltin (btn: Builtin) =
             match k.Stage, btn with
             | Vertex, (Builtin.VertexIndex | Builtin.InstanceIndex) -> ()
@@ -429,57 +488,73 @@ module Validate =
             for i in b.Instrs do
                 if err.IsSome then () else
                 match i with
-                | Instr.AllocLocal(v, _) ->
-                    define v
+                | Instr.AllocLocal(v, t) ->
+                    define v (Ptr t)
                     locals.Add v |> ignore
-                | Instr.LoadLocal(v, _, slot) ->
-                    checkLocal slot; define v
+                | Instr.LoadLocal(v, t, slot) ->
+                    checkLocal slot; define v t
                 | Instr.StoreLocal(slot, value) ->
                     checkLocal slot; useVal value
-                | Instr.LoadShared(v, _, off)      -> useVal off; define v
+                | Instr.LoadShared(v, t, off)      -> useVal off; define v t
                 | Instr.StoreShared(off, value)    -> useVal off; useVal value
-                | Instr.AtomicBuffer(v, _, _, b, off, x) -> checkBuffer b; useVal off; useVal x; define v
-                | Instr.AtomicShared(v, _, _, off, x) -> useVal off; useVal x; define v
+                | Instr.AtomicBuffer(v, t, _, b, off, x) -> checkBuffer b; useVal off; useVal x; define v t
+                | Instr.AtomicShared(v, t, _, off, x) -> useVal off; useVal x; define v t
                 | Instr.Barrier                    -> ()
-                | Instr.LoadImage(v, _, b, c)      -> checkImage b; useVal c; define v
+                | Instr.LoadImage(v, t, b, c)      -> checkImage b; useVal c; define v t
                 | Instr.StoreImage(b, c, value)    -> checkImage b; useVal c; useVal value
-                | Instr.Const(v, _, _)             -> define v
-                | Instr.Bin(v, _, _, x, y)         -> useVal x; useVal y; define v
-                | Instr.Un(v, _, _, x)             -> useVal x; define v
-                | Instr.LoadBuiltin(v, _, btn)     -> checkLoadBuiltin btn; define v
+                | Instr.Const(v, t, _)             -> define v t
+                | Instr.Bin(v, t, _, x, y)         -> useVal x; useVal y; define v t
+                | Instr.Un(v, t, _, x)             -> useVal x; define v t
+                | Instr.LoadBuiltin(v, t, btn)     -> checkLoadBuiltin btn; define v t
                 | Instr.StoreBuiltin(btn, value)   -> checkStoreBuiltin btn; useVal value
-                | Instr.LoadBuffer(v, _, b, off)   -> checkBuffer b; useVal off; define v
+                | Instr.LoadBuffer(v, t, b, off)   -> checkBuffer b; useVal off; define v t
                 | Instr.StoreBuffer(b, off, value) -> checkBuffer b; useVal off; useVal value
-                | Instr.LoadInput(v, _, idx)       -> checkInput idx; define v
+                | Instr.LoadInput(v, t, idx)       -> checkInput idx; define v t
                 | Instr.StoreOutput(idx, v)        -> checkOutput idx; useVal v
-                | Instr.LoadUniform(v, _, s, b)    -> checkUniform s b; define v
-                | Instr.LoadUniformOffset(v, _, s, b, off) -> checkUniform s b; useVal off; define v
-                | Instr.Compose(v, _, vs)          -> for u in vs do useVal u
-                                                      define v
-                | Instr.Extract(v, _, x, _)        -> useVal x; define v
-                | Instr.Insert(v, _, x, _, y)      -> useVal x; useVal y; define v
-                | Instr.Select(v, _, c, x, y)      -> useVal c; useVal x; useVal y; define v
-                | Instr.SampleTexture(v, _, b, uv) -> checkImage b; useVal uv; define v
-                | Instr.SampleTextureLod(v, _, b, uv, lod) -> checkImage b; useVal uv; useVal lod; define v
-                | Instr.SampleTextureWithSampler(v, _, tb, _, uv) -> checkImage tb; useVal uv; define v
-                | Instr.SampleTextureLodWithSampler(v, _, tb, _, uv, lod) -> checkImage tb; useVal uv; useVal lod; define v
-                | Instr.TexelFetch(v, _, b, c, lod) -> checkImage b; useVal c; useVal lod; define v
-                | Instr.TextureSize(v, _, b, lod)  -> checkImage b; useVal lod; define v
-                | Instr.Dfdx(v, _, x) ->
+                | Instr.LoadUniform(v, t, s, b)    -> checkUniform s b; define v t
+                | Instr.LoadUniformOffset(v, t, s, b, off) -> checkUniform s b; useVal off; define v t
+                | Instr.Compose(v, t, vs)          -> for u in vs do useVal u
+                                                      define v t
+                | Instr.Extract(v, t, x, _)        -> useVal x; define v t
+                | Instr.Insert(v, t, x, _, y)      -> useVal x; useVal y; define v t
+                | Instr.Select(v, t, c, x, y)      -> useVal c; useVal x; useVal y; define v t
+                | Instr.SampleTexture(v, t, b, uv) -> checkImage b; useVal uv; define v t
+                | Instr.SampleTextureLod(v, t, b, uv, lod) -> checkImage b; useVal uv; useVal lod; define v t
+                | Instr.SampleTextureWithSampler(v, t, tb, _, uv) -> checkImage tb; useVal uv; define v t
+                | Instr.SampleTextureLodWithSampler(v, t, tb, _, uv, lod) -> checkImage tb; useVal uv; useVal lod; define v t
+                | Instr.TexelFetch(v, t, b, c, lod) -> checkImage b; useVal c; useVal lod; define v t
+                | Instr.TextureSize(v, t, b, lod)  -> checkImage b; useVal lod; define v t
+                | Instr.Dfdx(v, t, x) ->
                     if k.Stage <> Fragment then fail "Dfdx is only valid in Fragment stage"
-                    useVal x; define v
-                | Instr.Dfdy(v, _, x) ->
+                    useVal x; define v t
+                | Instr.Dfdy(v, t, x) ->
                     if k.Stage <> Fragment then fail "Dfdy is only valid in Fragment stage"
-                    useVal x; define v
+                    useVal x; define v t
                 | Instr.Discard ->
                     if k.Stage <> Fragment then fail "Discard is only valid in Fragment stage"
-                | Instr.If(c, t, e)                -> useVal c; block loopDepth t; block loopDepth e
-                | Instr.Loop body                  -> block (loopDepth + 1) body
+                | Instr.If(c, t, e)                -> useVal c; nested loopDepth t; nested loopDepth e
+                | Instr.Loop body                  -> nested (loopDepth + 1) body
                 | Instr.Break ->
                     if loopDepth <= 0 then fail "Break outside of Loop"
                 | Instr.Continue ->
                     if loopDepth <= 0 then fail "Continue outside of Loop"
                 | Instr.Return                     -> ()
+                | Instr.MatrixTimesVector(v, t, columns, weights) ->
+                    let count = List.length columns
+                    if validMatrixShape t count then
+                        for c in columns do checkOperandTy "matrix column" t c
+                        checkOperandTy "matrix weights" (Vec (F32, count)) weights
+                        loweredNextId <- loweredNextId + int64 (matrixExpansionExtra count)
+                        if loweredNextId > int64 System.Int32.MaxValue then
+                            fail (sprintf "matrix lowering exhausts value ids (NextId = %d)" k.NextId)
+                    else
+                        fail (sprintf "invalid matrix product shape: result %s with %d columns" (Print.ty t) count)
+                    define v t
+        and nested (loopDepth: int) (b: Block) =
+            let outer = inScope.Count
+            block loopDepth b
+            while inScope.Count > outer do
+                expired.Add(inScope.Pop()) |> ignore
         match k.Stage with
         | Compute (x, y, z) when x <= 0 || y <= 0 || z <= 0 ->
             fail (sprintf "invalid compute localSize (%d,%d,%d)" x y z)
@@ -528,6 +603,8 @@ module Optimize =
         | Instr.StoreImage(b, c, x) -> Instr.StoreImage(b, f c, f x)
         | Instr.If(c, t, e) -> Instr.If(f c, blk t, blk e)
         | Instr.Loop body -> Instr.Loop (blk body)
+        | Instr.MatrixTimesVector(v, t, columns, weights) ->
+            Instr.MatrixTimesVector(v, t, List.map f columns, f weights)
 
     let cse (k: Kernel) : Kernel =
         let canonical = System.Collections.Generic.Dictionary<string, ValueId>()
@@ -558,6 +635,12 @@ module Optimize =
                 let x' = mapV x
                 tryDedup (sprintf "un|%A|%A|%d" t op x') v
                     (fun () -> Instr.Un(v, t, op, x'))
+            | Instr.MatrixTimesVector(v, t, columns, weights) ->
+                let columns' = List.map mapV columns
+                let weights' = mapV weights
+                let columnKey = columns' |> List.map string |> String.concat ","
+                tryDedup (sprintf "matvec|%A|%s|%d" t columnKey weights') v
+                    (fun () -> Instr.MatrixTimesVector(v, t, columns', weights'))
             | Instr.LoadBuffer(v, t, binding, off) ->
                 out.Add(Instr.LoadBuffer(v, t, binding, mapV off))
             | Instr.StoreBuffer(binding, off, value) ->
@@ -585,7 +668,66 @@ module Optimize =
                 out.Add(mapInstr mapV other)
         { k with Body = { Instrs = List.ofSeq out } }
 
-// --- interpreter ------------------------------------------------------------
+// --- lowering ---------------------------------------------------------------
+
+module Lower =
+
+    /// Extra value ids, and equally extra instructions, that matrixProducts adds for
+    /// one MatrixTimesVector. Raises ArgumentException unless columnCount is 2..4.
+    let matrixProductExtraIds (columnCount: int) : int = matrixExpansionExtra columnCount
+
+    /// Expand every MatrixTimesVector into Extract/Compose/Mul/Add at its site.
+    /// Returns the same kernel object, without allocating, if there are none.
+    /// Raises ArgumentException if a kernel that needs lowering is invalid, which
+    /// includes having too few value ids left for the expansion.
+    let matrixProducts (k: Kernel) : Kernel =
+        if not (containsMatrixProduct k.Body.Instrs) then k
+        else
+            match Validate.kernel k with
+            | Error msg -> invalidArg "k" msg
+            | Ok () ->
+                let mutable next = k.NextId
+                // Cannot overflow: Validate.kernel checked the total expansion.
+                let fresh () =
+                    let id = next
+                    next <- id + 1
+                    id
+                let rec block (b: Block) : Block =
+                    if not (containsMatrixProduct b.Instrs) then b
+                    else
+                        let out = System.Collections.Generic.List<Instr>()
+                        for i in b.Instrs do
+                            match i with
+                            | Instr.MatrixTimesVector(v, (Vec (_, rows) as t), columns, weights) ->
+                                let last = List.length columns - 1
+                                let mutable index = 0
+                                let mutable sum = v // replaced by the first product
+                                for column in columns do
+                                    let weight = fresh ()
+                                    out.Add(Instr.Extract(weight, Scalar F32, weights, index))
+                                    let splat = fresh ()
+                                    out.Add(Instr.Compose(splat, t, List.replicate rows weight))
+                                    let product = fresh ()
+                                    out.Add(Instr.Bin(product, t, BinOp.Mul, column, splat))
+                                    if index = 0 then
+                                        sum <- product
+                                    else
+                                        // The final add keeps the original result id.
+                                        let total = if index = last then v else fresh ()
+                                        out.Add(Instr.Bin(total, t, BinOp.Add, sum, product))
+                                        sum <- total
+                                    index <- index + 1
+                            | Instr.If(c, t, e) ->
+                                let t' = block t
+                                let e' = block e
+                                out.Add(Instr.If(c, t', e'))
+                            | Instr.Loop body -> out.Add(Instr.Loop (block body))
+                            | other -> out.Add other
+                        { Instrs = List.ofSeq out }
+                let body = block k.Body
+                { k with Body = body; NextId = next }
+
+// --- interpreter------------------------------------------------------------
 
 module Interp =
 
@@ -773,6 +915,8 @@ module Interp =
                 env.Values.[v] <- atomic t op env.Shared (int (asI32 env.Values.[off])) env.Values.[x]
             | Instr.Barrier -> failwith "interp: barrier is only supported at the top level of the kernel"
             | Instr.Return                     -> ()
+            | Instr.MatrixTimesVector _ ->
+                failwith "interp: MatrixTimesVector is not supported by the scalar-only interpreter"
             | _ -> failwithf "interp: %A not yet supported" i
 
     let rec runCompute

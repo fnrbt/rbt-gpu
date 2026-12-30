@@ -366,5 +366,6 @@ let compile target kernel =
     match Validate.kernel kernel with
     | Error e -> Error ("IR validation: " + e)
     | Ok () ->
-        try Ok (lower target kernel)
+        try
+            Ok (lower target (Lower.matrixProducts kernel))
         with Unsupported message -> Error message

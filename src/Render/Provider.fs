@@ -263,16 +263,36 @@ let rec private constBytes (c: Gpu.Ir.Const) : uint64 =
     | Gpu.Ir.CVec items -> 64UL + List.sumBy constBytes items
     | _ -> 64UL
 
-let rec private blockBytes (block: Gpu.Ir.Block) : uint64 =
-    32UL + List.sumBy instrBytes block.Instrs
+// A backend without native matrix products may retain the expanded shader instead,
+// so every product is also charged for its expansion, whichever backend is in use.
+// extraIds accumulates the value ids those expansions would add; it is 64-bit so
+// that it cannot wrap before kernelBytes checks it.
 
-and private instrBytes (instr: Gpu.Ir.Instr) : uint64 =
+let rec private blockBytes (block: Gpu.Ir.Block) (extraIds: byref<uint64>) : uint64 =
+    let mutable total = 32UL
+    for instr in block.Instrs do
+        total <- total + instrBytes instr &extraIds
+    total
+
+and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 =
     let operands =
         match instr with
         | Gpu.Ir.Instr.Const(_, t, c) -> typeBytes t + constBytes c
         | Gpu.Ir.Instr.Compose(_, t, xs) -> typeBytes t + 32UL * uint64 xs.Length
-        | Gpu.Ir.Instr.If(_, thenBlock, elseBlock) -> blockBytes thenBlock + blockBytes elseBlock
-        | Gpu.Ir.Instr.Loop body -> blockBytes body
+        | Gpu.Ir.Instr.MatrixTimesVector(_, t, xs, _) ->
+            let columns = xs.Length
+            let rows =
+                match t with
+                | Gpu.Ir.Ty.Vec(_, rows) -> rows
+                | _ -> invalidOp "Invalid matrix product type" // decoding already rejects this
+            // One extra instruction per extra id, each typed no larger than t. Each column's
+            // weight is splatted by a Compose listing it once per row; those lists are never
+            // smaller than the product's own column list, so they are charged in its place.
+            let extra = uint64 (Gpu.Ir.Lower.matrixProductExtraIds columns)
+            extraIds <- extraIds + extra
+            typeBytes t + 32UL * uint64 columns * uint64 rows + extra * (128UL + typeBytes t)
+        | Gpu.Ir.Instr.If(_, thenBlock, elseBlock) -> blockBytes thenBlock &extraIds + blockBytes elseBlock &extraIds
+        | Gpu.Ir.Instr.Loop body -> blockBytes body &extraIds
         | Gpu.Ir.Instr.Bin(_, t, _, _, _)
         | Gpu.Ir.Instr.Un(_, t, _, _)
         | Gpu.Ir.Instr.Extract(_, t, _, _)
@@ -300,14 +320,18 @@ and private instrBytes (instr: Gpu.Ir.Instr) : uint64 =
         | _ -> 0UL
     128UL + operands
 
+/// Call checkKernel first to bound NextId.
 let private kernelBytes (k: Gpu.Ir.Kernel) : uint64 =
+    let mutable extraIds = 0UL
+    let body = blockBytes k.Body &extraIds
+    require (extraIds <= uint64 (MaxValueIds - k.NextId)) "Invalid shader value count"
     let decl name ty = metadata name 0 + typeBytes ty
     let inputs = k.Inputs |> List.sumBy (fun d -> decl d.Name d.Ty)
     let outputs = k.Outputs |> List.sumBy (fun d -> decl d.Name d.Ty)
     let uniforms = k.Uniforms |> List.sumBy (fun d -> decl d.Name d.Ty)
     let storage = k.Buffers |> List.sumBy (fun d -> decl d.Name d.ElementTy)
     let images = k.Textures |> List.sumBy (fun d -> metadata d.Name 0)
-    metadata k.Name 0 + inputs + outputs + uniforms + storage + images + blockBytes k.Body
+    metadata k.Name 0 + inputs + outputs + uniforms + storage + images + body
 
 // --- connection -------------------------------------------------------------
 

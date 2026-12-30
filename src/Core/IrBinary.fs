@@ -201,6 +201,13 @@ and private writeInstr (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (i
         w.Write 37uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write uv
     | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) ->
         w.Write 38uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write uv; w.Write lod
+    | Instr.MatrixTimesVector(v, t, columns, weights) ->
+        // Check first: writeTy narrows vector widths to a byte.
+        if not (validMatrixShape t columns.Length) then
+            failwithf "IrBinary: invalid matrix shape: output %A with %d column(s)" t columns.Length
+        w.Write 39uy; w.Write v; writeTy w t; w.Write(int32 columns.Length)
+        for c in columns do w.Write c
+        w.Write weights
 
 let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
     use ms = new MemoryStream()
@@ -433,6 +440,14 @@ and private readInstr (depth: int) (totalInstrs: int ref) (r: Reader) : Instr =
     | 38uy ->
         let v = r.I32() in let t = readTy 0 r in let tb = r.I32() in let sb = r.I32() in let uv = r.I32()
         Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, r.I32())
+    | 39uy ->
+        let v = r.I32()
+        let t = readTy 0 r
+        let n = r.Count("matrix columns", 4)
+        if not (validMatrixShape t n) then
+            bad (sprintf "invalid matrix shape: output type or column count %d" n)
+        let columns = [ for _ in 0 .. n - 1 -> r.I32() ]
+        Instr.MatrixTimesVector(v, t, columns, r.I32())
     | x -> bad (sprintf "unknown instruction tag %d" x)
 
 let decode (bytes: byte[]) : Result<Kernel, string> =

@@ -226,6 +226,7 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
         | Instr.Break | Instr.Continue -> next <- p.Jump[pc]
         | Instr.Discard -> lane.Helper <- true; next <- p.Code.Length
         | Instr.Return -> next <- p.Code.Length
+        | Instr.MatrixTimesVector _ -> invalidOp "Matrix product was not lowered"
         pc <- next
     lane.PC <- pc
 

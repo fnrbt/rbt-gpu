@@ -155,12 +155,13 @@ let private lowerUniformsToBuffers (k: Kernel) : Kernel =
 
 /// Normalize WGSL/GLSL pointwise compute kernels into the
 /// canonical form expected by AmdBackend.lowerKernelBytes:
+///   - expand matrix products, so the passes below see only ordinary arithmetic
 ///   - promote straight-line locals
 ///   - fold Compose/Extract of vec3 builtins (e.g., lid.x, gid.x)
 ///   - cancel round-trip BitcastUToF -> BitcastFToI / BitcastIToF -> BitcastFToI
 ///   - CSE and drop dead pure values
 let private normalizeAmdKernel (k: Kernel) : Kernel =
-    let k = promoteLocals k
+    let k = Lower.matrixProducts k |> promoteLocals
     let composed = Dictionary<ValueId, ValueId list>()
     let bitcastSrc = Dictionary<ValueId, ValueId>()
     let remap = Dictionary<ValueId, ValueId>()
@@ -638,7 +639,10 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
             { Id = add samplers s }
         member _.DestroySampler s = samplers.Remove s.Id |> ignore
         member _.CreateShaderModule d =
-            let decoded = match d.Source with IrKernel k -> Ok k | IrBytes bytes -> IrBinary.decode bytes
+            let decoded =
+                match d.Source with
+                | IrKernel k -> Validate.kernel k |> Result.map (fun () -> k)
+                | IrBytes bytes -> IrBinary.decode bytes
             decoded |> Result.map (fun k -> { Id = add shaders k } : GpuShaderModule)
         member _.DestroyShaderModule s = shaders.Remove s.Id |> ignore
         member _.CreateBindGroupLayout d =

@@ -710,6 +710,9 @@ and private measureInstr (b: IrBudget) (depth: int) (instr: Gpu.Ir.Instr) : unit
     | Gpu.Ir.Instr.Compose(_, t, xs) ->
         measureTyped b t 9
         for _ in xs do b.Add(4)
+    | Gpu.Ir.Instr.MatrixTimesVector(_, t, columns, _) ->
+        measureTyped b t 13
+        for _ in columns do b.Add(4)
     | Gpu.Ir.Instr.AllocLocal(_, t) -> measureTyped b t 5
     | Gpu.Ir.Instr.LoadBuiltin(_, t, _) -> measureTyped b t 6
     | Gpu.Ir.Instr.LoadLocal(_, t, _)

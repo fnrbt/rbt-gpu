@@ -519,6 +519,7 @@ let compile (processor: Processor) (k: Kernel) : Result<Program, string> =
             if duplicate then Error "duplicate kernarg binding"
             else
                 try
+                    let k = Lower.matrixProducts k
                     lower k size args |> LLVM.emit processor (unpack processor size args) |> Ok
                 with
                 | CompilerError e -> Error e

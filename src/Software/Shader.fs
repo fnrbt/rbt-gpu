@@ -41,6 +41,7 @@ let private constant ty c =
 // Branch destinations are fixed once. A suspended invocation only needs its PC and registers.
 let compile (k:Kernel) =
     match Validate.kernel k with Error e -> invalidOp e | Ok () -> ()
+    let k = Lower.matrixProducts k
     require (k.NextId >= 0 && k.NextId <= 1000000 && k.SharedBytes >= 0 && k.SharedBytes <= 65536) "Shader storage limit exceeded"
     let compute =
         match k.Stage with
@@ -115,6 +116,7 @@ let compile (k:Kernel) =
             | Instr.Break -> breaks.Add pc
             | Instr.Continue -> jump[pc] <- start
             | Instr.Return | Instr.Discard -> ()
+            | Instr.MatrixTimesVector _ -> invalidOp "Matrix product was not lowered"
             | Instr.Barrier -> require compute "Barrier outside compute shader"
             | Instr.Const(v,t,c) -> define v t; constants[v] <- constant t c
             | Instr.Bin(v,t,op,a,b) ->

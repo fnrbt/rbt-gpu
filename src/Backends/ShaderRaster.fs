@@ -465,6 +465,17 @@ let private rasterize (c:Code) (d:Draw) color depth instance cursor fx fy x y =
             let z = if near=0.f && far=1.f then z else c.Add (c.F near) (c.Mul z (c.F (far-near)))
             fragment c d color depth front fx fy z area (wa,wb,wc) (va,vp,vq)))
 
+// Expand matrix products once per draw kernel; the vertex stage is inlined three times.
+// Matrix-free shaders come back unchanged and keep the original draw.
+let private lowerMatrices (d:Draw) =
+    let vs = Lower.matrixProducts d.VS
+    let d = if obj.ReferenceEquals(vs,d.VS) then d else { d with VS=vs }
+    match d.PS with
+    | Some shader ->
+        let ps = Lower.matrixProducts shader
+        if obj.ReferenceEquals(ps,shader) then d else { d with PS=Some ps }
+    | Option.None -> d
+
 let drawKernel (d:Draw) =
     let vx,vy,vw,vh,_,_ = d.Viewport
     let sx,sy,sw,sh = d.Scissor
@@ -475,6 +486,7 @@ let drawKernel (d:Draw) =
     check (Option.forall (fun (ds:DepthStencilState) -> ds.Format=Depth32Float) d.Pipeline.DepthStencil) "Expected Depth32Float"
     check (d.Count>=0 && d.Instances>=0 && d.First>=0 && d.First<=Int32.MaxValue-d.Count) "Invalid draw range"
     let step = match d.Pipeline.Primitive.Topology with TriangleList -> 3 | TriangleStrip -> 1 | _ -> invalidArg "draw" "Expected triangles"
+    let d = lowerMatrices d
     let c = Code()
     let id = c.Id
     let row = c.Bin i BinOp.Div id (c.I d.Width)
