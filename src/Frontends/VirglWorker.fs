@@ -1,6 +1,6 @@
 module Rbt.Gpu.Frontends.VirglWorker
 
-// Serves one VirGL guest context at a time from VGW1 request frames, through a Render lane.
+// Serves the VirGL contexts of one private VM from VGW1 request frames, through a Render lane.
 //
 // Everything is little-endian. A request is 8 u32 words, then its payload:
 //   magic 0x31574756, op, epoch, sequence, context, resource ID, generation, payload bytes
@@ -12,13 +12,27 @@ module Rbt.Gpu.Frontends.VirglWorker
 //   2 ATTACH   10 descriptor words, all contents or none  -
 //   3 WRITE    x, y, width, height, packed box            -
 //   4 SUBMIT   VirGL command words                        ID, generation per target drawn to
-//   5 READ     -                                          packed RGBA8
+//   5 READ     -                                          packed pixels
 //   6 DETACH   -                                          -
 //   7 CLOSE    -                                          -
 //   8 PRESENT  -                                          lease, width, height
+//   9 IMPORT   -                                          -
 //
-// An epoch starts with OPEN as sequence 1. Each frame that names the open epoch, its context
-// and the next sequence consumes that sequence, even if its operation is then refused.
+// Texture contents in ATTACH, WRITE and READ are in the byte order of the descriptor's format.
+// X bytes are ignored when written and read as 255. A presented image is always RGBA8.
+//
+// An epoch starts with OPEN as sequence 1, and ends with the CLOSE of its last context. OPEN
+// adds a context to it if the context ID is higher than all before. Each frame that names the
+// open epoch, the next sequence and an open context, or a higher one to OPEN, consumes that
+// sequence, even if its operation is then refused. All contexts share the one sequence.
+//
+// ATTACH creates a resource, with a higher generation than all before in the epoch. IMPORT
+// attaches the same resource to another context. A context can only use what is attached to
+// it, and the resource lasts until its last DETACH or CLOSE.
+//
+// A depth/stencil resource needs a lane whose profile has stencil. It is only an attachment of
+// the context that created it: it has no initial contents, and WRITE, READ, PRESENT and IMPORT
+// refuse it. SUBMIT never reports it as a target.
 
 open System
 open System.Buffers.Binary
@@ -33,9 +47,13 @@ open Rbt.Gpu.Frontends.VirglState
 /// Release drops the image of a lease that a present returned. It is called once for each,
 /// when the presented contents are replaced or detached, or else before Close. If it raises,
 /// the epoch ends. Close must drop any image that is left, such as that of a failed present.
+///
+/// Profile is what the broker has verified that the session supports. It holds for every
+/// context of the epoch, and the guest can neither choose nor see it.
 [<NoEquality; NoComparison>]
 type Lane =
     { Backend: uint32
+      Profile: Virgl.Profile
       Push: uint64 -> byte[] -> Result<unit, string>
       Wait: uint64 -> uint64 -> Result<Service.Output, string> option
       Release: uint32 -> unit
@@ -50,8 +68,7 @@ let private MaxTransferBytes = 8388608UL
 let private MaxStreamBytes = 262144
 let private MaxLive = 64
 let private MaxLiveBytes = 100663296UL
-/// Resource IDs that one epoch can use, since the last generation of each is kept.
-let private MaxIds = 65536
+let private MaxContexts = 64
 /// For everything one request waits for.
 let private DeadlineNs = 10000000000UL
 
@@ -95,11 +112,23 @@ let private reply (request: byte[]) (status: uint32) (result: byte[]) : byte[] =
 /// The lane did something that no further request can recover from.
 exception private LaneFault of string
 
+/// What a resource is, which decides the operations that can use it.
+[<RequireQualifiedAccess>]
+type private SlotKind =
+    | Buffer
+    /// A color texture that is only sampled.
+    | Texture
+    | RenderTarget
+    /// Only ever an attachment, in the one context that created it.
+    | DepthStencil
+
+/// One resource of the VM, however many contexts it is attached to.
 [<ReferenceEquality>]
 type private Slot =
     { Generation: uint32
-      IsBuffer: bool
-      IsRenderTarget: bool
+      /// The open contexts that it is attached to. Never empty between requests.
+      Contexts: HashSet<uint32>
+      Kind: SlotKind
       Width: uint32
       Height: uint32
       Bytes: uint64
@@ -111,7 +140,7 @@ type private Slot =
 
 /// Owns the lane. Operations raise Rejected to refuse a request without effect.
 [<Sealed>]
-type private Epoch(id: uint32, context: uint32, lane: Lane) =
+type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let mutable nextSequence = 2UL // OPEN was the first
     let mutable started = Stopwatch.GetTimestamp()
     let mutable pushed = 0UL
@@ -141,16 +170,24 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
 
     let presenter = new Service.Presenter(push, wait)
     let device = presenter.Device
-    let guest = new Virgl.Context(device)
+    /// The open contexts. Never empty until the epoch ends.
+    let guests = Dictionary<uint32, Virgl.Context>()
+    do guests.Add(firstContext, new Virgl.Context(device, lane.Profile))
+    let mutable lastContext = firstContext
     let slots = Dictionary<uint32, Slot>()
-    /// The last generation of every ID used so far.
-    let generations = Dictionary<uint32, uint32>()
+    let mutable lastGeneration = 0u
     let mutable liveBytes = 0UL
 
-    let find id generation : Slot =
+    let lookup id generation : Slot =
         match slots.TryGetValue id with
         | true, slot when slot.Generation = generation -> slot
         | _ -> reject "Unknown resource or generation"
+
+    /// A resource that is attached to the context.
+    let find context id generation : Slot =
+        let slot = lookup id generation
+        check (slot.Contexts.Contains context) "Resource is not attached to the context"
+        slot
 
     /// Release the slot's lease, if it has one. A lease is never tried twice, even on failure.
     let releaseLease (slot: Slot) =
@@ -160,32 +197,71 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
             try lane.Release lease
             with error -> raise (LaneFault("Image release failed: " + error.Message))
 
+    /// Forget that the slot is attached to a context that has already destroyed its view.
+    let drop context id (slot: Slot) =
+        slot.Contexts.Remove context |> ignore
+        if slot.Contexts.Count = 0 then
+            // The slot stays until its lease is gone, so that Retire finds it if this fails.
+            releaseLease slot
+            slots.Remove id |> ignore
+            liveBytes <- liveBytes - slot.Bytes
+
     let requireEmpty (request: byte[]) = check (request.Length = HeaderBytes) "Unexpected payload"
+
+    let requireShareable (slot: Slot) =
+        check (slot.Kind <> SlotKind.DepthStencil) "Depth/stencil resources can only be attachments"
 
     /// Whether to use a GPU copy of the texture. The image backend keeps at most 64
     /// textures, so there is no room for one while the guest has that many.
     let needsCopy (slot: Slot) =
-        check (not slot.Uploaded || slots.Count < MaxLive || slots.Values |> Seq.exists (fun s -> s.IsBuffer))
+        check (not slot.Uploaded || slots.Count < MaxLive || slots.Values |> Seq.exists (fun s -> s.Kind = SlotKind.Buffer))
             "No room for a copy of the texture"
         slot.Uploaded
 
-    let attach id generation (request: byte[]) =
-        check (id <> 0u && generation <> 0u && not (slots.ContainsKey id)) "Resource ID is zero or in use, or generation is zero"
-        match generations.TryGetValue id with
-        | true, last -> check (generation > last) "Generation did not increase"
-        | _ -> check (generations.Count < MaxIds) "Too many resource IDs"
+    let openContext context id generation request =
+        check (context > lastContext) "Context ID did not increase"
+        check (id = 0u && generation = 0u) "OPEN names a resource"
+        requireEmpty request
+        check (guests.Count < MaxContexts) "Too many contexts"
+        guests.Add(context, (Seq.head guests.Values).CreatePeer())
+        lastContext <- context
+        Array.empty<byte>
+
+    /// Not for the last context, whose CLOSE ends the epoch.
+    let closeContext context id generation request =
+        check (id = 0u && generation = 0u) "CLOSE names a resource"
+        requireEmpty request
+        guests[context].Dispose()
+        device.WaitIdle()
+        for entry in Seq.toArray slots do
+            if entry.Value.Contexts.Contains context then drop context entry.Key entry.Value
+        guests.Remove context |> ignore
+        Array.empty<byte>
+
+    let attach context id generation (request: byte[]) =
+        let guest = guests[context]
+        check (id <> 0u && not (slots.ContainsKey id)) "Resource ID is zero or in use"
+        check (generation > lastGeneration) "Generation did not increase"
         let size = request.Length - HeaderBytes - DescriptorBytes
         check (size >= 0) "Truncated descriptor"
         let d = Array.init 10 (fun i -> word request (HeaderBytes + 4 * i))
         let bytes = Virgl.resourceBytes (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9])
         check (slots.Count < MaxLive && bytes <= MaxLiveBytes - liveBytes) "Resource limit exceeded"
         check (size = 0 || (uint64 size = bytes && bytes <= MaxTransferBytes)) "Contents have the wrong length"
-        let isBuffer = (d[0] = 0u)
+        // VIRGL_BIND_RENDER_TARGET is 2.
+        let kind =
+            if d[0] = 0u then SlotKind.Buffer
+            elif isDepthStencilFormat d[1] then SlotKind.DepthStencil
+            elif (d[2] &&& 2u) <> 0u then SlotKind.RenderTarget
+            else SlotKind.Texture
+        if kind = SlotKind.DepthStencil then
+            check lane.Profile.Stencil "Depth/stencil resources are not supported"
+            check (size = 0) "Depth/stencil resources cannot have initial contents"
         let width, height = d[3], d[4]
         guest.CreateResource(id, d[0], d[1], d[2], width, height, d[5], d[6], d[7], d[8], d[9]) |> accept
         if size > 0 then
             let data = Array.sub request (HeaderBytes + DescriptorBytes) size
-            let stride = if isBuffer then width else width * 4u
+            let stride = if kind = SlotKind.Buffer then width else width * 4u
             match guest.TransferWrite(id, 0u, 0u, 0u, 0u, width, height, 1u, stride, 0u, data) with
             | Ok() -> ()
             | Error reason ->
@@ -193,69 +269,81 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
                 device.WaitIdle()
                 reject reason
         device.WaitIdle()
-        // VIRGL_BIND_RENDER_TARGET is 2. A buffer's bind flags never include it.
         let slot: Slot =
-            { Generation = generation; IsBuffer = isBuffer; IsRenderTarget = ((d[2] &&& 2u) <> 0u)
+            { Generation = generation; Contexts = HashSet [ context ]; Kind = kind
               Width = width; Height = height; Bytes = bytes; Uploaded = (size > 0); Lease = 0u }
         slots.Add(id, slot)
-        generations[id] <- generation
+        lastGeneration <- generation
         liveBytes <- liveBytes + bytes
         Array.empty<byte>
 
-    let write id generation (request: byte[]) =
-        let slot = find id generation
+    let import context id generation request =
+        let slot = lookup id generation
+        requireEmpty request
+        requireShareable slot
+        check (not (slot.Contexts.Contains context)) "Resource is already attached to the context"
+        // Import only validates and links a granted reference; it queues no device work.
+        guests[context].ImportResource(guests[Seq.head slot.Contexts], id) |> accept
+        slot.Contexts.Add context |> ignore
+        Array.empty<byte>
+
+    let write context id generation (request: byte[]) =
+        let slot = find context id generation
+        requireShareable slot
         let size = request.Length - HeaderBytes - BoxBytes
         check (size >= 0) "Truncated box"
         let x, y = word request HeaderBytes, word request (HeaderBytes + 4)
         let width, height = word request (HeaderBytes + 8), word request (HeaderBytes + 12)
         // Also keeps the sizes below from wrapping.
         check (width <= slot.Width && height <= slot.Height) "Transfer exceeds the resource"
-        let stride = if slot.IsBuffer then width else width * 4u
+        let stride = if slot.Kind = SlotKind.Buffer then width else width * 4u
         check (uint64 size = uint64 stride * uint64 height && uint64 size <= MaxTransferBytes) "Contents have the wrong length"
         let data = Array.sub request (HeaderBytes + BoxBytes) size
-        guest.TransferWrite(id, 0u, x, y, 0u, width, height, 1u, stride, 0u, data) |> accept
+        guests[context].TransferWrite(id, 0u, x, y, 0u, width, height, 1u, stride, 0u, data) |> accept
         slot.Uploaded <- true
         device.WaitIdle()
         releaseLease slot
         Array.empty<byte>
 
-    let submit id generation (request: byte[]) =
+    let submit context id generation (request: byte[]) =
         let size = request.Length - HeaderBytes
         check (id = 0u && generation = 0u) "Submission names a resource"
         check (size % 4 = 0 && size <= MaxStreamBytes) "Misaligned or oversized command stream"
-        let targets = guest.SubmitTracked(Array.init (size / 4) (fun i -> word request (HeaderBytes + 4 * i))) |> accept
+        let words = Array.init (size / 4) (fun i -> word request (HeaderBytes + 4 * i))
+        let targets = guests[context].SubmitTracked words |> accept
         device.WaitIdle()
         targets
         |> Array.collect (fun target ->
             let slot = slots[target]
+            // The stream has already run, so it is too late to refuse it.
+            if slot.Kind = SlotKind.DepthStencil then raise (LaneFault "Depth/stencil resource reported as a target")
             slot.Uploaded <- false
             releaseLease slot
             [| target; slot.Generation |])
         |> ofWords
 
-    let read id generation request =
-        let slot = find id generation
+    let read context id generation request =
+        let guest = guests[context]
+        let slot = find context id generation
         requireEmpty request
-        check (not slot.IsBuffer && slot.Bytes <= MaxTransferBytes) "Resource is a buffer or too large to read"
+        requireShareable slot
+        check (slot.Kind <> SlotKind.Buffer && slot.Bytes <= MaxTransferBytes) "Resource is a buffer or too large to read"
         let pixels = (if needsCopy slot then guest.ReadbackCopy id else guest.Readback id) |> accept
         device.WaitIdle()
         pixels
 
-    let detach id generation request =
-        let slot = find id generation
+    let detach context id generation request =
+        let slot = find context id generation
         requireEmpty request
-        guest.DestroyResource id |> accept
+        guests[context].DestroyResource id |> accept
         device.WaitIdle()
-        // The slot stays until its lease is gone, so that Retire finds it if this fails.
-        releaseLease slot
-        slots.Remove id |> ignore
-        liveBytes <- liveBytes - slot.Bytes
+        drop context id slot
         Array.empty<byte>
 
-    let present id generation request =
-        let slot = find id generation
+    let present context id generation request =
+        let slot = find context id generation
         requireEmpty request
-        check slot.IsRenderTarget "Only render targets can be presented"
+        check (slot.Kind = SlotKind.RenderTarget) "Only render targets can be presented"
         if slot.Lease = 0u then
             // Own the lease at once, so that it is released even if what follows fails.
             let present texture =
@@ -264,7 +352,7 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
                     slot.Lease <- uint32 lease
                 | Ok _ -> raise (LaneFault "Present did not return a valid image lease")
                 | Error reason -> raise (LaneFault reason)
-            guest.WithImage(id, needsCopy slot, present) |> accept
+            guests[context].WithImage(id, needsCopy slot, present) |> accept
             device.WaitIdle()
         ofWords [| slot.Lease; slot.Width; slot.Height |]
 
@@ -275,9 +363,30 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
             false
         with :? InvalidOperationException -> true
 
+    /// Dispose all of the contexts, whatever fails. False if the client had failed.
+    let rec disposeAll (contexts: Virgl.Context list) : bool =
+        match contexts with
+        | [] -> true
+        | guest :: rest ->
+            let mutable others = false
+            let mutable released = false
+            try
+                try
+                    guest.Dispose()
+                    released <- true
+                with :? InvalidOperationException when faulted () -> ()
+            finally
+                others <- disposeAll rest
+            released && others
+
     member _.Id = id
-    member _.Context = context
     member _.Faulted = faulted ()
+    /// The open contexts, or those that were open when the epoch ended.
+    member _.Contexts: Set<uint32> = set guests.Keys
+
+    /// Whether the request is for an open context, or opens one that was never open.
+    member _.Admits(op: uint32, context: uint32) : bool =
+        guests.ContainsKey context || (op = 1u && context > lastContext)
 
     /// Consume the sequence and start the deadline, if it is the next one.
     member _.Accept(sequence: uint32) : bool =
@@ -287,17 +396,21 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
             started <- Stopwatch.GetTimestamp()
         expected
 
-    member _.Run(op: uint32, resource: uint32, generation: uint32, request: byte[]) : byte[] =
+    /// Run an admitted request, other than a valid CLOSE of the last context.
+    member _.Run(op: uint32, context: uint32, resource: uint32, generation: uint32, request: byte[]) : byte[] =
         match op with
-        | 2u -> attach resource generation request
-        | 3u -> write resource generation request
-        | 4u -> submit resource generation request
-        | 5u -> read resource generation request
-        | 6u -> detach resource generation request
-        | 8u -> present resource generation request
+        | 1u -> openContext context resource generation request
+        | 2u -> attach context resource generation request
+        | 3u -> write context resource generation request
+        | 4u -> submit context resource generation request
+        | 5u -> read context resource generation request
+        | 6u -> detach context resource generation request
+        | 7u -> closeContext context resource generation request
+        | 8u -> present context resource generation request
+        | 9u -> import context resource generation request
         | _ -> reject "Invalid operation"
 
-    /// Dispose the context and the presenter, release every lease and close the lane, in that
+    /// Dispose the contexts and the presenter, release every lease and close the lane, in that
     /// order and whatever fails. False if the lane failed. Other exceptions propagate.
     member _.Retire() : bool =
         started <- Stopwatch.GetTimestamp()
@@ -306,10 +419,7 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
         let mutable unleased = true
         try
             try
-                try
-                    guest.Dispose()
-                    released <- true
-                with :? InvalidOperationException when faulted () -> ()
+                released <- disposeAll (List.ofSeq guests.Values)
             finally
                 // All that this can raise is a failure to idle.
                 try
@@ -327,8 +437,8 @@ type private Epoch(id: uint32, context: uint32, lane: Lane) =
 
 // --- worker -----------------------------------------------------------------
 
-/// Translates the requests of one guest context at a time. openLane takes an epoch and a
-/// context. Callers must not use a worker concurrently.
+/// Translates the requests of one private VM, whose contexts can share resources. openLane
+/// takes an epoch and its first context. Callers must not use a worker concurrently.
 ///
 /// If the lane fails, its epoch ends and every later request for it gets status 2. Any other
 /// unexpected exception also ends the epoch, but propagates.
@@ -337,13 +447,14 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
     let mutable live: Epoch voption = ValueNone
     // The newest epoch, which cannot be opened again, and whether it ended by failing.
     let mutable lastEpoch = 0u
-    let mutable lastContext = 0u
     let mutable failed = false
+    /// The contexts that get status 2 if the newest epoch failed.
+    let mutable lastContexts = Set.empty<uint32>
     let mutable disposed = false
 
     let openEpoch epoch context : uint32 =
         lastEpoch <- epoch
-        lastContext <- context
+        lastContexts <- Set.singleton context
         failed <- true // Unless all of this succeeds.
         match openLane epoch context with
         | Error _ -> Terminal
@@ -364,19 +475,20 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
     let retire (epoch: Epoch) closing =
         live <- ValueNone
         failed <- true
+        lastContexts <- epoch.Contexts
         let clean = epoch.Retire()
         failed <- not (closing && clean)
 
-    let run (epoch: Epoch) op (request: byte[]) : byte[] =
+    let run (epoch: Epoch) op context (request: byte[]) : byte[] =
         let resource, generation = word request 20, word request 24
-        if op = 7u && resource = 0u && generation = 0u && request.Length = HeaderBytes then
+        if op = 7u && resource = 0u && generation = 0u && request.Length = HeaderBytes && epoch.Contexts.Count = 1 then
             retire epoch true
             reply request (if failed then Terminal else Success) Array.empty
         else
             try
-                // Without a sequence left for CLOSE, the epoch could never end.
+                // Without a sequence left for the last CLOSE, the epoch could never end.
                 if word request 12 = UInt32.MaxValue then raise (LaneFault "Sequence exhausted")
-                reply request Success (epoch.Run(op, resource, generation, request))
+                reply request Success (epoch.Run(op, context, resource, generation, request))
             with
             // The client also reports some of its failures as rejected shaders or pipelines.
             | Rejected _ when not epoch.Faulted -> reply request Invalid Array.empty
@@ -400,10 +512,11 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
             let op, epoch, sequence, context = word request 4, word request 8, word request 12, word request 16
             match live with
             | ValueSome current ->
-                if epoch = current.Id && context = current.Context && current.Accept sequence then run current op request
+                if epoch = current.Id && current.Admits(op, context) && current.Accept sequence then
+                    run current op context request
                 else answer Invalid
             | ValueNone ->
-                if failed && epoch = lastEpoch && context = lastContext then answer Terminal
+                if failed && epoch = lastEpoch && lastContexts.Contains context then answer Terminal
                 elif op = 1u && epoch > lastEpoch && context <> 0u && sequence = 1u
                      && word request 20 = 0u && word request 24 = 0u && request.Length = HeaderBytes then
                     answer (openEpoch epoch context)

@@ -1,4 +1,5 @@
-// Image-mode Gpu1Transport residency, eviction and copies, observed at the Gpu/1 boundary.
+// Image-mode Gpu1Transport residency, eviction and copies, and the clears required
+// outside image mode, observed at the Gpu/1 boundary.
 // Requires Rbt.Gpu.Core (Debug). No driver, renderer or VM required.
 // dotnet fsi --exec tests/VirglGpu1.fsx
 #r "../src/Core/bin/Debug/net10.0/Rbt.Gpu.Core.dll"
@@ -60,11 +61,18 @@ let packets commands =
     | Ok packets -> packets
     | Error e -> raise (TestFailed e)
 
+/// Descriptors per submission, without and with geometry leases.
+let legacyLimit, scopedLimit = 16, 24
+/// All but persistent textures: leased buffers count as well.
+let transientCount call =
+    call.Descriptors |> Array.filter (fun d -> d.[1] = Pipe.Buffer || int d.[7] >= 0) |> Array.length
+
 /// Checks one submission against the native limits, and that its commands use
 /// exactly the resources it describes and only copy between valid regions.
-let checkNative (call: Call) =
+let checkNative descriptorLimit (call: Call) =
     let pages = call.Uploads |> Array.sumBy (fun upload -> (int64 upload.Length + 4095L) / 4096L)
-    check "native limits" (call.Descriptors.Length <= 16 && call.Commands.Length <= 16376 && pages <= 16384L)
+    check "native limits" (call.Descriptors.Length <= descriptorLimit && call.Commands.Length <= 16376 && pages <= 16384L)
+    check "native limit of transient descriptors" (transientCount call <= 16)
     let ids = call.Descriptors |> Array.map (fun d -> d.[0])
     check "resource IDs are positive" (ids |> Array.forall (fun id -> int id > 0))
     same "distinct resource IDs" ids.Length (Array.distinct ids).Length
@@ -137,7 +145,7 @@ type Host(geometryLeases: bool) =
                 same "upload offset" offset (int d.[7])
                 offset <- offset + size
         let call = { Descriptors = descriptors; Commands = Array.copy commands; Uploads = Array.map Array.copy uploads; Index = index }
-        checkNative call
+        checkNative (if geometryLeases then scopedLimit else legacyLimit) call
         calls.Add call
         if duringSubmit.Count > 0 then
             let action = duringSubmit.Dequeue()
@@ -242,15 +250,16 @@ let warm label id (calls: Call[]) =
     same (label + " uploaded bytes") 0 (calls.[0].Uploads |> Array.sumBy Array.length)
     keyOf id calls.[0]
 /// The call copies exactly these pixels into these regions, each from its own
-/// scratch texture, before it samples or draws anything. Returns the keys.
-let copied label (fills: (uint32 * (uint32 * uint32 * uint32 * uint32) * byte[]) list) call =
+/// scratch texture, before it samples or draws anything. All else it uploads is
+/// `others` bytes. Returns the keys.
+let copiedBeside others label (fills: (uint32 * (uint32 * uint32 * uint32 * uint32) * byte[]) list) call =
     let isCopy (p: DecodedCommand) = p.Cmd = ContextCmd.ResourceCopyRegion
     let all = packets call.Commands
     let copies = all |> List.takeWhile (fun p -> p.Cmd <> ContextCmd.SetSamplerViews && p.Cmd <> ContextCmd.DrawVbo) |> List.filter isCopy
     same (label + " copies") fills.Length (all |> List.filter isCopy |> List.length)
     same (label + " copies before first use") fills.Length copies.Length
     same (label + " image") -1 call.Index
-    same (label + " uploaded bytes") (fills |> List.sumBy (fun (_, _, pixels) -> pixels.Length)) (call.Uploads |> Array.sumBy Array.length)
+    same (label + " uploaded bytes") (others + (fills |> List.sumBy (fun (_, _, pixels) -> pixels.Length))) (call.Uploads |> Array.sumBy Array.length)
     let sources = copies |> List.map (fun p -> call.Commands.[p.Offset + 6])
     same (label + " scratch textures") fills.Length (List.distinct sources).Length
     [ for id, (x, y, w, h), pixels in fills do
@@ -264,6 +273,8 @@ let copied label (fills: (uint32 * (uint32 * uint32 * uint32 * uint32) * byte[])
             same (label + " scratch size") (w, h) (d.[4], d.[5])
             same (label + " pixels") pixels upload
             yield keyOf id call ]
+/// As above, with no other uploads.
+let copied label fills call = copiedBeside 0 label fills call
 /// One draw that first makes all of these copies itself. Returns the keys.
 let fused label fills (calls: Call[]) =
     same (label + " submissions") 1 calls.Length
@@ -659,6 +670,74 @@ test "Exact color copies stay on the GPU and only publish the destination" (fun 
         h.RejectsEarly(label, words)
     for id in [ 1u; 6u ] do h.Export id |> ignore)
 
+test "Outside image mode, stencil draws need their own clear in the same call" (fun _ ->
+    let calls = List<Call>()
+    let submit = Gpu1Submit(fun words commands uploads index _ ->
+        let call = { Descriptors = Array.chunkBySize 9 words; Commands = Array.copy commands
+                     Uploads = Array.map Array.copy uploads; Index = index }
+        checkNative legacyLimit call
+        calls.Add call)
+    let transport = Gpu1Transport(submit) :> IVirglTransport
+    let run (steps: (VirglCommandBuffer -> unit) list) =
+        transport.Submit3d(stream (fun cb -> for step in steps do step cb)) |> ignore
+
+    // Color 1, D24S8 2 and 3, and depth-only 4.
+    for id, format, bind in [ 1u, rgba, target
+                              2u, Pipe.FmtS8UintZ24Unorm, Pipe.BindDepthStencil
+                              3u, Pipe.FmtS8UintZ24Unorm, Pipe.BindDepthStencil
+                              4u, Pipe.FmtZ32Float, Pipe.BindDepthStencil ] do
+        transport.CreateResource(id, { Target = Pipe.Texture2D; Format = format; Bind = bind; Width = 2u; Height = 2u
+                                       Depth = 1u; ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u })
+        run [ fun cb -> cb.CreateSurface(surface id, id, format, 0u, 0u, 0u) ]
+    // Compare always, keep, all bits readable and writable.
+    let face = 1u ||| (7u <<< 1) ||| (0xFFu <<< 13) ||| (0xFFu <<< 21)
+    let plain, front, back, frontAgain = 3001u, 3002u, 3003u, 3004u
+    for handle, frontWord, backWord in [ plain, 0u, 0u; front, face, 0u; back, 0u, face; frontAgain, face, 0u ] do
+        run [ fun cb ->
+                cb.Cmd0(ContextCmd.CreateObject, ObjectType.Dsa, 5)
+                // Depth test and write, compare less.
+                cb.EmitRange [| handle; 7u; frontWord; backWord; 0u |] ]
+    same "submissions for creation" 0 calls.Count
+
+    let attach id (cb: VirglCommandBuffer) =
+        cb.SetFramebufferState((if id = 0u then 0u else surface id), [| surface 1u |])
+    let state handle (cb: VirglCommandBuffer) = cb.BindObject(ObjectType.Dsa, handle)
+    let clear buffers (cb: VirglCommandBuffer) = cb.Clear(buffers, 0.0f, 0.0f, 0.0f, 0.0f, 1.0, 0u)
+    let draw (cb: VirglCommandBuffer) = cb.DrawVbo(0u, 3u, Pipe.PrimTriangles, false, 1u, 0, 0u, 0u, 2u)
+    let depth, stencil = Pipe.ClearDepth, Pipe.ClearStencil
+    let both = depth ||| stencil
+    let accepted label steps =
+        run steps
+        same (label + " submissions") 1 calls.Count
+        check (label + " draws") (isDraw calls.[0])
+        calls.Clear()
+    let rejected label (reason: string) steps =
+        let message = try run steps; "" with TestFailed _ -> reraise () | e -> e.Message
+        check (sprintf "%s: expected a rejection for its %s, got '%s'" label reason message) (message.Contains reason)
+        same (label + " submissions") 0 calls.Count
+
+    for name, handle in [ "front", front; "back", back ] do
+        rejected (name + " with only depth cleared") "stencil clear" [ attach 2u; clear depth; state handle; draw ]
+        rejected (name + " with only stencil cleared") "depth clear" [ attach 2u; clear stencil; state handle; draw ]
+        accepted (name + " with one clear") [ attach 2u; clear both; state handle; draw ]
+        accepted (name + " with separate clears") [ attach 2u; state handle; clear stencil; clear depth; draw; draw ]
+        // The clears of the previous call don't count.
+        rejected (name + " loading both") "depth clear" [ attach 2u; state handle; draw ]
+        rejected (name + " loading stencil") "stencil clear" [ attach 2u; clear depth; state handle; draw ]
+    rejected "clear after the draw" "stencil clear" [ attach 2u; clear depth; state front; draw; clear stencil ]
+    rejected "clear of another attachment" "stencil clear" [ attach 3u; clear both; attach 2u; clear depth; state front; draw ]
+    accepted "clears of two attachments" [ attach 2u; clear both; attach 3u; clear both; attach 2u; state front; draw ]
+    rejected "depth-only attachment" "D24S8" [ attach 4u; clear both; state front; draw ]
+    rejected "no attachment" "D24S8" [ attach 0u; clear both; state front; draw ]
+
+    accepted "stencil disabled" [ attach 2u; clear depth; state plain; draw ]
+    accepted "stencil disabled without stencil bits" [ attach 4u; clear depth; state plain; draw ]
+    accepted "rebound to disabled" [ attach 2u; clear depth; state front; state plain; draw ]
+    accepted "unbound" [ attach 2u; clear depth; state front; state 0u; draw ]
+    // The transport emits identical states only once.
+    rejected "rebound to an identical state" "stencil clear"
+        [ attach 2u; clear depth; state front; state plain; state frontAgain; draw ])
+
 // --- Geometry leases. Host checks descriptors, packing, key reuse and that all are released. ---
 
 let geometry name body =
@@ -825,6 +904,285 @@ geometry "The ninth lease evicts the least recently used that the draw does not 
         for id in 2u .. 10u do
             if id <> 6u then leased "other eight" id Array.empty calls |> ignore
     same "evictions with all needed" evicted h.Released)
+
+// --- Descriptor limits: 16 in total or, with geometry leases, 24 of which 16 can be transient. ---
+
+/// Draws to attachment 1 with textures in both stages. Buffers are as for bufferWords.
+let stageWords vertexTextures fragmentTextures vertices uniform index =
+    let views ids = ids |> List.map view |> Array.ofList
+    stream (fun cb ->
+        cb.SetFramebufferState(0u, [| surface 1u |])
+        if not (List.isEmpty vertices) then cb.SetVertexBuffers [| for id in vertices -> (16u, 0u, id) |]
+        if uniform <> 0u then cb.SetUniformBuffer(Pipe.ShaderVertex, 1u, 0u, 16u, uniform)
+        if index <> 0u then cb.SetIndexBuffer(Some(index, 2u, 0u))
+        cb.SetSamplerViews(Pipe.ShaderVertex, 0u, views vertexTextures)
+        cb.SetSamplerViews(Pipe.ShaderFragment, 0u, views fragmentTextures)
+        cb.DrawVbo(0u, 3u, Pipe.PrimTriangles, (index <> 0u), 1u, 0, 0u, 0u, 2u))
+let vertexStage, fragmentStage = [ 2u .. 9u ], [ 10u .. 17u ]
+let bothStages = vertexStage @ fragmentStage
+
+/// The initial contents of 2x2 textures, and of buffers of 64 bytes.
+let texels (id: uint32) = bytes 2 2 (int id)
+let contents (id: uint32) = bytes 4 4 (int id)
+let wholeTexture id = id, (0u, 0u, 2u, 2u), texels id
+let loadTextures (h: Host) ids =
+    for id in ids do
+        h.Create(id, 2u, 2u, rgba, sampled)
+        h.Upload(id, 0u, 0u, 2u, 2u, 8u, texels id)
+/// Buffers that are not marked as geometry.
+let loadBuffers (h: Host) bind ids =
+    for id in ids do
+        h.CreateBuffer(id, 64u, bind)
+        h.UploadBuffer(id, 0u, contents id)
+/// Writes one texel of each texture. Returns the copies that this requires.
+let touchTextures (h: Host) seed ids =
+    [ for id in ids do
+        let texel = bytes 1 1 (seed + int id)
+        h.Upload(id, 1u, 1u, 1u, 1u, 4u, texel)
+        yield id, (1u, 1u, 1u, 1u), texel ]
+let submitted (h: Host) words =
+    h.Submit words
+    h.Take()
+
+let shape label total transients call =
+    same (label + " total and transient descriptors") (total, transients) (call.Descriptors.Length, transientCount call)
+let copyDestinations call =
+    [ for p in packets call.Commands do
+        if p.Cmd = ContextCmd.ResourceCopyRegion then yield call.Commands.[p.Offset + 1] ]
+/// Submissions of which only the last draws, uploading `others` bytes besides its scratch
+/// textures. Together they make each of these copies once. Returns the keys by ID.
+let pieces label others fills (calls: Call[]) =
+    same (label + " position of draws") [ calls.Length - 1 ] [ for i in 0 .. calls.Length - 1 do if isDraw calls.[i] then yield i ]
+    let keys =
+        [ for call in calls do
+            let destinations = copyDestinations call
+            let own = fills |> List.filter (fun (id, _, _) -> List.contains id destinations)
+            let ownKeys = copiedBeside (if isDraw call then others else 0) label own call
+            yield! List.map2 (fun (id, _, _) (key: int) -> id, key) own ownKeys ]
+    same (label + " filled textures") (fills |> List.map (fun (id, _, _) -> id) |> List.sort) (keys |> List.map fst |> List.sort)
+    Map.ofList keys
+/// One draw that copies nothing and uploads `others` bytes. Returns the textures' keys by ID.
+let resident label others ids (calls: Call[]) =
+    same (label + " submissions") 1 calls.Length
+    pieces label others [] calls |> ignore
+    Map.ofList [ for id in ids -> id, keyOf id calls.[0] ]
+
+let legacyTransports: (string * ((uint32[] -> uint32[] -> byte[][] -> int -> int) -> Gpu1Transport)) list =
+    let standalone submit = Gpu1Submit(fun words commands uploads index _ -> submit words commands uploads index |> ignore)
+    let image submit = Gpu1SubmitImage(fun words commands uploads index -> submit words commands uploads index)
+    let read = Gpu1Submit(fun _ _ _ _ _ -> raise (TestFailed "unexpected readback"))
+    let release = Gpu1ReleaseTexture(fun _ -> 0)
+    [ "Standalone", (fun submit -> Gpu1Transport(standalone submit))
+      "Image", (fun submit -> Gpu1Transport(image submit, release))
+      "Readable image", (fun submit -> Gpu1Transport(image submit, read, release))
+      "Image without leases", (fun submit -> Gpu1Transport(image submit, read, release, false)) ]
+for name, create in legacyTransports do
+    test (name + " transport stops at 16 descriptors") (fun _ ->
+        let calls = List<Call>()
+        let transport =
+            create (fun words commands uploads index ->
+                let call = { Descriptors = Array.chunkBySize 9 words; Commands = Array.copy commands
+                             Uploads = Array.map Array.copy uploads; Index = index }
+                checkNative legacyLimit call
+                calls.Add call
+                if index >= 0 then 1 else 0) :> IVirglTransport
+        let resource id kind format bind width height =
+            transport.CreateResource(id, { Target = kind; Format = format; Bind = bind; Width = width; Height = height
+                                           Depth = 1u; ArraySize = 1u; LastLevel = 0u; NrSamples = 0u; Flags = 0u })
+        resource 1u Pipe.Texture2D rgba target 2u 2u
+        transport.Submit3d(stream (fun cb -> cb.CreateSurface(surface 1u, 1u, rgba, 0u, 0u, 0u))) |> ignore
+        for id in 20u .. 35u do
+            resource id Pipe.Buffer Pipe.FmtR8Unorm Pipe.BindVertexBuffer 64u 1u
+            transport.UploadResource(id, 0u, 0u, 0u, 0u, 64u, 1u, 1u, 64u, contents id)
+        rejects "17 descriptors" (fun () -> transport.Submit3d(bufferWords [ 20u .. 35u ] 0u 0u) |> ignore)
+        same "submissions of 17 descriptors" 0 calls.Count
+        transport.Submit3d(bufferWords [ 20u .. 34u ] 0u 0u) |> ignore
+        same "submissions of 16 descriptors" 1 calls.Count
+        same "descriptors" 16 calls.[0].Descriptors.Length
+        for id in 1u :: [ 20u .. 35u ] do transport.DestroyResource id)
+
+test "Cached images without leases stop at 16 descriptors" (fun h ->
+    h.Create(1u, 2u, 2u, rgba, target)
+    loadTextures h bothStages
+    h.Geometry(20u, contents 20u) // Has no effect without leases.
+    let seven, eight = [ 2u .. 8u ], [ 10u .. 17u ]
+    h.RejectsEarly("17 descriptors", stageWords seven eight [ 20u ] 0u 0u)
+    h.RejectsEarly("18 descriptors", stageWords vertexStage eight [ 20u ] 0u 0u)
+    let ids = seven @ eight.Tail
+    let words = stageWords seven eight.Tail [ 20u ] 0u 0u
+    let cold = submitted h words
+    let keys = pieces "cold" 64 (List.map wholeTexture ids) cold
+    shape "cold draw" 16 1 (Array.last cold)
+    same "warm keys" keys (resident "warm" 64 ids (submitted h words)))
+
+geometry "Eight textures per stage draw with a color target and a vertex buffer" (fun h ->
+    loadTextures h bothStages
+    h.Geometry(20u, contents 20u)
+    let words = stageWords vertexStage fragmentStage [ 20u ] 0u 0u
+    let cold = submitted h words
+    let keys = pieces "cold" 64 (List.map wholeTexture bothStages) cold
+    same "distinct keys" 16 (keys |> Map.toList |> List.map snd |> List.distinct |> List.length)
+    shape "cold draw" 24 7 (Array.last cold) // Six scratch textures fit.
+    let lease = leased "cold" 20u (contents 20u) [| Array.last cold |]
+    let warmCalls = submitted h words
+    same "warm keys" keys (resident "warm" 0 bothStages warmCalls)
+    shape "warm" 18 1 warmCalls.[0]
+    let bound = [
+        for p in packets warmCalls.[0].Commands do
+            if p.Cmd = ContextCmd.SetSamplerViews then
+                yield List.ofArray warmCalls.[0].Commands.[p.Offset + 1 .. p.Offset + p.PayloadLen] ]
+    same "views by stage" [ Pipe.ShaderVertex :: 0u :: List.map view vertexStage
+                            Pipe.ShaderFragment :: 0u :: List.map view fragmentStage ] bound
+
+    // The seventh copy has to go first. It succeeds, but then the draw with the others fails.
+    let changed = [ 4u .. 10u ]
+    let fills = touchTextures h 100 changed
+    h.FailSubmit 0
+    h.FailSubmit -5
+    rejects "failed draw" (fun () -> h.Submit words)
+    let failed = h.Take()
+    same "failed draw submissions" 2 failed.Length
+    same "failed draw keys" (keys |> Map.filter (fun id _ -> List.contains id changed)) (pieces "failed draw" 0 fills failed)
+    let current = copyDestinations failed.[0]
+    let remaining = fills |> List.filter (fun (id, _, _) -> not (List.contains id current))
+    let retry = submitted h words
+    same "retry submissions" 1 retry.Length
+    pieces "retry" 64 remaining retry |> ignore
+    shape "retry" 24 7 retry.[0]
+    check "lease is newer after the failure" (leased "retry" 20u (contents 20u) retry > lease)
+    same "keys after the retry" keys (resident "after the retry" 0 bothStages (submitted h words))
+    same "releases" [| uint32 lease |] h.Released)
+
+geometry "A submission has at most 24 descriptors" (fun h ->
+    loadTextures h bothStages
+    // Leased vertices and indices, then ordinary vertices and a uniform.
+    for id in [ 20u; 26u; 27u ] do h.Geometry(id, contents id)
+    loadBuffers h Pipe.BindVertexBuffer [ 21u .. 24u ]
+    loadBuffers h Pipe.BindConstantBuffer [ 25u ]
+    let words vertices = stageWords vertexStage fragmentStage vertices 25u 26u
+    let full = words [ 20u .. 24u ]
+    let cold = submitted h full
+    let keys = pieces "cold" (7 * 64) (List.map wholeTexture bothStages) cold
+    shape "cold draw" 24 7 (Array.last cold)
+    let warmCalls = submitted h full
+    same "warm keys" keys (resident "warm" (5 * 64) bothStages warmCalls)
+    let leases = [ for id in [ 20u; 26u ] -> leased "warm lease" id Array.empty warmCalls ]
+
+    // A scratch texture would be the 25th.
+    let fills = touchTextures h 100 [ 2u ]
+    h.FailSubmit -5
+    rejects "failed copy" (fun () -> h.Submit full)
+    let failed = h.Take()
+    same "failed copy submissions" 1 failed.Length
+    same "failed copy key" [ keys.[2u] ] (copied "failed copy" fills failed.[0])
+    let retry = submitted h full
+    same "retry submissions" 2 retry.Length
+    same "retry key" keys.[2u] (pieces "retry" (5 * 64) fills retry).[2u]
+    shape "retry" 24 7 retry.[1]
+
+    // With one buffer less it is the 24th.
+    let fills = touchTextures h 120 [ 2u ]
+    let fewer = submitted h (words [ 20u .. 23u ])
+    same "submissions with 24 including scratch" 1 fewer.Length
+    same "key with 24 including scratch" keys.[2u] (pieces "24 including scratch" (4 * 64) fills fewer).[2u]
+    shape "24 including scratch" 24 7 fewer.[0]
+
+    let fills = touchTextures h 140 [ 3u ]
+    h.RejectsEarly("25 descriptors", words [ 20u; 21u; 22u; 23u; 24u; 27u ])
+    let after = submitted h full
+    same "key after the rejection" keys.[3u] (pieces "after the rejection" (5 * 64) fills after).[3u]
+    same "leases after the rejection" leases [ for id in [ 20u; 26u ] -> leased "kept lease" id Array.empty [| Array.last after |] ]
+    same "releases" 0 h.Released.Length)
+
+geometry "At most 16 descriptors are buffers or scratch textures" (fun h ->
+    let ids = [ 2u .. 5u ]
+    loadTextures h ids
+    for id in [ 20u; 21u; 36u ] do h.Geometry(id, contents id)
+    loadBuffers h Pipe.BindVertexBuffer [ 22u .. 35u ]
+    let words vertices = stageWords [ 2u; 3u ] [ 4u; 5u ] vertices 0u 0u
+    let fifteen, sixteen = words [ 20u .. 34u ], words [ 20u .. 35u ]
+    let cold = submitted h fifteen
+    let keys = pieces "cold" (15 * 64) (List.map wholeTexture ids) cold
+    shape "cold draw" 21 16 (Array.last cold) // One scratch texture, though three more would fit in 24.
+    let warmCalls = submitted h sixteen
+    same "warm keys" keys (resident "warm" (14 * 64) ids warmCalls)
+    shape "warm" 21 16 warmCalls.[0]
+    let leases = [ for id in [ 20u; 21u ] -> leased "warm lease" id Array.empty warmCalls ]
+
+    // Leased buffers count too, so a scratch texture would be the 17th.
+    let fills = touchTextures h 100 [ 2u ]
+    h.FailSubmit -5
+    rejects "failed copy" (fun () -> h.Submit sixteen)
+    let failed = h.Take()
+    same "failed copy submissions" 1 failed.Length
+    same "failed copy key" [ keys.[2u] ] (copied "failed copy" fills failed.[0])
+    let retry = submitted h sixteen
+    same "retry submissions" 2 retry.Length
+    same "retry key" keys.[2u] (pieces "retry" (14 * 64) fills retry).[2u]
+    shape "retry" 21 16 retry.[1]
+
+    h.RejectsEarly("17 buffers", words [ 20u .. 36u ])
+    let after = submitted h sixteen
+    same "keys after the rejection" keys (resident "after the rejection" (14 * 64) ids after)
+    same "leases after the rejection" leases [ for id in [ 20u; 21u ] -> leased "kept lease" id Array.empty after ]
+    same "releases after the rejection" 0 h.Released.Length
+
+    // With one buffer less the scratch texture is the 16th. The failure also costs both leases.
+    let fills = touchTextures h 120 [ 2u ]
+    h.FailSubmit -5
+    rejects "failed draw" (fun () -> h.Submit fifteen)
+    let failed = h.Take()
+    same "failed draw submissions" 1 failed.Length
+    pieces "failed draw" (13 * 64) fills failed |> ignore
+    let retry = submitted h fifteen
+    same "draw retry submissions" 1 retry.Length
+    same "draw retry key" keys.[2u] (pieces "draw retry" (15 * 64) fills retry).[2u]
+    shape "draw retry" 21 16 retry.[0]
+    same "released leases" (leases |> List.map uint32 |> List.sort) (h.Released |> List.ofArray |> List.sort))
+
+geometry "Sampled textures without a key count as transient" (fun h ->
+    render h 1u
+    for id in 101u .. 163u do
+        h.Create(id, 2u, 2u, rgba, target)
+        render h id
+    // All 64 slots now belong to attachments.
+    loadTextures h bothStages
+    loadBuffers h Pipe.BindVertexBuffer [ 20u ]
+    let bare = stageWords vertexStage fragmentStage [] 0u 0u
+    let full = stageWords vertexStage fragmentStage [ 20u ] 0u 0u
+    let drawBare label =
+        let calls = submitted h bare
+        for id in bothStages do transient label id (texels id) calls
+        shape label 17 16 calls.[0]
+    drawBare "16 transient"
+    h.RejectsEarly("17 transient", full)
+    drawBare "16 transient again"
+    same "releases with all slots pinned" 0 h.Released.Length
+
+    // One texture gets the free slot, which leaves 16 and no room for its scratch texture.
+    h.Destroy 101u
+    h.FailSubmit -5
+    rejects "failed copy" (fun () -> h.Submit full)
+    let failed = h.Take()
+    same "failed copy submissions" 1 failed.Length
+    let id = List.exactlyOne (copyDestinations failed.[0])
+    let key = copied "failed copy" [ wholeTexture id ] failed.[0]
+    let retry = submitted h full
+    same "retry submissions" 2 retry.Length
+    check "retry copies before drawing" (not (isDraw retry.[0]))
+    same "retry copy key" key (copied "retry" [ wholeTexture id ] retry.[0])
+    let checkDraw label call =
+        shape label 18 16 call
+        same (label + " copies") [] (copyDestinations call)
+        same (label + " key") key [ keyOf id call ]
+        same (label + " vertices") (contents 20u) (snd (find 20u call))
+        for other in bothStages do
+            if other <> id then transient label other (texels other) [| call |]
+    checkDraw "retry" retry.[1]
+    let again = submitted h full
+    same "warm submissions" 1 again.Length
+    checkDraw "warm" again.[0]
+    same "releases" 1 h.Released.Length)
 
 // Needs all 64 slots, so this also fails if any test above leaked one.
 geometry "Lanes share 64 leases, apart from textures, and never evict each other's" (fun last ->

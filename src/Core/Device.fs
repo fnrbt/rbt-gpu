@@ -135,6 +135,17 @@ type BlendOperation =
     | Min
     | Max
 
+[<RequireQualifiedAccess>]
+type StencilOperation =
+    | Keep
+    | Zero
+    | Replace
+    | IncrementClamp
+    | DecrementClamp
+    | Invert
+    | IncrementWrap
+    | DecrementWrap
+
 type FilterMode = Nearest | Linear
 
 type AddressMode = ClampToEdge | Repeat | MirrorRepeat
@@ -154,6 +165,22 @@ type BindingType =
     | StorageTexture
 
 // --- descriptors ------------------------------------------------------------
+
+// Optional stencil extension state (see IStencilDevice). Declared before the
+// other descriptors so their Compare / WriteMask fields keep inference priority.
+type StencilFaceState = {
+    Compare: CompareFunction
+    FailOp: StencilOperation
+    DepthFailOp: StencilOperation
+    PassOp: StencilOperation
+    ReadMask: byte
+    WriteMask: byte
+}
+
+type StencilState = {
+    Front: StencilFaceState
+    Back: StencilFaceState
+}
 
 type BufferDescriptor = {
     Size: uint64
@@ -374,3 +401,16 @@ type IGpuDevice =
     abstract Submit : GpuCommandBuffer array -> GpuFence
     abstract WaitFence : GpuFence * uint64 -> bool
     abstract WaitIdle : unit -> unit
+
+// --- optional stencil extension ---------------------------------------------
+// Backends opt in by implementing these alongside IGpuDevice / IGpuRenderPass.
+// Callers must type-test for support; there is no implicit fallback.
+
+/// Stencil pipelines are valid only with a Depth24PlusStencil8 attachment.
+type IStencilDevice =
+    abstract CreateStencilRenderPipeline : RenderPipelineDescriptor * StencilState -> Result<GpuRenderPipeline, string>
+
+/// References are front then back, both initially 0 in each pass.
+/// The scalar IGpuRenderPass.SetStencilReference sets both.
+type IStencilRenderPass =
+    abstract SetStencilReferences : byte * byte -> unit

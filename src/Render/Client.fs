@@ -48,6 +48,9 @@ let private NoRead = -1
 // command's fixed part and every descriptor array element fits in one Unit.
 [<Literal>]
 let private Unit = 64L
+/// Exact encoded size of a StencilState: two faces of six bytes.
+[<Literal>]
+let private StencilStateBytes = 12L
 let private byteBudget = int64 MaxCommandBytes - 256L // leaves room for the header
 
 // The codec's own field limits, checked here because a codec error is terminal.
@@ -282,6 +285,46 @@ type private Client(transport: ITransport) =
         healthy ()
         try Ok (f ()) with :? InvalidOperationException as e -> Error e.Message
 
+    let createRenderPipeline (d: RenderPipelineDescriptor) (stencil: StencilState option) : Result<GpuRenderPipeline, string> =
+        result (fun () ->
+            let stencilCost =
+                match stencil, d.DepthStencil with
+                | Option.None, _ -> 0L
+                | Some _, Some depth when depth.Format = Depth24PlusStencil8 -> StencilStateBytes
+                | _ -> invalidOp "Stencil pipeline requires a Depth24PlusStencil8 depth-stencil state"
+            let mutable cost =
+                2L * Unit + stencilCost
+                + textCost d.Label + textCost d.VertexEntryPoint + textCost d.FragmentEntryPoint
+                + arrayCost d.BindGroupLayouts + arrayCost d.Targets + arrayCost d.VertexBuffers
+            for layout in d.VertexBuffers do cost <- cost + arrayCost layout.Attributes
+            checkCost cost
+            for layout in d.BindGroupLayouts do need Kind.BindGroupLayout layout.Id
+            need Kind.ShaderModule d.VertexShader.Id
+            match d.FragmentShader with
+            | Some shader -> need Kind.ShaderModule shader.Id
+            | Option.None -> ()
+            let vertexBuffers =
+                d.VertexBuffers |> Array.map (fun (layout: VertexBufferLayout) ->
+                    ({ layout with Attributes = Array.copy layout.Attributes }: VertexBufferLayout))
+            let snapshot : RenderPipelineDescriptor =
+                { BindGroupLayouts = Array.copy d.BindGroupLayouts
+                  VertexShader = d.VertexShader
+                  VertexEntryPoint = text d.VertexEntryPoint
+                  VertexBuffers = vertexBuffers
+                  FragmentShader = d.FragmentShader
+                  FragmentEntryPoint = text d.FragmentEntryPoint
+                  Targets = Array.copy d.Targets
+                  Primitive = d.Primitive
+                  DepthStencil = d.DepthStencil
+                  Label = text d.Label }
+            let id =
+                create Kind.RenderPipeline 0UL [||] cost (fun id ->
+                    let handle : GpuRenderPipeline = { Id = id }
+                    match stencil with
+                    | Some state -> Command.CreateStencilRenderPipeline(handle, snapshot, state)
+                    | Option.None -> Command.CreateRenderPipeline(handle, snapshot))
+            ({ Id = id }: GpuRenderPipeline))
+
     // --- recording ---
 
     let encoder () : IGpuCommandEncoder =
@@ -353,7 +396,11 @@ type private Client(transport: ITransport) =
                 member _.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance) =
                     inside pass
                     record Unit (Command.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance))
-                member _.End() = endPass pass Command.EndRenderPass }
+                member _.End() = endPass pass Command.EndRenderPass
+              interface IStencilRenderPass with
+                member _.SetStencilReferences(front, back) =
+                    inside pass
+                    record Unit (Command.SetStencilReferences(front, back)) }
 
         let computePass pass =
             { new IGpuComputePass with
@@ -538,36 +585,7 @@ type private Client(transport: ITransport) =
             ({ Id = id }: GpuBindGroup)
         member _.DestroyBindGroup g = destroy Kind.BindGroup g.Id (Command.DestroyBindGroup g)
 
-        member _.CreateRenderPipeline d =
-            result (fun () ->
-                let mutable cost =
-                    2L * Unit + textCost d.Label + textCost d.VertexEntryPoint + textCost d.FragmentEntryPoint
-                    + arrayCost d.BindGroupLayouts + arrayCost d.Targets + arrayCost d.VertexBuffers
-                for layout in d.VertexBuffers do cost <- cost + arrayCost layout.Attributes
-                checkCost cost
-                for layout in d.BindGroupLayouts do need Kind.BindGroupLayout layout.Id
-                need Kind.ShaderModule d.VertexShader.Id
-                match d.FragmentShader with
-                | Some shader -> need Kind.ShaderModule shader.Id
-                | Option.None -> ()
-                let vertexBuffers =
-                    d.VertexBuffers |> Array.map (fun (layout: VertexBufferLayout) ->
-                        ({ layout with Attributes = Array.copy layout.Attributes }: VertexBufferLayout))
-                let snapshot : RenderPipelineDescriptor =
-                    { BindGroupLayouts = Array.copy d.BindGroupLayouts
-                      VertexShader = d.VertexShader
-                      VertexEntryPoint = text d.VertexEntryPoint
-                      VertexBuffers = vertexBuffers
-                      FragmentShader = d.FragmentShader
-                      FragmentEntryPoint = text d.FragmentEntryPoint
-                      Targets = Array.copy d.Targets
-                      Primitive = d.Primitive
-                      DepthStencil = d.DepthStencil
-                      Label = text d.Label }
-                let id =
-                    create Kind.RenderPipeline 0UL [||] cost (fun id ->
-                        Command.CreateRenderPipeline(({ Id = id }: GpuRenderPipeline), snapshot))
-                ({ Id = id }: GpuRenderPipeline))
+        member _.CreateRenderPipeline d = createRenderPipeline d Option.None
         member _.DestroyRenderPipeline p = destroy Kind.RenderPipeline p.Id (Command.DestroyRenderPipeline p)
 
         member _.CreateComputePipeline d =
@@ -647,6 +665,11 @@ type private Client(transport: ITransport) =
                     live.Clear()
                     recordings.Clear()
                     inFlight.Clear()
+
+    // The provider alone knows whether its device supports stencil. It fails the
+    // batch if not, which is terminal here like any other provider failure.
+    interface IStencilDevice with
+        member _.CreateStencilRenderPipeline(d, state) = createRenderPipeline d (Some state)
 
 /// Create a recording device over transport. The caller keeps ownership of the transport.
 let create (transport: ITransport) : IGpuDevice =

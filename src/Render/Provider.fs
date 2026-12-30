@@ -32,6 +32,9 @@ let private CommandBytes = 256UL
 /// Host memory charged per object or binding referenced by a recording.
 [<Literal>]
 let private ReferenceBytes = 64UL
+/// Host memory charged for the two-face state of a stencil pipeline.
+[<Literal>]
+let private StencilStateBytes = 160UL
 [<Literal>]
 let private MaxTextureExtent = 16384u
 [<Literal>]
@@ -686,8 +689,24 @@ type Connection
             let real: GpuShaderModule = unwrap (device.CreateShaderModule desc)
             real.Id)
 
-    let createRenderPipeline (h: GpuRenderPipeline) (d: RenderPipelineDescriptor) =
+    /// The backend's stencil extension. Planning calls this, so a device without it
+    /// rejects the batch before any backend work runs.
+    let stencilDevice () : IStencilDevice =
+        match box device with
+        | :? IStencilDevice as extension -> extension
+        | _ -> invalidOp "Device does not support stencil"
+
+    let createRenderPipeline (h: GpuRenderPipeline) (d: RenderPipelineDescriptor) (stencil: StencilState option) =
         checkRenderPipeline d
+        let stencilBytes, build =
+            match stencil with
+            | Some state ->
+                match d.DepthStencil with
+                | Some depth when depth.Format = Depth24PlusStencil8 -> ()
+                | _ -> invalidOp "Stencil pipeline requires a Depth24PlusStencil8 depth-stencil state"
+                let extension = stencilDevice ()
+                StencilStateBytes, (fun (desc: RenderPipelineDescriptor) -> extension.CreateStencilRenderPipeline(desc, state))
+            | Option.None -> 0UL, (fun (desc: RenderPipelineDescriptor) -> device.CreateRenderPipeline desc)
         let groupLayouts = findLayouts d.BindGroupLayouts
         let shader (s: GpuShaderModule) (stage: Gpu.Ir.Stage) =
             let entry = find shaders s.Id
@@ -703,14 +722,16 @@ type Connection
               DepthFormat = d.DepthStencil |> Option.map (fun (s: DepthStencilState) -> s.Format)
               Invocations = 0UL }
         charge CompileWork
-        let cost = metadata (d.Label + d.VertexEntryPoint + d.FragmentEntryPoint) (nodes.Length + MaxVertexAttributes)
+        let cost =
+            metadata (d.Label + d.VertexEntryPoint + d.FragmentEntryPoint) (nodes.Length + MaxVertexAttributes)
+            + stencilBytes
         create renderPipelines h.Id cost nodes (renderPipelineOf >> device.DestroyRenderPipeline) info (fun () ->
             let desc: RenderPipelineDescriptor =
                 { d with
                     BindGroupLayouts = Array.map layoutOf layoutNodes
                     VertexShader = shaderOf vertex
                     FragmentShader = Option.map shaderOf fragment }
-            let real: GpuRenderPipeline = unwrap (device.CreateRenderPipeline desc)
+            let real: GpuRenderPipeline = unwrap (build desc)
             real.Id)
 
     let createComputePipeline (h: GpuComputePipeline) (d: ComputePipelineDescriptor) =
@@ -826,7 +847,8 @@ type Connection
         | Command.DestroyBindGroupLayout h -> destroy layouts h.Id
         | Command.CreateBindGroup(h, d) -> createGroup h d
         | Command.DestroyBindGroup h -> destroy groups h.Id
-        | Command.CreateRenderPipeline(h, d) -> createRenderPipeline h d
+        | Command.CreateRenderPipeline(h, d) -> createRenderPipeline h d Option.None
+        | Command.CreateStencilRenderPipeline(h, d, stencil) -> createRenderPipeline h d (Some stencil)
         | Command.DestroyRenderPipeline h -> destroy renderPipelines h.Id
         | Command.CreateComputePipeline(h, d) -> createComputePipeline h d
         | Command.DestroyComputePipeline h -> destroy computePipelines h.Id
@@ -971,6 +993,16 @@ type Connection
             insidePass false |> ignore
             record 0UL
             emit (fun () -> renderPass.SetStencilReference value)
+        | Command.SetStencilReferences(front, back) ->
+            let p = insidePass false
+            require (p.Depth = Some Depth24PlusStencil8) "Stencil references require a Depth24PlusStencil8 attachment"
+            stencilDevice () |> ignore
+            record 0UL
+            // The backend pass exists only during execution, so it is tested there.
+            emit (fun () ->
+                match box renderPass with
+                | :? IStencilRenderPass as extension -> extension.SetStencilReferences(front, back)
+                | _ -> invalidOp "Render pass does not support separate stencil references")
         | Command.Draw(count, instances, first, firstInstance) ->
             draw false count instances first firstInstance (fun () ->
                 renderPass.Draw(count, instances, first, firstInstance))

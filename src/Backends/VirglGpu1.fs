@@ -53,8 +53,18 @@ module private Pal =
                                   int64 shm, uint64 uploadOffset, uint32 uploadLength, int readbackIndex, uint64 readbackOffset, uint32 readbackLength)
     [<DllImport("rbt_pal")>]
     extern int rbt_pal_gpu_release_texture(uint64 cap, uint32 key)
+    [<DllImport("rbt_pal")>]
+    extern int rbt_pal_gpu_caps(uint64 cap, [<Out>] uint32[] caps)
 
     let release cap key = rbt_pal_gpu_release_texture(cap, key)
+
+    /// rbt_pal_gpu_caps_t: ready, max_resources, max_submit_bytes, width and height.
+    let caps cap =
+        if cap = 0UL then invalidArg "cap" "Gpu/1 capability required"
+        let words = Array.zeroCreate<uint32> 5
+        let status = rbt_pal_gpu_caps(cap, words)
+        if status <> 0 then invalidOp ("Gpu/1 capability query failed (" + string status + ")")
+        words
 
     /// Returns the native status, which the caller must check. With index >= 0,
     /// a nonempty readback yields 0 and pixels, an empty one an image ticket.
@@ -96,8 +106,22 @@ let private maxTextureBytes = 64u * 1024u * 1024u
 let private maxBufferBytes = 4 * 1024 * 1024
 let private maxUploadBytes = 64L * 1024L * 1024L
 let private maxDescriptors = 16
+// With geometry leases, a submission can have more descriptors if the driver allows.
+// The additional ones must be persistent textures: at most 16 can be anything else,
+// which includes every buffer, leased or not, and every scratch texture.
+let private maxScopedDescriptors = 24
+let private maxTransientDescriptors = 16
 let private maxStreamWords = 16376
 let private pageAlign (size: int) = (int64 size + 4095L) &&& ~~~4095L
+
+/// The descriptors per submission that the driver behind a scoped capability accepts,
+/// up to the most this transport uses. Throws if it lacks what every submission may need.
+let private negotiateDescriptors cap =
+    let caps = Pal.caps cap
+    if caps.[0] = 0u then invalidOp "Gpu/1 device is not ready"
+    if caps.[1] < uint32 maxDescriptors || caps.[2] < uint32 (4 * maxStreamWords) then
+        invalidOp "Gpu/1 device limits are too low"
+    int (min caps.[1] (uint32 maxScopedDescriptors))
 
 /// Depth attachments are GPU-only: never uploaded, downloaded or exported.
 let private isDepth format = format = Pipe.FmtZ32Float || format = Pipe.FmtS8UintZ24Unorm
@@ -283,9 +307,10 @@ let private containsRegion (d: VirglResourceDesc) x y width height =
     x <= d.Width && width <= d.Width - x && y <= d.Height && height <= d.Height - y
 
 /// A capability-backed VirGL device transport for RBT-OS Gpu/1. Color is
-/// preserved across calls. Depth must be cleared on first use in each call:
-/// the native protocol does not permit exporting depth or multiple targets.
-/// Stencil is not preserved across calls either.
+/// preserved across calls. Outside image mode, depth and stencil are not: each call
+/// must clear an attachment's depth before drawing with it, and also its stencil
+/// before a draw with stencil enabled. Such draws need a D24S8 attachment. The native
+/// protocol does not permit exporting depth or multiple targets.
 ///
 /// In image mode rendering never reads attachments back. A texture's first use as an
 /// attachment moves it to persistent GPU storage. From then on color, depth and
@@ -312,7 +337,9 @@ let private containsRegion (d: VirglResourceDesc) x y width height =
 /// With geometry leases, buffers marked as geometry keep their CPU contents and are also
 /// held on the GPU until the next write. If the budget runs out, this transport's least
 /// recently used leases are released, or else the buffer is uploaded for a single call.
-type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: bool, submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int, release: uint32 -> int) =
+/// They also raise the limit of 16 resources per submission to as many as 24, of which
+/// at most 16 can be buffers or textures without persistent storage.
+type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: bool, submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int, release: uint32 -> int, descriptorLimit: int) =
     let resources = Dictionary<uint32, Resource>()
     let objects = Dictionary<uint32, uint32[]>()
     let mutable fence = 0UL
@@ -638,7 +665,16 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         // Resources of the bound color attachments: one, or in image mode up to two.
         let mutable colors = Array.empty<uint32>
         let mutable depth = 0u
-        let cleared = HashSet<uint32>()
+        // Outside image mode only: by depth attachment, the Pipe.ClearDepth and
+        // Pipe.ClearStencil flags of its clears so far, and the emitted
+        // depth-stencil states that enable stencil on either side.
+        let cleared = Dictionary<uint32, uint32>()
+        let stencilStates = HashSet<uint32>()
+        let mutable stencilEnabled = false
+        let clearedFlags id =
+            match cleared.TryGetValue id with
+            | true, flags -> flags
+            | _ -> 0u
         // Textures used so far, and those whose first use was a color clear or a
         // copy over all of it, which makes their earlier contents irrelevant.
         let touched = HashSet<uint32>()
@@ -688,6 +724,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 else
                     states.Add packet
                     bind handle
+                    if not imageMode && int (packet.[0] >>> 8) &&& 255 = ObjectType.Dsa &&
+                       (packet.[3] ||| packet.[4]) &&& 1u <> 0u then
+                        stencilStates.Add handle |> ignore
                     handle
         /// Image mode only: an exact copy between regions of level 0 of two textures.
         let copyRegion dst dstX dstY src srcX srcY width height =
@@ -716,6 +755,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 objects.Remove(at 1) |> ignore
             elif p.Cmd = ContextCmd.BindObject then
                 let handle = bindState (at 1)
+                // Handle 0 unbinds, and is never in the set.
+                if p.ObjType = ObjectType.Dsa then stencilEnabled <- stencilStates.Contains handle
                 stream.Add(at 0)
                 stream.Add handle
             elif imageMode && p.Cmd = ContextCmd.Blit then
@@ -757,15 +798,22 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                                     unsupported.Add "Gpu/1 image mode requires render attachment usage"
                 | c when c = ContextCmd.Clear ->
                     if imageMode && colors.Length = 0 then unsupported.Add "Gpu/1 clear lacks a color target"
-                    if at 1 &&& Pipe.ClearDepth <> 0u then cleared.Add depth |> ignore
+                    if not imageMode && depth <> 0u then
+                        cleared.[depth] <- clearedFlags depth ||| (at 1 &&& (Pipe.ClearDepth ||| Pipe.ClearStencil))
                     for i in 0 .. colors.Length - 1 do
                         if at 1 &&& (Pipe.ClearColor0 <<< i) <> 0u then
                             written.Add colors.[i] |> ignore
                             if touched.Add colors.[i] then discarded.Add colors.[i] |> ignore
                 | c when c = ContextCmd.DrawVbo ->
                     if imageMode && colors.Length = 0 then unsupported.Add "Gpu/1 draw lacks a color target"
-                    if not imageMode && depth <> 0u && not (cleared.Contains depth) then
+                    if not imageMode && depth <> 0u && clearedFlags depth &&& Pipe.ClearDepth = 0u then
                         invalidOp "Gpu/1 requires a depth clear before drawing"
+                    if stencilEnabled then
+                        match resources.TryGetValue depth with
+                        | true, r when r.Desc.Format = Pipe.FmtS8UintZ24Unorm ->
+                            if clearedFlags depth &&& Pipe.ClearStencil = 0u then
+                                unsupported.Add "Gpu/1 requires a stencil clear before drawing with stencil enabled"
+                        | _ -> unsupported.Add "Gpu/1 requires a D24S8 attachment to draw with stencil enabled"
                     for id in colors do
                         touched.Add id |> ignore
                         written.Add id |> ignore
@@ -803,8 +851,13 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         if stream.Count > 0 then
             // In image mode, a submission that only copies has no color attachments.
             if (if imageMode then attachments.Count = 0 else colors.Length = 0) ||
-               ids.Count > maxDescriptors || emitted.Count > 128 || (not imageMode && stream.Count > maxStreamWords) then
+               ids.Count > descriptorLimit || emitted.Count > 128 || (not imageMode && stream.Count > maxStreamWords) then
                 invalidOp "Gpu/1 submission exceeds native limits or lacks a color target"
+            // Buffers are always transient. Textures may still get persistent storage below.
+            let mutable buffers = 0
+            for id in ids do
+                if resources.[id].Desc.Target = Pipe.Buffer then buffers <- buffers + 1
+            if buffers > maxTransientDescriptors then invalidOp "Gpu/1 submission exceeds 16 transient resources"
             // The only color target outside image mode, and no resource at all in it.
             let target = if imageMode then 0u else colors.[0]
             // Check every size before allocating or uploading anything for this
@@ -836,6 +889,12 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                            else r.Data
                        { Id = id; Resource = r; Persistent = persistent; Upload = upload } |]
             if imageMode then
+                // Sampled textures that got no key are transient too. Buffers are not
+                // leased yet, but would count even if they were.
+                let mutable transients = 0
+                for b in bindings do
+                    if not b.Persistent || b.Resource.Desc.Target = Pipe.Buffer then transients <- transients + 1
+                if transients > maxTransientDescriptors then invalidOp "Gpu/1 submission exceeds 16 transient resources"
                 // Attachments may have evicted cached textures that this samples,
                 // which then need a full upload after all.
                 let mutable uploadBytes = bindings |> Array.sumBy (fun b -> pageAlign b.Upload.Length)
@@ -854,7 +913,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                             let width, height = right - left, bottom - top
                             let size = pageAlign (int (width * height * 4u))
                             if not (attachments.Contains b.Id) &&
-                               bindings.Length + staged.Length < maxDescriptors &&
+                               bindings.Length + staged.Length < descriptorLimit &&
+                               transients + staged.Length < maxTransientDescriptors &&
                                stream.Count + copies.Length + copyWordCount <= maxStreamWords &&
                                uploadBytes + size <= maxUploadBytes then
                                 while ids.Contains stagingId do stagingId <- stagingId - 1u
@@ -899,31 +959,39 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
     new(submit: Gpu1Submit) =
         Gpu1Transport(false, false, false, (fun descriptors commands uploads index readback ->
             submit.Invoke(descriptors, commands, uploads, index, readback)
-            0), (fun _ -> 0))
+            0), (fun _ -> 0), maxDescriptors)
 
     /// Image mode over an injected submission and release; see ExportImage.
     /// Rendered textures cannot be downloaded.
     new(submit: Gpu1SubmitImage, release: Gpu1ReleaseTexture) =
         Gpu1Transport(true, false, false, (fun descriptors commands uploads index _ ->
-            submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key))
+            submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key), maxDescriptors)
 
     /// As above, but downloads of rendered textures go through `read`.
     new(submit: Gpu1SubmitImage, read: Gpu1Submit, release: Gpu1ReleaseTexture) =
         Gpu1Transport(submit, read, release, false)
 
-    /// As above. `geometryLeases = true` requires callbacks that implement those.
+    /// As above. `geometryLeases = true` requires callbacks that implement those, and
+    /// that accept 24 descriptors of which at most 16 are not persistent textures.
     new(submit: Gpu1SubmitImage, read: Gpu1Submit, release: Gpu1ReleaseTexture, geometryLeases: bool) =
         Gpu1Transport(true, true, geometryLeases, (fun descriptors commands uploads index (readback: byte[]) ->
             if readback.Length > 0 then
                 read.Invoke(descriptors, commands, uploads, index, readback)
                 0
-            else submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key))
+            else submit.Invoke(descriptors, commands, uploads, index)), (fun key -> release.Invoke key), (if geometryLeases then maxScopedDescriptors else maxDescriptors))
 
     /// `imageMode = true` reads rendered textures back only when they are
-    /// downloaded, and leases geometry; see ExportImage.
-    new(cap: uint64, imageMode: bool) = Gpu1Transport(imageMode, imageMode, imageMode, Pal.submit cap, Pal.release cap)
+    /// downloaded, and leases geometry; see ExportImage. It queries the device's
+    /// limits once, here, and throws if they are unavailable or too low.
+    new(cap: uint64, imageMode: bool) =
+        Gpu1Transport(imageMode, imageMode, imageMode, Pal.submit cap, Pal.release cap,
+                      (if imageMode then negotiateDescriptors cap else maxDescriptors))
 
     new(cap: uint64) = Gpu1Transport(cap, false)
+
+    /// The most descriptors of any kind that this session accepts per submission, as
+    /// fixed at construction, so that callers can check readiness without another caps query.
+    member _.NegotiatedDescriptors : int = descriptorLimit
 
     interface IVirglImageTransport with
         /// Copies the texture on the GPU into a new image retained by the driver.

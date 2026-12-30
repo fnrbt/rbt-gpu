@@ -100,6 +100,16 @@ module Pipe =
     let FuncGequal   = 6u
     let FuncAlways   = 7u
 
+    // PIPE_STENCIL_OP_*
+    let StencilKeep           = 0u
+    let StencilZero           = 1u
+    let StencilReplace        = 2u
+    let StencilIncrementClamp = 3u
+    let StencilDecrementClamp = 4u
+    let StencilIncrementWrap  = 5u
+    let StencilDecrementWrap  = 6u
+    let StencilInvert         = 7u
+
     // PIPE_FACE_*
     let FaceNone  = 0u
     let FaceFront = 1u
@@ -236,6 +246,17 @@ let compareToPipe (c: CompareFunction) : uint32 =
     | CompareFunction.GreaterEqual -> Pipe.FuncGequal
     | CompareFunction.Always       -> Pipe.FuncAlways
 
+let stencilOperationToPipe (op: StencilOperation) : uint32 =
+    match op with
+    | StencilOperation.Keep           -> Pipe.StencilKeep
+    | StencilOperation.Zero           -> Pipe.StencilZero
+    | StencilOperation.Replace        -> Pipe.StencilReplace
+    | StencilOperation.IncrementClamp -> Pipe.StencilIncrementClamp
+    | StencilOperation.DecrementClamp -> Pipe.StencilDecrementClamp
+    | StencilOperation.Invert         -> Pipe.StencilInvert
+    | StencilOperation.IncrementWrap  -> Pipe.StencilIncrementWrap
+    | StencilOperation.DecrementWrap  -> Pipe.StencilDecrementWrap
+
 let blendFactorToPipe (f: BlendFactor) : uint32 =
     match f with
     | BlendFactor.Zero             -> Pipe.BlendZero
@@ -292,6 +313,16 @@ let private packBytesToWords (data: byte[]) : uint32[] =
         words.[wi] <- words.[wi] ||| (uint32 data.[i] <<< shift)
         i <- i + 1
     words
+
+/// One enabled side of VIRGL_OBJECT_DSA (S1 is front, S2 is back).
+let private stencilFaceWord (face: StencilFaceState) : uint32 =
+    1u
+    ||| (compareToPipe face.Compare <<< 1)
+    ||| (stencilOperationToPipe face.FailOp <<< 4)
+    ||| (stencilOperationToPipe face.PassOp <<< 7)
+    ||| (stencilOperationToPipe face.DepthFailOp <<< 10)
+    ||| (uint32 face.ReadMask <<< 13)
+    ||| (uint32 face.WriteMask <<< 21)
 
 type VirglCommandBuffer() =
     let buf = List<uint32>()
@@ -357,8 +388,14 @@ type VirglCommandBuffer() =
         buf.Add 0u            // offset_scale
         buf.Add 0u            // offset_clamp
 
-    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_DSA (size = 5)
-    member this.CreateDsa(handle: uint32, depthEnable: bool, depthWrite: bool, depthFunc: CompareFunction) =
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_DSA (size = 5). With `stencil`, both
+    /// sides are enabled even if equal, as their references are set separately.
+    member this.CreateDsa(handle: uint32, depthEnable: bool, depthWrite: bool, depthFunc: CompareFunction,
+                          ?stencil: StencilState) =
+        let front, back =
+            match stencil with
+            | Option.None -> 0u, 0u
+            | Some s -> stencilFaceWord s.Front, stencilFaceWord s.Back
         let s0 =
             (if depthEnable then 1u else 0u)
             ||| (if depthWrite then 1u <<< 1 else 0u)
@@ -366,8 +403,8 @@ type VirglCommandBuffer() =
         this.Cmd0(ContextCmd.CreateObject, ObjectType.Dsa, 5)
         buf.Add handle
         buf.Add s0
-        buf.Add 0u // stencil front
-        buf.Add 0u // stencil back
+        buf.Add front
+        buf.Add back
         buf.Add 0u // alpha_ref
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SHADER (size = 5 + textWords, chunked if large)

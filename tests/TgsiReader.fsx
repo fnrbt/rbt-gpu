@@ -126,12 +126,12 @@ let baseText = withBody ["MOV TEMP[0], IN[0]";"MOV OUT[0], TEMP[0]"]
 let roundTrip kernel = IrBinary.encode kernel |> IrBinary.decode |> ok
 let load stage text = TgsiReader.read stage text |> ok |> roundTrip
 
-let internal execute kernel (inputs:(int*Vector4) list) =
-    let shader = Shader.compile kernel
+let internal executeWith (bindings:Bindings) shader (inputs:(int*Vector4) list) =
     let lane = Lane shader
     for slot,value in inputs do lane.Inputs[slot] <- value
-    run shader (Bindings()) Unchecked.defaultof<Slice> [|lane|]
+    run shader bindings Unchecked.defaultof<Slice> [|lane|]
     lane
+let internal execute kernel inputs = executeWith (Bindings()) (Shader.compile kernel) inputs
 let pixel text inputs = (execute (load Stage.Fragment text) inputs).Outputs[0]
 
 let rejectWith what read (text:string) =
@@ -171,6 +171,37 @@ let testVertexAndLink () =
     rejectLink "unmatched generic" vertex (load Stage.Fragment (edit "GENERIC[5]" "GENERIC[6]" varyingText))
     rejectLink "unmatched color" vertex (load Stage.Fragment (edit "COLOR[1]" "COLOR" varyingText))
     rejectLink "swapped stages" fragment vertex
+
+let testVertexInputWidths () =
+    // Every raw lane differs from its GL default, so reading an unfetched tail shows.
+    let a,b = Vector4(2f,-3f,1f,4f),Vector4(10f,20f,30f,0.5f)
+    let fetched width (v:Vector4) =
+        let lane i missing = if i < width then v[i] else missing
+        Vector4(v.X,lane 1 0f,lane 2 0f,lane 3 1f)
+    let widths first third = Array.init 16 (function 0 -> first | 3 -> third | i -> 99-i*20) // the rest is ignored
+    let typed n = if n = 1 then Scalar F32 else Vec(F32,n)
+    let rejectWidths what kernel widths = rejectWith what (fun _ -> TgsiReader.specializeVertexInputs kernel widths) ""
+    for flip in [false;true] do
+        let original = TgsiReader.readVertex flip vertexText |> ok
+        let draw what kernel first third =
+            let what = sprintf "%s flipY=%b widths %d,%d" what flip first third
+            let kernel = roundTrip kernel
+            equal (what + " types") [0,typed first;3,typed third] [for i in kernel.Inputs -> i.Index,i.Ty]
+            let lane,p,q = execute kernel [0,a;3,b],fetched first a,fetched third b
+            equal (what + " position") (Vector4(p.X,(if flip then -p.Y else p.Y),(p.Z+p.W)*0.5f,p.W)) lane.Position
+            equal (what + " varying") q lane.Outputs[5]
+            equal (what + " swizzle") (Vector4(q.W,q.Z,q.Y,q.X)) lane.Outputs[9]
+        for first,third in (3,2) :: List.allPairs [1..4] [1..4] do
+            let narrowed = TgsiReader.specializeVertexInputs original (widths first third) |> ok
+            draw "narrowed" narrowed first third
+            draw "original" original 4 4
+            if (first,third) <> (4,4) then
+                for again in [widths first third;widths 4 4] do rejectWidths "already narrowed" narrowed again
+        for bad in [null;[||];[|3|];[|3;4;4|]] do rejectWidths (sprintf "widths %A" bad) original bad
+        for bad in [Int32.MinValue;-1;0;5;Int32.MaxValue] do
+            rejectWidths (sprintf "width %d at 0" bad) original (widths bad 4)
+            rejectWidths (sprintf "width %d at 3" bad) original (widths 4 bad)
+    rejectWidths "fragment widths" (load Stage.Fragment varyingText) (Array.create 16 4)
 
 let testFragment () =
     equal "hex immediate" (Vector4(1f,0f,0f,1f)) (pixel constantText [])
@@ -364,19 +395,24 @@ let internal boundTexture slot =
           MaxAnisotropy=1f; Compare=None }
     Resource.Texture(image,Some sampler)
 
-/// RGBA8 colors of a 2x2 quad, with only the given slots bound.
-let sampleQuad text slots location (input:int -> Vector4) =
-    let shader = Shader.compile (load Stage.Fragment text)
+let internal boundTextures slots =
     let bindings = Bindings()
     for slot in slots do bindings.Add(struct(0,slot),boundTexture slot)
+    bindings
+let toBytes (color:Vector4) = [|for c in 0..3 -> int (MathF.Round(color[c]*255f))|]
+
+/// RGBA8 colors of a 2x2 quad.
+let internal sampleQuadWith bindings kernel location (input:int -> Vector4) =
+    let shader = Shader.compile kernel
     let lanes = Array.init 4 (fun i ->
         let lane = Lane shader
         lane.Inputs[location] <- input i
         lane)
     run shader bindings Unchecked.defaultof<Slice> lanes
-    lanes |> Array.map (fun lane ->
-        let color = lane.Outputs[0]
-        [|for c in 0..3 -> int (MathF.Round(color[c]*255f))|])
+    lanes |> Array.map (fun lane -> toBytes lane.Outputs[0])
+/// The same, with only the given slots bound.
+let sampleQuad text slots location input =
+    sampleQuadWith (boundTextures slots) (load Stage.Fragment text) location input
 
 let testSampling () =
     let colors f = Array.init 4 (fun i -> f i |> Array.map int)
@@ -405,6 +441,132 @@ let testSampling () =
         equal (what + " token count") expected (counted required text |> ok |> IrBinary.encode)
         rejectWith (what + " one token short") (counted (required-1u)) text
 
+// Every output lane is 0.5*A + 0.25*B from two slots. TEMP[0] mirrors the input, and
+// the last immediate adds 1/8 of a byte, so no result is near a rounding tie.
+let eightSamplersText = "FRAG
+DCL IN[0], GENERIC[3], PERSPECTIVE
+DCL OUT[0], COLOR
+DCL SAMP[0..7]
+DCL SVIEW[3], 2D, FLOAT
+DCL SVIEW[7], 2D, FLOAT
+DCL SVIEW[0], 2D, FLOAT
+DCL SVIEW[6], 2D, FLOAT
+DCL SVIEW[2], 2D, FLOAT
+DCL SVIEW[5], 2D, FLOAT
+DCL SVIEW[1], 2D, FLOAT
+DCL SVIEW[4], 2D, FLOAT
+DCL TEMP[0..2], LOCAL
+IMM[0] FLT32 {1.0, 0.5, 0.25, 0.00049019608}
+  0: MAD TEMP[0], -IN[0], IMM[0].xxxx, IMM[0].xxxx
+  1: TEX TEMP[1].x, IN[0].ywww, SAMP[5], 2D
+  2: TEX TEMP[2].x, TEMP[0].yxxx, SAMP[2], 2D
+  3: TEX TEMP[2].y, TEMP[0].wxxx, SAMP[7], 2D
+  4: TEX TEMP[1].y, IN[0].xyyy, SAMP[0], 2D
+  5: TEX TEMP[1].z, IN[0].zxxx, SAMP[3], 2D
+  6: TEX TEMP[1].w, TEMP[0].zyyy, SAMP[6], 2D
+  7: TEX TEMP[2].w, IN[0].wzzz, SAMP[1], 2D
+  8: TEX TEMP[2].z, TEMP[0].xwww, SAMP[4], 2D
+  9: MUL TEMP[1], TEMP[1], IMM[0].yyyy
+ 10: MAD TEMP[1], TEMP[2], IMM[0].zzzz, TEMP[1]
+ 11: ADD OUT[0], TEMP[1], IMM[0].wwww
+ 12: END
+"
+
+let testEightSamplers () =
+    // Low/high choice of each input component in quad pixel i. The four patterns and
+    // their complements all differ, so no two slots follow the same texel sequence.
+    let bits i = [|i &&& 1;i >>> 1;min i 1;i/3|]
+    // By slot: mirrored, then the input components used as u and v.
+    let coordinates = [|0,0,1;0,3,2;1,1,0;0,2,0;1,0,3;0,1,3;1,2,1;1,3,0|]
+    // By output lane: the slots weighted 0.5 and 0.25.
+    let pairs = [|5,2;0,7;3,4;6,1|]
+    let expected samplerOf uvOf =
+        Array.init 4 (fun i ->
+            Array.init 4 (fun c ->
+                let read slot =
+                    let mirror,u,v = coordinates[uvOf slot]
+                    let b = bits i
+                    let color = texel (samplerOf slot) ((b[u] ^^^ mirror) + 2*(b[v] ^^^ mirror))
+                    int (color[c])
+                let half,quarter = pairs[c]
+                // Round (2A+B)/4 + 1/8 to the nearest integer.
+                (4*read half + 2*read quarter + 5)/8))
+    let coords lo hi i =
+        let v = bits i |> Array.map (fun bit -> if bit = 0 then lo else hi)
+        Vector4(v[0],v[1],v[2],v[3])
+    let sample lo hi text = sampleQuad text [0..7] 3 (coords lo hi)
+    let baseline = expected id id
+    for lo,hi in [0.25f,0.75f;-0.5f,1.5f] do
+        equal "eight samplers" baseline (sample lo hi eightSamplersText)
+
+    // Miswired shaders must follow the model to a different color.
+    let operands =
+        [|"IN[0].xyyy";"IN[0].wzzz";"TEMP[0].yxxx";"IN[0].zxxx"
+          "TEMP[0].xwww";"IN[0].ywww";"TEMP[0].zyyy";"TEMP[0].wxxx"|]
+    let tex uv sampler = sprintf ", %s, SAMP[%d], 2D" operands[uv] sampler
+    let rewire slot uv sampler = edit (tex slot slot) (tex uv sampler)
+    let differs what samplerOf uvOf text =
+        let colors = expected samplerOf uvOf
+        if colors = baseline then failwithf "%s is not observable" what
+        equal what colors (sample 0.25f 0.75f text)
+    for a in 0..7 do
+        if a > 0 then
+            differs (sprintf "slot %d replaced by 0" a) (fun s -> if s = a then 0 else s) id
+                (rewire a a 0 eightSamplersText)
+        for b in 0..7 do
+            if a <> b then
+                differs (sprintf "slot %d reusing UV %d" a b) id (fun s -> if s = a then b else s)
+                    (rewire a b a eightSamplersText)
+            if a < b then
+                differs (sprintf "slots %d and %d swapped" a b) (fun s -> if s = a then b elif s = b then a else s) id
+                    (eightSamplersText |> rewire a a b |> rewire b b a)
+
+    // Only sampled slots are bound: once each, ascending, whatever the declarations.
+    let bound text = [for t in (load Stage.Fragment text).Textures -> t.Binding]
+    equal "eight bindings" [0..7] (bound eightSamplersText)
+    let unusedSlot = edit "DCL SAMP[2]\n" "DCL SAMP[4]\nDCL SVIEW[4], 2D, FLOAT\nDCL SAMP[2]\n" mixedSamplingText
+    for text in [mixedSamplingText;unusedSlot] do equal "mixed bindings" [2;11;15] (bound text)
+
+    let samplers,lastView = "DCL SAMP[0..7]\n","DCL SVIEW[4], 2D, FLOAT\n"
+    let extended samp view =
+        eightSamplersText
+        |> edit samplers (samplers + sprintf "DCL SAMP[%s]\n" samp)
+        |> edit lastView (lastView + sprintf "DCL SVIEW[%s], 2D, FLOAT\n" view)
+    let control = extended "8..9" "8..9"
+    equal "adjacent range bindings" [0..7] (bound control)
+    equal "adjacent ranges" baseline (sample 0.25f 0.75f control)
+    reject "sampler range overlapping slot 7" (extended "7..9" "8..9")
+    reject "view range overlapping slot 7" (extended "8..9" "7..9")
+    reject "missing sampler 7" (edit "SAMP[0..7]" "SAMP[0..6]" eightSamplersText)
+    reject "missing view 7" (edit "DCL SVIEW[7], 2D, FLOAT\n" "" eightSamplersText)
+
+    // The same body as a vertex shader: slot n moves to binding 8+n, beside the fragment's.
+    let vertex =
+        eightSamplersText
+        |> edit "FRAG\nDCL IN[0], GENERIC[3], PERSPECTIVE\nDCL OUT[0], COLOR\n" "VERT\nDCL IN[0..1]\nDCL OUT[0], GENERIC[3]\nDCL OUT[1], POSITION\n"
+        |> edit " 12: END" " 12: MOV OUT[1], IN[1]\n 13: END"
+        |> load Stage.Vertex
+    let fragment = load Stage.Fragment eightSamplersText
+    TgsiReader.link vertex fragment |> ok
+    equal "vertex bindings" [8..15] [for t in vertex.Textures -> t.Binding]
+    equal "fragment bindings" [0..7] [for t in fragment.Textures -> t.Binding]
+    let shared,shader = boundTextures [0..15],Shader.compile vertex
+    let vertexColors = expected (fun slot -> 8+slot) id
+    for i in 0..3 do
+        let lane = executeWith shared shader [0,coords 0.25f 0.75f i;1,Vector4(2f,-3f,1f,4f)]
+        equal (sprintf "vertex samples %d" i) vertexColors[i] (toBytes lane.Outputs[3])
+        equal "sampling vertex position" (Vector4(2f,-3f,2.5f,4f)) lane.Position
+    equal "fragment samples beside vertex textures" baseline (sampleQuadWith shared fragment 3 (coords 0.25f 0.75f))
+
+    // Fragment slot 8 is valid alone, but shares binding 8 with vertex slot 0.
+    let overlapping =
+        eightSamplersText
+        |> edit samplers "DCL SAMP[1..8]\n"
+        |> edit "DCL SVIEW[0]" "DCL SVIEW[8]"
+        |> edit "SAMP[0], 2D" "SAMP[8], 2D"
+    equal "overlapping fragment bindings" [1..8] (bound overlapping)
+    equal "overlapping link rejected" true (Result.isError (TgsiReader.link vertex (load Stage.Fragment overlapping)))
+
 let testSamplingRejections () =
     let bad what before after = reject what (edit before after samplingText)
     let samp,view = "DCL SAMP[0]\n","DCL SVIEW[0], 2D, FLOAT\n"
@@ -419,10 +581,12 @@ let testSamplingRejections () =
         bad ("view target " + target) "SVIEW[0], 2D" ("SVIEW[0], " + target)
         bad ("instruction target " + target) ", SAMP[0], 2D" (", SAMP[0], " + target)
     for kind in ["";", UINT";", SINT";", UNORM"] do bad (sprintf "view type %A" kind) ", FLOAT" kind
-    rejectVertex "vertex sampling"
-        (vertexText
-         |> edit "DCL OUT[0], GENERIC[5]\n" ("DCL OUT[0], GENERIC[5]\n" + samp + view)
-         |> edit "MOV OUT[0], IN[3]" "TEX OUT[0], IN[3], SAMP[0], 2D")
+    let vertexSampling slot =
+        vertexText
+        |> edit "DCL OUT[0], GENERIC[5]\n" (sprintf "DCL OUT[0], GENERIC[5]\nDCL SAMP[%d]\nDCL SVIEW[%d], 2D, FLOAT\n" slot slot)
+        |> edit "MOV OUT[0], IN[3]" (sprintf "TEX OUT[0], IN[3], SAMP[%d], 2D" slot)
+    TgsiReader.read Stage.Vertex (vertexSampling 7) |> ok |> ignore
+    rejectVertex "vertex sampler slot 8" (vertexSampling 8)
 
     // Follow a complete sample, so that only the appended instruction is at fault.
     let append line = edit "  1: END" (sprintf "  1: %s\n  2: END" line) samplingText
@@ -484,7 +648,141 @@ let testPartialVaryings () =
     rejectVertex "partial position" (edit "OUT[0]" "OUT[0].xyz" windowVertexText)
     reject "partial fragment target" (edit "OUT[0]" "OUT[0].xyz" windowFragmentText)
 
+// Exact dump captured from Mesa's virpipe driver.
+let nativeUniformText = "FRAG
+PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1
+DCL OUT[0], COLOR
+DCL CONST[0]
+DCL TEMP[0..3]
+  0: MOV OUT[0], CONST[0]
+  1: END
+"
+
+let uniformText = "FRAG
+DCL IN[0], GENERIC[3], PERSPECTIVE
+DCL OUT[0], COLOR
+DCL CONST[0..3]
+  0: MOV OUT[0], CONST[2].wzyx
+  1: MOV OUT[0].x, CONST[1].yyyy
+  2: MAD OUT[0].w, IN[0].xxxx, -CONST[3].zzzz, CONST[1].wwww
+  3: END
+"
+
+let uniformVertexText = "VERT
+DCL IN[0]
+DCL OUT[0], POSITION
+DCL OUT[1], GENERIC[3]
+DCL CONST[0][0..2]
+  0: MAD OUT[0], IN[0], CONST[0][1], CONST[0][0]
+  1: MOV OUT[1], -CONST[0][2].wzyx
+  2: END
+"
+
+// Exact matrix shader from Mesa.
+let nativeMatrixText = "VERT
+DCL IN[0]
+DCL OUT[0], POSITION
+DCL CONST[0..3]
+DCL TEMP[0..5]
+DCL TEMP[6..9]
+  0: MUL TEMP[0], CONST[0], IN[0].xxxx
+  1: MUL TEMP[1], CONST[1], IN[0].yyyy
+  2: ADD TEMP[2], TEMP[1], TEMP[0]
+  3: MUL TEMP[3], CONST[2], IN[0].zzzz
+  4: ADD TEMP[4], TEMP[3], TEMP[2]
+  5: MUL TEMP[5], CONST[3], IN[0].wwww
+  6: ADD OUT[0], TEMP[5], TEMP[4]
+  7: END
+"
+
+let internal constants (rows:Vector4 list) : Slice =
+    let slice = { Bytes=Array.zeroCreate (16*rows.Length); Start=0; Size=16*rows.Length }
+    rows |> List.iteri (fun i row -> slice.Write(16*i,4,row))
+    slice
+
+let testUniforms () =
+    let layout stage tokens text =
+        let struct(kernel,bytes) = TgsiReader.readCountedWithLayout stage tokens text |> ok
+        struct(roundTrip kernel,bytes)
+    let rejectLayout what tokens text =
+        rejectWith what (TgsiReader.readCountedWithLayout Stage.Fragment tokens >> Result.map (fun struct(kernel,_) -> kernel)) text
+
+    // One compiled shader and one binding; only the buffer contents change.
+    let struct(native,nativeBytes) = layout Stage.Fragment 15u nativeUniformText
+    equal "native uniform bytes" 16 nativeBytes
+    rejectLayout "native uniform one token short" 14u nativeUniformText
+    let shader,buffer,bindings = Shader.compile native,constants [Vector4.Zero],Bindings()
+    bindings.Add(struct(0,16),Storage buffer)
+    for color in [Vector4(1f,0f,0f,1f);Vector4(0f,1f,0f,1f);Vector4(0.1f,0.625f,-0.3f,0.75f)] do
+        buffer.Write(0,4,color)
+        equal "native uniform color" color (executeWith bindings shader []).Outputs[0]
+
+    // The buffer holds exactly the reported bytes, so reading beyond them throws.
+    let rows = [Vector4(9f);Vector4(9f,0.25f,9f,10f);Vector4(7f,0.5f,-2f,6f);Vector4(9f,9f,3f,9f)]
+    let evaluate what tokens rows text =
+        let struct(kernel,bytes) = layout Stage.Fragment tokens text
+        equal (what + " bytes") (16*List.length rows) bytes
+        let bindings = Bindings()
+        bindings.Add(struct(0,16),Storage(constants rows))
+        equal what (Vector4(0.25f,-2f,0.5f,4f)) (executeWith bindings (Shader.compile kernel) [3,Vector4(2f,9f,9f,9f)]).Outputs[0]
+    for what,tokens,text in ["direct",23u,uniformText;"dimensioned",28u,edit "CONST[" "CONST[0][" uniformText] do
+        evaluate what tokens rows text
+        rejectLayout (what + " one token short") (tokens-1u) text
+    let declared = "DCL CONST[0..3]\n"
+    let declare lines = edit declared (lines + "\n") uniformText
+    evaluate "adjacent mixed declarations" 26u rows (declare "DCL CONST[0][2..3]\nDCL CONST[0..1]")
+    let full = declare "DCL CONST[0..255]"
+    evaluate "unread declaration" 23u rows full
+    let last = List.init 256 (fun i -> if i = 255 then rows[3] elif i < 3 then rows[i] else Vector4(9f))
+    evaluate "last constant" 23u last (edit "CONST[3]" "CONST[255]" full)
+    rejectLayout "read past the limit" 65536u (edit "CONST[3]" "CONST[256]" full)
+    for text in [constantText;edit "IMM[0] FLT32" "DCL CONST[0..255]\nIMM[0] FLT32" constantText] do
+        let struct(kernel,bytes) = layout Stage.Fragment 65536u text
+        equal "unused uniform bytes" 0 bytes
+        equal "unused uniforms" (Vector4(1f,0f,0f,1f)) (execute kernel []).Outputs[0]
+
+    let struct(matrix,matrixBytes) = layout Stage.Vertex 42u nativeMatrixText
+    equal "matrix bytes" 64 matrixBytes
+    let columns = Bindings()
+    columns.Add(struct(0,17),Storage(constants [Vector4(1f,2f,-1f,0.5f);Vector4(0.5f,-1f,2f,0.25f);Vector4(3f,0.25f,1f,2f);Vector4(-1f,4f,0.5f,2f)]))
+    // GL z is -6.75 and w is 7, so the IR z is 0.125.
+    equal "matrix position" (Vector4(8.5f,10.75f,0.125f,7f)) (executeWith columns (Shader.compile matrix) [0,Vector4(2f,-4f,3f,0.5f)]).Position
+
+    // Both stages share the bindings but read different buffers.
+    let struct(vertex,vertexBytes) = layout Stage.Vertex 65536u uniformVertexText
+    equal "vertex uniform bytes" 48 vertexBytes
+    let struct(fragment,_) = layout Stage.Fragment 65536u (withBody ["MAD OUT[0], IN[0], CONST[1].yyyy, -CONST[0].wzyx"] |> edit "GENERIC[5]" "GENERIC[3]" |> edit "DCL TEMP[0..1], LOCAL" "DCL CONST[0..1]")
+    TgsiReader.link vertex fragment |> ok
+    let both = Bindings()
+    both.Add(struct(0,17),Storage(constants [Vector4(1f,4f,-1f,0f);Vector4(2f,-1f,0.5f,1f);Vector4(0.25f,-2f,8f,1f)]))
+    both.Add(struct(0,16),Storage(constants [Vector4(4f,3f,2f,1f);Vector4(9f,0.5f,9f,9f)]))
+    let lane = executeWith both (Shader.compile vertex) [0,Vector4(2f,-3f,1f,4f)]
+    // GL z is -0.5 and w is 4, so the IR z is 1.75.
+    equal "uniform position" (Vector4(5f,7f,1.75f,4f)) lane.Position
+    equal "uniform varying" (Vector4(-1f,-8f,2f,-0.25f)) lane.Outputs[3]
+    equal "uniform linked color" (Vector4(-1.5f,-6f,-2f,-4.125f)) (executeWith both (Shader.compile fragment) [3,lane.Outputs[3]]).Outputs[0]
+
+    // 2^32 and above would alias valid registers if truncated.
+    for lines in ["DCL CONST[0..3]\nDCL CONST[3]";"DCL CONST[0..3]\nDCL CONST[0][3]";"DCL CONST[0][0..3]\nDCL CONST[2..4]"
+                  "DCL CONST[0..1]\nDCL CONST[3]";"DCL CONST[0..3].xyz";"DCL CONST[0][0..3].x";"DCL CONST[0..3], LOCAL"
+                  "DCL CONST[1][0..3]";"DCL CONST[4294967296][0..3]";"DCL CONST[0..0][0..3]";"DCL CONST[0][0][0..3]"
+                  "DCL CONST[0..256]";"DCL CONST[0][0..256]";"DCL CONST[0..4294967299]";"DCL CONST[3..0]";"DCL CONST[]"] do
+        rejectLayout lines 65536u (declare lines)
+    for operand in ["CONST[4]";"CONST[0][4]";"CONST[4294967298]";"CONST[0][4294967298]";"CONST[1][2]";"CONST[4294967296][2]"
+                    "CONST[ADDR[0].x]";"CONST[0][ADDR[0].x]";"CONST[ADDR[0].x+2]";"CONST[IN[0].x]"
+                    "CONST[0..2]";"CONST[-1]";"CONST[]";"CONST";"CONST[2"] do
+        rejectLayout operand 65536u (edit "CONST[2].wzyx" operand uniformText)
+    let append line = edit "  3: END" (sprintf "  3: %s\n  4: END" line) uniformText
+    layout Stage.Fragment 65536u (append "ADD OUT[0], CONST[0], CONST[1]") |> ignore
+    for line in ["MOV CONST[0], IN[0]";"MOV CONST[0][0], IN[0]";"MOV OUT[0][0], CONST[0]";"MOV -OUT[0], CONST[0]";"MOV OUT[0].xx, CONST[0]"
+                 // Constants are floats: integer operations must not become float ones.
+                 "UADD OUT[0], CONST[0], CONST[1]";"UMUL OUT[0], CONST[0], CONST[1]";"UMAD OUT[0], CONST[0], CONST[1], CONST[2]"
+                 "AND OUT[0], CONST[0], CONST[1]";"INEG OUT[0], CONST[0]";"I2F OUT[0], CONST[0]";"U2F OUT[0], CONST[0]";"F2I OUT[0], CONST[0]"] do
+        rejectLayout line 65536u (append line)
+
+testUniforms ()
 testVertexAndLink ()
+testVertexInputWidths ()
 testFragment ()
 testNative ()
 testTokenCounts ()
@@ -492,6 +790,7 @@ testStructure ()
 testDeclarations ()
 testInstructions ()
 testSampling ()
+testEightSamplers ()
 testSamplingRejections ()
 testPartialVaryings ()
 printfn "TGSI reader: vertex, link, fragment and rejection semantics passed"

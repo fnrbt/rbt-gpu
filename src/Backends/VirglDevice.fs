@@ -105,6 +105,7 @@ type private VRenderPipeline = {
     BlendHandle: uint32
     RasterHandle: uint32
     DsaHandle: uint32
+    UsesStencil: bool
     VeHandle: uint32
     VbLocations: (uint32 * uint64)[] // (slot, arrayStride)
 }
@@ -130,7 +131,7 @@ and private PassOp =
     | PSetViewport of float32 * float32 * float32 * float32 * float32 * float32
     | PSetScissor of uint32 * uint32 * uint32 * uint32
     | PSetBlendColor of Color4
-    | PSetStencilRef of uint32
+    | PSetStencilRef of front: byte * back: byte
     | PDraw of count: uint32 * inst: uint32 * firstV: uint32 * firstInst: uint32
     | PDrawIndexed of count: uint32 * inst: uint32 * firstIdx: uint32 * bias: int32 * firstInst: uint32
 
@@ -446,6 +447,85 @@ type VirglDevice(transport: IVirglTransport) =
                 | Some _ -> invalidOp ("Expected a VirGL uniform buffer" + where ())
                 | Option.None -> invalidOp ("Missing VirGL uniform buffer" + where ())
 
+    /// Everything is validated before any state changes. Stencil is enabled only if given.
+    let createRenderPipeline (desc: RenderPipelineDescriptor) (stencil: StencilState option) : Result<GpuRenderPipeline, string> =
+        match shaders.TryGetValue desc.VertexShader.Id with
+        | false, _ -> Error "missing vertex shader module"
+        | true, vs when vs.Tgsi.Stage <> Stage.Vertex -> Error "expected a vertex shader module"
+        | true, _ when desc.FragmentShader |> Option.exists (fun fm ->
+            not (shaders.ContainsKey fm.Id) || shaders.[fm.Id].Tgsi.Stage <> Stage.Fragment) ->
+            Error "missing or invalid fragment shader module"
+        | true, vs when vs.Tgsi.InputMap |> Map.exists (fun location _ ->
+            not (desc.VertexBuffers |> Array.exists (fun vb ->
+                vb.Attributes |> Array.exists (fun a -> a.ShaderLocation = uint32 location)))) ->
+            Error "missing VirGL vertex input"
+        // CreateBlend encodes one state for all targets.
+        | true, _ when desc.Targets |> Array.exists (fun t ->
+            t.WriteMask <> desc.Targets.[0].WriteMask || t.Blend <> desc.Targets.[0].Blend) ->
+            Error "VirGL color targets must share their blend state and write mask"
+        | true, _ when stencil.IsSome && desc.DepthStencil |> Option.forall (fun ds ->
+            ds.Format <> TextureFormat.Depth24PlusStencil8) ->
+            Error "VirGL stencil pipelines require a Depth24PlusStencil8 target"
+        | true, vs ->
+            let fsOpt = desc.FragmentShader |> Option.map (fun fm -> shaders.[fm.Id])
+            retainShader vs
+            Option.iter retainShader fsOpt
+            let id = allocId ()
+            let blendH = allocObj ()
+            let rasterH = allocObj ()
+            let dsaH = allocObj ()
+            let veH = allocObj ()
+
+            let writeMask, blendOpt =
+                if desc.Targets.Length > 0 then desc.Targets.[0].WriteMask, desc.Targets.[0].Blend
+                else ColorWriteMask.All, Option.None
+            pendingCmds.CreateBlend(blendH, writeMask, blendOpt)
+            pendingCmds.CreateRasterizer(
+                rasterH,
+                desc.Primitive.FrontFace = FrontFace.CCW,
+                desc.Primitive.CullMode,
+                true,
+                true)
+            match desc.DepthStencil with
+            | Some ds -> pendingCmds.CreateDsa(dsaH, true, ds.DepthWriteEnabled, ds.DepthCompare, ?stencil = stencil)
+            | Option.None -> pendingCmds.CreateDsa(dsaH, false, false, CompareFunction.Always)
+
+            let elements = Array.zeroCreate<uint32 * uint32 * uint32 * uint32> vs.Tgsi.InputMap.Count
+            let vbLocs = List<uint32 * uint64>()
+            desc.VertexBuffers |> Array.iteri (fun slotIdx vbl ->
+                let slot = uint32 slotIdx
+                let divisor = match vbl.StepMode with VertexStepMode.Instance -> 1u | VertexStepMode.Vertex -> 0u
+                vbLocs.Add(slot, vbl.ArrayStride)
+                for attr in vbl.Attributes do
+                    match vs.Tgsi.InputMap.TryFind(int attr.ShaderLocation) with
+                    | Some input -> elements.[input] <- uint32 attr.Offset, divisor, slot, vertexFormatToVirgl attr.Format
+                    | Option.None -> ())
+            pendingCmds.CreateVertexElements(veH, elements)
+
+            renderPipes.[id] <- {
+                Desc = desc; Vs = vs; Fs = fsOpt
+                BlendHandle = blendH; RasterHandle = rasterH; DsaHandle = dsaH; UsesStencil = stencil.IsSome; VeHandle = veH
+                VbLocations = vbLocs.ToArray()
+            }
+            Ok { Id = id }
+
+    /// Refuse a stencil pipeline in a pass without stencil storage. This runs while the
+    /// pass is encoded, so a bad pass cannot fail a submission that has other work in it.
+    let requireStencilBacking (pass: RenderPassDescriptor) (pipeline: GpuRenderPipeline) =
+        match renderPipes.TryGetValue pipeline.Id with
+        | true, rp when rp.UsesStencil ->
+            let isBacked (attachment: RenderPassDepthStencilAttachment) =
+                match views.TryGetValue attachment.View.Id with
+                | true, v ->
+                    v.Format = TextureFormat.Depth24PlusStencil8 &&
+                    (match textures.TryGetValue v.TexId with
+                     | true, t -> t.Desc.Format = TextureFormat.Depth24PlusStencil8
+                     | _ -> false)
+                | _ -> false
+            if not (Option.exists isBacked pass.DepthStencilAttachment) then
+                invalidOp "VirGL stencil pipelines require a Depth24PlusStencil8 attachment"
+        | _ -> ()
+
     let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOp list) =
         // Resolve color & depth surfaces and dimensions
         let mutable fbW = 1u
@@ -522,6 +602,12 @@ type VirglDevice(transport: IVirglTransport) =
         // Replay pass ops
         let mutable curPipe : VRenderPipeline option = Option.None
         let mutable indexBinding = ValueNone
+        // The context keeps references from earlier passes, so until this pass sets
+        // them, its first stencil draw must reset them to zero.
+        let mutable stencilRefsSet = false
+        let setStencilRefs (front: byte) (back: byte) =
+            stencilRefsSet <- true
+            cb.SetStencilRef(uint32 front, uint32 back)
         let boundVbs = Dictionary<uint32, uint64 * uint64>() // slot -> (bufId, offset)
         let boundBgs = Dictionary<uint32, VBindGroup>()
 #if RBT_GPU_QA
@@ -552,6 +638,7 @@ type VirglDevice(transport: IVirglTransport) =
                     cb.SetSamplerViews(shaderType, 0u, viewHandles)
                     cb.BindSamplerStates(shaderType, 0u, sampHandles)
 
+            if rp.UsesStencil && not stencilRefsSet then setStencilRefs 0uy 0uy
             bindStage rp.Vs Pipe.ShaderVertex
             match rp.Fs with
             | Some fs -> bindStage fs Pipe.ShaderFragment
@@ -603,8 +690,8 @@ type VirglDevice(transport: IVirglTransport) =
                 cb.SetScissorState(0u, x, y, x + w, y + h)
             | PSetBlendColor c ->
                 cb.SetBlendColor(c.R, c.G, c.B, c.A)
-            | PSetStencilRef r ->
-                cb.SetStencilRef(r, r)
+            | PSetStencilRef(front, back) ->
+                setStencilRefs front back
             | PDraw(count, inst, firstV, firstInst) ->
                 match curPipe with
                 | Some rp ->
@@ -718,6 +805,9 @@ type VirglDevice(transport: IVirglTransport) =
     /// if that call failed.
     member _.LastExportDraws : struct (int * uint64) = qaExported
 #endif
+
+    interface IStencilDevice with
+        member _.CreateStencilRenderPipeline(desc, stencil) = createRenderPipeline desc (Some stencil)
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
@@ -932,63 +1022,7 @@ type VirglDevice(transport: IVirglTransport) =
         member _.DestroyBindGroup(bg) =
             bgs.Remove bg.Id |> ignore
 
-        member _.CreateRenderPipeline(desc) =
-            match shaders.TryGetValue desc.VertexShader.Id with
-            | false, _ -> Error "missing vertex shader module"
-            | true, vs when vs.Tgsi.Stage <> Stage.Vertex -> Error "expected a vertex shader module"
-            | true, _ when desc.FragmentShader |> Option.exists (fun fm ->
-                not (shaders.ContainsKey fm.Id) || shaders.[fm.Id].Tgsi.Stage <> Stage.Fragment) ->
-                Error "missing or invalid fragment shader module"
-            | true, vs when vs.Tgsi.InputMap |> Map.exists (fun location _ ->
-                not (desc.VertexBuffers |> Array.exists (fun vb ->
-                    vb.Attributes |> Array.exists (fun a -> a.ShaderLocation = uint32 location)))) ->
-                Error "missing VirGL vertex input"
-            // CreateBlend encodes one state for all targets.
-            | true, _ when desc.Targets |> Array.exists (fun t ->
-                t.WriteMask <> desc.Targets.[0].WriteMask || t.Blend <> desc.Targets.[0].Blend) ->
-                Error "VirGL color targets must share their blend state and write mask"
-            | true, vs ->
-                let fsOpt = desc.FragmentShader |> Option.map (fun fm -> shaders.[fm.Id])
-                retainShader vs
-                Option.iter retainShader fsOpt
-                let id = allocId ()
-                let blendH = allocObj ()
-                let rasterH = allocObj ()
-                let dsaH = allocObj ()
-                let veH = allocObj ()
-
-                let writeMask, blendOpt =
-                    if desc.Targets.Length > 0 then desc.Targets.[0].WriteMask, desc.Targets.[0].Blend
-                    else ColorWriteMask.All, Option.None
-                pendingCmds.CreateBlend(blendH, writeMask, blendOpt)
-                pendingCmds.CreateRasterizer(
-                    rasterH,
-                    desc.Primitive.FrontFace = FrontFace.CCW,
-                    desc.Primitive.CullMode,
-                    true,
-                    true)
-                match desc.DepthStencil with
-                | Some ds -> pendingCmds.CreateDsa(dsaH, true, ds.DepthWriteEnabled, ds.DepthCompare)
-                | Option.None -> pendingCmds.CreateDsa(dsaH, false, false, CompareFunction.Always)
-
-                let elements = Array.zeroCreate<uint32 * uint32 * uint32 * uint32> vs.Tgsi.InputMap.Count
-                let vbLocs = List<uint32 * uint64>()
-                desc.VertexBuffers |> Array.iteri (fun slotIdx vbl ->
-                    let slot = uint32 slotIdx
-                    let divisor = match vbl.StepMode with VertexStepMode.Instance -> 1u | VertexStepMode.Vertex -> 0u
-                    vbLocs.Add(slot, vbl.ArrayStride)
-                    for attr in vbl.Attributes do
-                        match vs.Tgsi.InputMap.TryFind(int attr.ShaderLocation) with
-                        | Some input -> elements.[input] <- uint32 attr.Offset, divisor, slot, vertexFormatToVirgl attr.Format
-                        | Option.None -> ())
-                pendingCmds.CreateVertexElements(veH, elements)
-
-                renderPipes.[id] <- {
-                    Desc = desc; Vs = vs; Fs = fsOpt
-                    BlendHandle = blendH; RasterHandle = rasterH; DsaHandle = dsaH; VeHandle = veH
-                    VbLocations = vbLocs.ToArray()
-                }
-                Ok { Id = id }
+        member _.CreateRenderPipeline(desc) = createRenderPipeline desc Option.None
 
         member _.DestroyRenderPipeline(rp) =
             match renderPipes.TryGetValue rp.Id with
@@ -1020,17 +1054,21 @@ type VirglDevice(transport: IVirglTransport) =
                 member _.BeginRenderPass(desc) =
                     let pops = List<PassOp>()
                     { new IGpuRenderPass with
-                        member _.SetPipeline(p) = pops.Add(PSetPipeline p.Id)
+                        member _.SetPipeline(p) =
+                            requireStencilBacking desc p
+                            pops.Add(PSetPipeline p.Id)
                         member _.SetBindGroup(s, bg) = pops.Add(PSetBindGroup(s, bg.Id))
                         member _.SetVertexBuffer(s, b, o) = pops.Add(PSetVertexBuffer(s, b.Id, o))
                         member _.SetIndexBuffer(b, f, o) = pops.Add(PSetIndexBuffer(b.Id, f, o))
                         member _.SetViewport(x, y, w, h, mn, mx) = pops.Add(PSetViewport(x, y, w, h, mn, mx))
                         member _.SetScissorRect(x, y, w, h) = pops.Add(PSetScissor(x, y, w, h))
                         member _.SetBlendConstant(c) = pops.Add(PSetBlendColor c)
-                        member _.SetStencilReference(r) = pops.Add(PSetStencilRef r)
+                        member _.SetStencilReference(r) = pops.Add(PSetStencilRef(byte r, byte r))
                         member _.Draw(c, i, fv, fi) = pops.Add(PDraw(c, i, fv, fi))
                         member _.DrawIndexed(c, i, fi, bias, fInst) = pops.Add(PDrawIndexed(c, i, fi, bias, fInst))
-                        member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops)) }
+                        member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops))
+                      interface IStencilRenderPass with
+                        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back)) }
                 member _.BeginComputePass(_label) =
                     let cops = List<ComputeOp>()
                     { new IGpuComputePass with
@@ -1176,6 +1214,36 @@ type VirglDevice(transport: IVirglTransport) =
                 buffers.Clear()
                 if errors.Count > 0 then raise (AggregateException("VirGL device disposal failed", errors))
 
+// --- Kernels shared by the sample scene and the stencil probe ---------------
+
+/// Position (input 0) and color (input 1), both vec4, passed through unchanged.
+let private passThroughVertex () : Kernel =
+    let vb = Builder()
+    let pos = vb.Fresh() in vb.Emit(Instr.LoadInput(pos, Vec(F32, 4), 0))
+    let col = vb.Fresh() in vb.Emit(Instr.LoadInput(col, Vec(F32, 4), 1))
+    vb.Emit(Instr.StoreBuiltin(Builtin.Position, pos))
+    vb.Emit(Instr.StoreOutput(0, col))
+    vb.Emit(Instr.Return)
+    {
+        Name = "sample_vs"; Stage = Stage.Vertex
+        Inputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "pos" }; { Index = 1; Ty = Vec(F32, 4); Name = "col" } ]
+        Outputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "vCol" } ]
+        Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0; Body = vb.Take(); NextId = vb.NextId
+    }
+
+/// The interpolated color, unchanged.
+let private passThroughFragment () : Kernel =
+    let fb = Builder()
+    let vCol = fb.Fresh() in fb.Emit(Instr.LoadInput(vCol, Vec(F32, 4), 0))
+    fb.Emit(Instr.StoreOutput(0, vCol))
+    fb.Emit(Instr.Return)
+    {
+        Name = "sample_fs"; Stage = Stage.Fragment
+        Inputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "vCol" } ]
+        Outputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "outCol" } ]
+        Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0; Body = fb.Take(); NextId = fb.NextId
+    }
+
 // --- Pure exported sample scene builder (for rbt-os QEMU virglrenderer) -----
 
 module VirglDevice =
@@ -1185,30 +1253,8 @@ module VirglDevice =
     /// Draws a colored triangle over a cleared background into `colorResId`
     /// using `vboResId` for inline vertex upload.
     let buildSampleSceneWordsFor (colorResId: uint32) (vboResId: uint32) (width: uint32) (height: uint32) : uint32[] =
-        let vb = Builder()
-        let pos = vb.Fresh() in vb.Emit(Instr.LoadInput(pos, Vec(F32, 4), 0))
-        let col = vb.Fresh() in vb.Emit(Instr.LoadInput(col, Vec(F32, 4), 1))
-        vb.Emit(Instr.StoreBuiltin(Builtin.Position, pos))
-        vb.Emit(Instr.StoreOutput(0, col))
-        vb.Emit(Instr.Return)
-        let vsK : Kernel = {
-            Name = "sample_vs"; Stage = Stage.Vertex
-            Inputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "pos" }; { Index = 1; Ty = Vec(F32, 4); Name = "col" } ]
-            Outputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "vCol" } ]
-            Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0; Body = vb.Take(); NextId = vb.NextId
-        }
-        let fb = Builder()
-        let vCol = fb.Fresh() in fb.Emit(Instr.LoadInput(vCol, Vec(F32, 4), 0))
-        fb.Emit(Instr.StoreOutput(0, vCol))
-        fb.Emit(Instr.Return)
-        let fsK : Kernel = {
-            Name = "sample_fs"; Stage = Stage.Fragment
-            Inputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "vCol" } ]
-            Outputs = [ { Index = 0; Ty = Vec(F32, 4); Name = "outCol" } ]
-            Uniforms = []; Buffers = []; Textures = []; SharedBytes = 0; Body = fb.Take(); NextId = fb.NextId
-        }
-        let vsTgsi = match emitTgsi vsK with Ok s -> s | Error e -> failwith ("sample VS TGSI: " + e)
-        let fsTgsi = match emitTgsi fsK with Ok s -> s | Error e -> failwith ("sample FS TGSI: " + e)
+        let vsTgsi = match emitTgsi (passThroughVertex ()) with Ok s -> s | Error e -> failwith ("sample VS TGSI: " + e)
+        let fsTgsi = match emitTgsi (passThroughFragment ()) with Ok s -> s | Error e -> failwith ("sample FS TGSI: " + e)
 
         let cb = VirglCommandBuffer()
         cb.CreateSurface(1u, colorResId, Pipe.FmtB8G8R8A8Unorm, 0u, 0u, 0u)
@@ -1252,3 +1298,162 @@ module VirglDevice =
     /// resource 3 = 160x120 B8G8R8A8_UNORM render target, resource 4 = vertex buffer.
     let buildSampleSceneWords () : uint32[] =
         buildSampleSceneWordsFor 3u 4u 160u 120u
+
+// --- Stencil verification ---------------------------------------------------
+
+/// Proves on the real host that stencil works: masked writes, persistence between
+/// submissions, and testing. Nothing runs unless `verify` is called.
+module StencilProbe =
+
+    let private timeoutNs = 5_000_000_000UL
+
+    let private unwrap = function Ok value -> value | Error message -> invalidOp ("VirGL stencil probe: " + message)
+
+    let private run (device: IGpuDevice) (stencilDevice: IStencilDevice) (releases: Stack<unit -> unit>) : bool =
+        let own destroy handle =
+            releases.Push(fun () -> destroy handle)
+            handle
+
+        let attachment format usage =
+            let desc : TextureDescriptor = {
+                Width = 2u; Height = 1u; DepthOrArrayLayers = 1u; MipLevelCount = 1u; Dimension = TextureDimension.D2
+                Format = format; Usage = TextureUsage.RenderAttachment ||| usage; Label = "stencil-probe"
+            }
+            let viewDesc : TextureViewDescriptor = {
+                Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u
+            }
+            let texture = device.CreateTexture desc |> own device.DestroyTexture
+            let view = device.CreateTextureView(texture, viewDesc) |> own device.DestroyTextureView
+            texture, view
+
+        let buffer (usage: BufferUsage) (contents: byte[]) =
+            let desc : BufferDescriptor = {
+                Size = uint64 contents.Length; Usage = usage ||| BufferUsage.CopyDst; Label = "stencil-probe"
+            }
+            let handle = device.CreateBuffer desc |> own device.DestroyBuffer
+            device.WriteBuffer(handle, 0UL, contents)
+            handle
+
+        let shader kernel =
+            let desc : ShaderModuleDescriptor = { Source = IrKernel kernel; Label = "stencil-probe" }
+            device.CreateShaderModule desc |> unwrap |> own device.DestroyShaderModule
+
+        let color, colorView = attachment TextureFormat.RGBA8Unorm TextureUsage.CopySrc
+        let _, depthView = attachment TextureFormat.Depth24PlusStencil8 TextureUsage.None
+        // The poison differs from every expected byte.
+        let readback = buffer BufferUsage.None (Array.create 8 0xA5uy)
+        let vertices =
+            // One white triangle covering the whole target: position, then color.
+            let floats = [|
+                -1.0f; -1.0f; 0.5f; 1.0f;   1.0f; 1.0f; 1.0f; 1.0f;
+                 3.0f; -1.0f; 0.5f; 1.0f;   1.0f; 1.0f; 1.0f; 1.0f;
+                -1.0f;  3.0f; 0.5f; 1.0f;   1.0f; 1.0f; 1.0f; 1.0f
+            |]
+            let bytes = Array.zeroCreate<byte> (floats.Length * 4)
+            Buffer.BlockCopy(floats, 0, bytes, 0, bytes.Length)
+            buffer BufferUsage.Vertex bytes
+        let vs = shader (passThroughVertex ())
+        let fs = shader (passThroughFragment ())
+
+        let pipeline (writeMask: ColorWriteMask) (face: StencilFaceState) =
+            let target : ColorTargetState = {
+                Format = TextureFormat.RGBA8Unorm; Blend = Option.None; WriteMask = writeMask
+            }
+            let depth : DepthStencilState = {
+                Format = TextureFormat.Depth24PlusStencil8; DepthWriteEnabled = false; DepthCompare = CompareFunction.Always
+            }
+            let layout : VertexBufferLayout = {
+                ArrayStride = 32UL; StepMode = VertexStepMode.Vertex
+                Attributes = [|
+                    { Format = VertexFormat.Float32x4; Offset = 0UL; ShaderLocation = 0u }
+                    { Format = VertexFormat.Float32x4; Offset = 16UL; ShaderLocation = 1u }
+                |]
+            }
+            let primitive : PrimitiveState = {
+                Topology = PrimitiveTopology.TriangleList; FrontFace = FrontFace.CCW; CullMode = CullMode.None
+            }
+            let desc : RenderPipelineDescriptor = {
+                BindGroupLayouts = [||]
+                VertexShader = vs; VertexEntryPoint = "main"; VertexBuffers = [| layout |]
+                FragmentShader = Some fs; FragmentEntryPoint = "main"; Targets = [| target |]
+                Primitive = primitive; DepthStencil = Some depth; Label = "stencil-probe"
+            }
+            let stencil : StencilState = { Front = face; Back = face }
+            stencilDevice.CreateStencilRenderPipeline(desc, stencil) |> unwrap |> own device.DestroyRenderPipeline
+
+        let replaceLowBits =
+            pipeline ColorWriteMask.None {
+                Compare = CompareFunction.Always
+                FailOp = StencilOperation.Keep; DepthFailOp = StencilOperation.Keep; PassOp = StencilOperation.Replace
+                ReadMask = 0xFFuy; WriteMask = 0x0Fuy
+            }
+        let drawWhereEqual =
+            pipeline ColorWriteMask.All {
+                Compare = CompareFunction.Equal
+                FailOp = StencilOperation.Keep; DepthFailOp = StencilOperation.Keep; PassOp = StencilOperation.Keep
+                ReadMask = 0xFFuy; WriteMask = 0xFFuy
+            }
+
+        let submit (encoder: IGpuCommandEncoder) =
+            let fence = device.Submit [| encoder.Finish() |]
+            if not (device.WaitFence(fence, timeoutNs)) then
+                raise (TimeoutException "VirGL stencil probe submission timed out")
+
+        /// Clear color to opaque black, then draw the triangle to the leftmost `width` pixels.
+        let draw (depthStencilLoad: LoadOp) (renderPipeline: GpuRenderPipeline) (reference: byte) (width: uint32) =
+            let colorAttachment : RenderPassColorAttachment = {
+                View = colorView; LoadOp = LoadOp.Clear; StoreOp = StoreOp.Store
+                ClearValue = { R = 0.0f; G = 0.0f; B = 0.0f; A = 1.0f }
+            }
+            let depthAttachment : RenderPassDepthStencilAttachment = {
+                View = depthView
+                DepthLoadOp = depthStencilLoad; DepthStoreOp = StoreOp.Store; DepthClearValue = 1.0f
+                StencilLoadOp = depthStencilLoad; StencilStoreOp = StoreOp.Store; StencilClearValue = 0xA9u
+            }
+            let desc : RenderPassDescriptor = {
+                ColorAttachments = [| colorAttachment |]; DepthStencilAttachment = Some depthAttachment
+                Label = "stencil-probe"
+            }
+            let encoder = device.CreateCommandEncoder()
+            let pass = encoder.BeginRenderPass desc
+            pass.SetPipeline renderPipeline
+            (pass :?> IStencilRenderPass).SetStencilReferences(reference, reference)
+            pass.SetVertexBuffer(0u, vertices, 0UL)
+            pass.SetScissorRect(0u, 0u, width, 1u)
+            pass.Draw(3u, 1u, 0u, 0u)
+            pass.End()
+            submit encoder
+
+        // Left stencil: (0xA9 &&& 0xF0) ||| (0xF3 &&& 0x0F) = 0xA3. Right stays 0xA9.
+        draw LoadOp.Clear replaceLowBits 0xF3uy 1u
+        draw LoadOp.Load drawWhereEqual 0xA3uy 2u
+
+        // Submit waits without a timeout before it copies a texture, so copy only after
+        // the bounded wait for the draw above. This sends no further command stream.
+        let encoder = device.CreateCommandEncoder()
+        encoder.CopyTextureToBuffer(color, 0u, 0u, 2u, 1u, readback, 0UL, 8u)
+        submit encoder
+        let pixels = Array.create 8 0xA5uy
+        device.ReadBuffer(readback, 0UL, pixels)
+        pixels = [| 255uy; 255uy; 255uy; 255uy; 0uy; 0uy; 0uy; 255uy |]
+
+    /// True only if a VirglDevice rendered exactly the expected pixels; false for any
+    /// other device or other pixels. Throws an AggregateException with every error from
+    /// the probe and its cleanup. After false or an exception, dispose of the device.
+    let verify (device: IGpuDevice) : bool =
+        match device with
+        | :? VirglDevice as virgl ->
+            let releases = Stack<unit -> unit>()
+            let errors = List<exn>()
+            let attempt action = try action () with e -> errors.Add e
+            let passed =
+                try run device (virgl :> IStencilDevice) releases
+                with e ->
+                    errors.Add e
+                    false
+            while releases.Count > 0 do attempt (releases.Pop())
+            // Pipelines and shaders are destroyed by commands that may still be queued.
+            attempt (fun () -> device.WaitIdle())
+            if errors.Count > 0 then raise (AggregateException("VirGL stencil probe failed", errors))
+            passed
+        | _ -> false

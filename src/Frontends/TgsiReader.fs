@@ -6,8 +6,9 @@ open System.Globalization
 open Gpu.Ir
 
 // Straight-line subset of the text written by Mesa's tgsi_dump: float4 registers,
-// MOV/ADD/MUL/MAD, fragment TEX from 2D float textures, perspective varyings and one
-// color target. Anything else fails the entire translation.
+// MOV/ADD/MUL/MAD, TEX from 2D float textures, directly indexed constants of
+// buffer 0, perspective varyings and one color target. Anything else fails the entire
+// translation.
 
 exception private InvalidShader of string
 let private reject message = raise (InvalidShader message)
@@ -20,7 +21,7 @@ let private maxInstructions = 256
 let private maxTokens = 65536u
 
 [<RequireQualifiedAccess>]
-type private File = In | Out | Temp | Imm
+type private File = In | Out | Temp | Imm | Const
 
 /// Value of one register component. Moves only copy these, without emitting IR.
 [<RequireQualifiedAccess>]
@@ -70,6 +71,11 @@ type private Scanner(line:string) =
         if found then pos <- pos+1
         found
     member this.Expect(c:char) = check (this.Try(c)) "unexpected or missing punctuation"
+    /// Consume a literal [0] that is followed by a further bracket.
+    member _.TryZeroDimension() =
+        let found = String.CompareOrdinal(line,pos,"[0][",0,4) = 0
+        if found then pos <- pos+3
+        found
     member this.Space() =
         this.Expect(' ')
         this.Skip()
@@ -152,15 +158,17 @@ let private fileOf word =
     | "OUT" -> File.Out
     | "TEMP" -> File.Temp
     | "IMM" -> File.Imm
+    | "CONST" -> File.Const
     | _ -> reject "unsupported register file"
 
 let private lastIndex file =
     match file with
     | File.In | File.Out -> 15
     | File.Temp | File.Imm -> 63
+    | File.Const -> 255
 
-/// Sampler and sampler view slots, which are tracked in 32-bit masks.
-let private lastSlot = 15
+/// Set 0 binding of sampler slot 0, and the last slot. Slots are tracked in 32-bit masks.
+let private textureLayout vertex = if vertex then struct(8,7) else struct(0,15)
 /// A bracketed index or inclusive range.
 let private scanRange (s:Scanner) limit =
     s.Expect('[')
@@ -178,8 +186,9 @@ let private scan2D (s:Scanner) =
     s.Comma()
     check (s.Try('2') && s.Try('D')) "unsupported texture target"
 
-/// `capacity` bounds the binary TGSI words that the text assembles to.
-let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
+/// `capacity` bounds the binary TGSI words that the text assembles to. Also returns the
+/// bytes that must be bound for the constants read.
+let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*int) =
     let vertex =
         match stage with
         | Vertex -> true
@@ -205,10 +214,15 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
     let outputs = SortedDictionary<int,int>()
     let properties = HashSet<string>()
     let extracted = Dictionary<struct(ValueId*int),ValueId>()
+    let struct(textureBase,lastSlot) = textureLayout vertex
     // Slot masks: declared SAMP and SVIEW, and those sampled by TEX.
     let samplers = ref 0u
     let views = ref 0u
     let sampled = ref 0u
+    // Constants are only added to `registers`, and loaded, by their first read.
+    let constantBinding = if vertex then 17 else 16
+    let declaredConstants = System.Collections.BitArray(lastIndex File.Const + 1)
+    let constantBytes = ref 0
 
     // --- values ---
     let scalar lane : ValueId =
@@ -280,11 +294,19 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         | _ -> reject "unsupported semantic"
     /// Add the slots of a SAMP or SVIEW declaration to `declared`.
     let declareSlots (s:Scanner) (declared:uint32 ref) =
-        check (not vertex) "textures are only supported in fragment shaders"
         let struct(first,last) = scanRange s lastSlot
         let slots = ((1u <<< (last-first+1)) - 1u) <<< first
         check (declared.Value &&& slots = 0u) "duplicate sampler or sampler view declaration"
         declared.Value <- declared.Value ||| slots
+    /// CONST[i] and CONST[0][i] are the same register, but the latter has a dimension token.
+    let constantDimension (s:Scanner) = if s.TryZeroDimension() then charge 1u
+    let declareConstants (s:Scanner) =
+        constantDimension s
+        let struct(first,last) = scanRange s (lastIndex File.Const)
+        check (s.Mask().Length = 4) "partial register declaration"
+        for i in first..last do
+            check (not declaredConstants[i]) "duplicate register declaration"
+            declaredConstants[i] <- true
     let declareRegister (s:Scanner) file =
         check (file <> File.Imm) "immediates are not declared with DCL"
         let struct(first,last) = scanRange s (lastIndex file)
@@ -331,6 +353,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
             scan2D s
             s.Comma()
             check (s.Word() = "FLOAT") "unsupported texture return type"
+        | "CONST" -> declareConstants s
         | word -> declareRegister s (fileOf word)
         s.Done()
     let mutable immediates = 0
@@ -362,11 +385,18 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
     let register (s:Scanner) =
         charge 1u
         let file = fileOf (s.Word())
+        if file = File.Const then constantDimension s
         s.Expect('[')
         let index = s.Nat(lastIndex file)
         s.Expect(']')
         match registers.TryGetValue(struct(file,index)) with
         | true,lanes -> struct(file,lanes)
+        | _ when file = File.Const && declaredConstants[index] ->
+            let offset = value (fun v -> Instr.Const(v,Scalar I32,CI32(index*16)))
+            let lanes = components (value (fun v -> Instr.LoadUniformOffset(v,float4,0,constantBinding,offset))) 4
+            registers.Add(struct(file,index),lanes)
+            constantBytes.Value <- max constantBytes.Value ((index+1)*16)
+            struct(file,lanes)
         | _ -> reject "undeclared register"
     /// The components selected for each written lane, copied out of the register.
     let source (s:Scanner) (mask:int[]) : Lane[] =
@@ -379,7 +409,6 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         if negated then negate x else x
     /// All four lanes of a texel, sampled at the xy of the swizzled source.
     let sample (s:Scanner) : Lane[] =
-        check (not vertex) "textures are only supported in fragment shaders"
         charge 2u // texture token and sampler operand
         let coordinates = source s [|0;1|]
         s.Comma()
@@ -392,7 +421,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         check (samplers.Value &&& (1u <<< slot) <> 0u) "undeclared sampler"
         sampled.Value <- sampled.Value ||| (1u <<< slot)
         let uv = gather coordinates
-        components (value (fun v -> Instr.SampleTexture(v,float4,slot,uv))) 4
+        components (value (fun v -> Instr.SampleTexture(v,float4,textureBase+slot,uv))) 4
     let instruction (s:Scanner) opcode =
         s.Space()
         let struct(file,target) = register s
@@ -489,15 +518,22 @@ let private lower stage flipY (capacity:uint32) (text:string) : Kernel =
         [ if sampled.Value <> 0u then
             for slot in 0..lastSlot do
                 if sampled.Value &&& (1u <<< slot) <> 0u then
-                    { Binding=slot; Name="SAMP" + string slot } ]
-    { Name="main"; Stage=stage; Inputs=List.ofSeq inputs; Outputs=List.ofSeq results
-      Uniforms=[]; Buffers=[]; Textures=textures; Body=builder.Take(); NextId=builder.NextId; SharedBytes=0 }
+                    { Binding=textureBase+slot; Name="SAMP" + string slot } ]
+    let uniforms : UniformDecl list =
+        if constantBytes.Value > 0 then [{ Set=0; Binding=constantBinding; Ty=float4; Name="CONST" }] else []
+    let kernel =
+        { Name="main"; Stage=stage; Inputs=List.ofSeq inputs; Outputs=List.ofSeq results
+          Uniforms=uniforms; Buffers=[]; Textures=textures; Body=builder.Take(); NextId=builder.NextId; SharedBytes=0 }
+    struct(kernel,constantBytes.Value)
+
+let private translateWithLayout stage flipY capacity text : Result<struct(Kernel*int),string> =
+    try
+        let struct(kernel,constantBytes) = lower stage flipY capacity text
+        Validate.kernel kernel |> Result.map (fun () -> struct(kernel,constantBytes))
+    with InvalidShader reason -> Error ("TGSI: " + reason)
 
 let private translate stage flipY capacity text : Result<Kernel,string> =
-    try
-        let kernel = lower stage flipY capacity text
-        Validate.kernel kernel |> Result.map (fun () -> kernel)
-    with InvalidShader reason -> Error ("TGSI: " + reason)
+    translateWithLayout stage flipY capacity text |> Result.map (fun (struct(kernel,_)) -> kernel)
 
 /// Translate a vertex shader, optionally negating clip-space y for targets whose
 /// origin is at the opposite edge.
@@ -511,11 +547,71 @@ let read (stage:Stage) (text:string) : Result<Kernel,string> = translate stage f
 let readCounted (stage:Stage) (tokenCount:uint32) (text:string) : Result<Kernel,string> =
     translate stage false tokenCount text
 
-/// Check that the vertex shader writes every varying the fragment shader reads.
+/// Like `readCounted`, also returning the bytes that must be bound at the stage's constant
+/// binding (set 0; 16 for fragment, 17 for vertex): 16 for each vec4 up to the highest
+/// one read, or 0 if none is.
+let readCountedWithLayout (stage:Stage) (tokenCount:uint32) (text:string) : Result<struct (Kernel * int),string> =
+    translateWithLayout stage false tokenCount text
+
+/// Narrow the vec4 attributes of a vertex shader from this reader to the float32 components
+/// actually fetched: `widths` holds 1 to 4 for each input location, ignoring unused ones.
+/// Missing components read as in GL: 0 for y and z, 1 for w.
+let specializeVertexInputs (kernel:Kernel) (widths:int[]) : Result<Kernel,string> =
+    try
+        check (kernel.Stage = Vertex) "expected a vertex shader"
+        check (not (isNull widths) && widths.Length <= lastIndex File.In + 1) "missing or oversized vertex input widths"
+        for input in kernel.Inputs do
+            check (input.Ty = float4) "vertex inputs are already specialized"
+            check (input.Index >= 0 && input.Index < widths.Length) "missing vertex input width"
+            check (widths[input.Index] >= 1 && widths[input.Index] <= 4) "unsupported vertex input width"
+        for instr in kernel.Body.Instrs do
+            match instr with
+            | Instr.LoadInput(_,ty,location) ->
+                check (ty = float4) "vertex inputs are already specialized"
+                check (kernel.Inputs |> List.exists (fun input -> input.Index = location)) "undeclared vertex input"
+            | Instr.If _ | Instr.Loop _ -> reject "expected a straight-line vertex shader"
+            | _ -> ()
+        if kernel.Inputs |> List.forall (fun input -> widths[input.Index] = 4) then Ok kernel
+        else
+            let body = ResizeArray<Instr>()
+            let next = ref kernel.NextId
+            let value (make:ValueId -> Instr) : ValueId =
+                let id = next.Value
+                next.Value <- id+1
+                body.Add(make id)
+                id
+            // Emitted at the first use, which dominates the others in straight-line code.
+            let zero = lazy (value (fun v -> Instr.Const(v,Scalar F32,CF32 0f)))
+            let one = lazy (value (fun v -> Instr.Const(v,Scalar F32,CF32 1f)))
+            for instr in kernel.Body.Instrs do
+                match instr with
+                | Instr.LoadInput(id,_,location) when widths[location] < 4 ->
+                    let width = widths[location]
+                    let loaded = value (fun v -> Instr.LoadInput(v,floats width,location))
+                    let lane i =
+                        if i >= width then (if i = 3 then one.Force() else zero.Force())
+                        elif width = 1 then loaded
+                        else value (fun v -> Instr.Extract(v,Scalar F32,loaded,i))
+                    // Keeping the original id leaves every consumer unchanged.
+                    body.Add(Instr.Compose(id,float4,List.init 4 lane))
+                | _ -> body.Add instr
+            let narrow (input:InputDecl) : InputDecl = { input with Ty=floats widths[input.Index] }
+            let specialized =
+                { kernel with
+                    Inputs=List.map narrow kernel.Inputs
+                    Body={ Instrs=List.ofSeq body }
+                    NextId=next.Value }
+            Validate.kernel specialized |> Result.map (fun () -> specialized)
+    with InvalidShader reason -> Error ("TGSI: " + reason)
+
+/// Check that the vertex shader writes every varying the fragment shader reads, and that
+/// the stages sample disjoint texture bindings.
 let link (vs:Kernel) (fs:Kernel) : Result<unit,string> =
     let written (i:InputDecl) =
         vs.Outputs |> List.exists (fun o -> o.Index = i.Index && o.Ty = i.Ty && o.Name = i.Name)
+    let aliased (t:TextureDecl) = vs.Textures |> List.exists (fun v -> v.Binding = t.Binding)
     match vs.Stage,fs.Stage with
-    | Vertex,Fragment when List.forall written fs.Inputs -> Ok ()
-    | Vertex,Fragment -> Error "TGSI: fragment input has no matching vertex output"
+    | Vertex,Fragment when not (List.forall written fs.Inputs) -> Error "TGSI: fragment input has no matching vertex output"
+    | Vertex,Fragment when List.exists aliased fs.Textures -> Error "TGSI: vertex and fragment texture bindings overlap"
+    | Vertex,Fragment -> Ok ()
     | _ -> Error "TGSI: expected a vertex and a fragment shader"

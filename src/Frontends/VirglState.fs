@@ -8,6 +8,7 @@ module internal Rbt.Gpu.Frontends.VirglState
 // unsupported field rejects the stream.
 
 open System
+open System.Buffers.Binary
 open System.Collections.Generic
 open System.Text
 open Rbt.Gpu.Device
@@ -38,9 +39,31 @@ let MaxAttributeOffset = 2047u
 let MaxViewportExtent = 16384f
 let MaxViewportOffset = 32768f
 /// Clears and draws. A stream is recorded as one command buffer, so this, the pixel
-/// budget and MaxPipelines together stay within one Render batch.
+/// budget and MaxPipelines together stay within one Render batch. Each texture of a draw
+/// beyond the first counts as another operation, since it can add an encoder command. So
+/// do the index buffer of a fan or an indexed draw and each setting or resetting of the
+/// scissor rectangle.
 let MaxOperations = 2048
-/// Vertices drawn by one stream.
+/// Sampler slots of each of the vertex and fragment stages.
+let StageSlots = 8
+/// Slots are numbered by their set 0 binding: the fragment stage's, then the vertex stage's.
+let SamplerSlots = 2 * StageSlots
+/// Gallium's limits per stage, up to which Mesa unbinds slots that nothing here can bind.
+let MaxShaderStage = 5u
+let GalliumSamplers = 32
+let GalliumShaderBuffers = 16
+let GalliumShaderImages = 32
+let MaxConstantIndex = 14u
+/// Set 0 bindings of constant buffer 0.
+let FragmentConstantBinding = 16
+let VertexConstantBinding = 17
+/// Size of the largest constant buffer: 256 float4 registers.
+let MaxConstantBytes = 4096
+/// Distinct constant blocks drawn with by one stream, each padded to ConstantAlignment.
+let MaxStreamConstantBytes = 4194304
+let ConstantAlignment = 256
+/// Vertices drawn by one stream. A fan counts as the triangle list it expands to, and an
+/// indexed draw as its indices.
 let MaxVertices = 4194304UL
 /// Candidate fragments of one stream: the whole target for each clear and each triangle,
 /// since any number of triangles can cover it.
@@ -57,6 +80,43 @@ let accept (result: Result<'T, string>) : 'T =
     | Ok value -> value
     | Error reason -> reject reason
 
+// --- textures ---------------------------------------------------------------
+
+// VIRGL_FORMAT_* of the supported textures, named in guest byte order. Device textures are
+// always RGBA8: only transfers and readback use the guest's order. Those of X formats have
+// an alpha of one at all times.
+let FormatBgra8 = 1u
+let FormatBgrx8 = 2u
+let FormatRgba8 = 67u
+let FormatRgbx8 = 134u
+
+/// Whether blue is the first byte.
+let isBgr (format: uint32) = format = FormatBgra8 || format = FormatBgrx8
+/// Whether the fourth byte is X.
+let isOpaque (format: uint32) = format = FormatBgrx8 || format = FormatRgbx8
+let isTextureFormat (format: uint32) = format = FormatRgba8 || isBgr format || isOpaque format
+/// Whether this is the packed 24-bit depth and 8-bit stencil format. Such resources are
+/// only ever attachments, with exactly the depth/stencil bind bit.
+let isDepthStencilFormat (format: uint32) = format = 20u
+
+let private BindDepthStencil = 1u
+/// The whole bind mask of a buffer that can hold indices. It can hold vertices as well.
+let private BindIndexBuffer = 32u
+// VIRGL_BIND_* bits of a color texture. Only the first two have any effect here. The others
+// are hints for what every texture allows: packed linear transfers, and presenting a target.
+let BindRenderTarget = 2u
+let BindSamplerView = 8u
+let private BindDisplayTarget = 0x80u
+let private BindScanout = 0x40000u
+let private BindShared = 0x100000u
+let private BindLinear = 0x400000u
+
+let isTextureBind (bind: uint32) =
+    let has bits = bind &&& bits <> 0u
+    let known = BindRenderTarget ||| BindSamplerView ||| BindDisplayTarget ||| BindScanout ||| BindShared ||| BindLinear
+    not (has (~~~known)) && has (BindRenderTarget ||| BindSamplerView)
+    && (has BindRenderTarget || not (has (BindDisplayTarget ||| BindScanout)))
+
 // --- state ------------------------------------------------------------------
 
 [<RequireQualifiedAccess>]
@@ -64,18 +124,53 @@ type Storage =
     | Buffer of GpuBuffer
     | Target of GpuTexture * GpuTextureView
 
-/// Compared by identity, so that a reused ID never revives an old reference.
-[<ReferenceEquality>]
-type Resource = { Id: uint32; Bind: uint32; Width: uint32; Height: uint32; Bytes: uint64; Storage: Storage }
+/// The least and greatest index in the bytes from FromByte up to but excluding ToByte of a
+/// buffer, for one index size. Both are multiples of that size.
+[<Struct>]
+type IndexSummary = { FromByte: uint32; ToByte: uint32; Least: uint32; Greatest: uint32 }
 
-/// VIRGL_BIND_* bits of Resource.Bind.
-let private BindRenderTarget = 2u
-let private BindSamplerView = 8u
+/// What the executor knows of the indices in a buffer since it was last written.
+type IndexCache =
+    { /// The last range whose exact bounds were found: format, byte offset and count, then the
+      /// minimum and maximum index there.
+      mutable Last: struct (IndexFormat * uint64 * uint32 * uint32 * uint32) voption
+      /// The last write, if it succeeded, as 16-bit indices: ascending intervals without gaps
+      /// that cover every aligned index entirely within it. Empty if nothing is known.
+      mutable Summaries16: IndexSummary[]
+      /// The same write as 32-bit indices.
+      mutable Summaries32: IndexSummary[] }
+
+/// Compared by identity, so that a reused ID never revives an old reference.
+/// Format is exactly what the guest gave. Peer contexts attach one Storage through separate
+/// Resources with the same Attachments, which counts them; the last to go destroys it.
+[<ReferenceEquality>]
+type Resource =
+    { Id: uint32; Format: uint32; Bind: uint32; Width: uint32; Height: uint32; Bytes: uint64
+      Storage: Storage; Attachments: int ref
+      /// Used by the executor only; decoding neither reads nor writes it.
+      mutable Initialized: bool
+      /// Present only for index buffers, and shared by the Resources of one Storage. Used by
+      /// the executor only, like Initialized.
+      IndexCache: IndexCache option }
+
+/// The depth/stencil attachment of an operation.
+type DepthTarget = { Source: Resource; View: GpuTextureView }
+
+/// Offset is in bytes, a multiple of the index size and within the buffer.
+type IndexBinding = { Source: Resource; Buffer: GpuBuffer; Format: IndexFormat; Offset: uint64 }
 
 /// A vertex shader has a kernel that keeps clip-space y and one that negates it.
 /// Modules are created when first drawn with. Units is the cost that MaxShaderUnits limits.
+/// Bit n of Bindings is set if the kernels need set 0 binding n. ConstantBytes is how much
+/// of the stage's constant buffer they need, or zero.
 [<ReferenceEquality>]
-type Shader = { IsVertex: bool; Kernels: Gpu.Ir.Kernel[]; Units: int; Modules: GpuShaderModule voption[] }
+type Shader =
+    { IsVertex: bool; Kernels: Gpu.Ir.Kernel[]; Units: int; Modules: GpuShaderModule voption[]
+      Bindings: uint32; ConstantBytes: int }
+
+/// The contents given by one SET_CONSTANT_BUFFER, never modified. Compared by identity.
+[<ReferenceEquality>]
+type Constants = { Bytes: byte[] }
 
 [<Struct>]
 type VertexElement = { Slot: int; ElementOffset: uint32; ElementFormat: VertexFormat }
@@ -83,8 +178,11 @@ type VertexElement = { Slot: int; ElementOffset: uint32; ElementFormat: VertexFo
 [<RequireQualifiedAccess>]
 type Object =
     | Blend of ColorWriteMask * BlendState option
-    | Rasterizer
-    | DepthStencilAlpha
+    /// Whether the guest asked for the bottom edge rule, and for the scissor test.
+    | Rasterizer of bottomEdge: bool * scissor: bool
+    /// The enabled stencil test, and whether the guest gave the back face its own state. If
+    /// not, the front state and reference apply to both faces.
+    | DepthStencilAlpha of stencil: StencilState option * twoSided: bool
     | Shader of Shader
     | VertexElements of VertexElement[]
     | SamplerView of Resource * GpuTexture * GpuTextureView
@@ -99,7 +197,7 @@ type VertexBinding = { Stride: uint32; Offset: uint32; Source: Resource; Buffer:
 type Viewport = { X: float32; Y: float32; W: float32; H: float32; Near: float32; Far: float32; Kernel: int }
 
 /// Bindings are object handles, or zero. Destroying an object clears its bindings, so
-/// a nonzero one always names a live object of the right type.
+/// a nonzero one always names a live object of the right type. Arrays are never modified.
 type State =
     { Objects: Map<uint32, Object>
       ObjectCount: int
@@ -112,23 +210,45 @@ type State =
       FragmentShader: uint32
       VertexElements: uint32
       ColorSurface: uint32
-      /// Slot 0 of the fragment stage, the only one supported.
-      SamplerView: uint32
-      SamplerState: uint32
+      DepthSurface: uint32
+      FrontStencilRef: byte
+      BackStencilRef: byte
+      /// SamplerSlots elements, indexed by set 0 binding.
+      SamplerViews: uint32[]
+      SamplerStates: uint32[]
+      FragmentConstants: Constants voption
+      VertexConstants: Constants voption
       Viewport: Viewport voption
-      VertexBuffers: VertexBinding voption[] }
+      /// Minimum x and y, then exclusive maximum x and y, never less than the minimum. Not
+      /// limited to any target.
+      Scissor: struct (uint32 * uint32 * uint32 * uint32) voption
+      VertexBuffers: VertexBinding voption[]
+      IndexBuffer: IndexBinding voption }
 
 let private emptyState =
     { Objects = Map.empty; ObjectCount = 0; ShaderCount = 0; ShaderUnits = 0
       Blend = 0u; Rasterizer = 0u; DepthStencilAlpha = 0u
       VertexShader = 0u; FragmentShader = 0u; VertexElements = 0u; ColorSurface = 0u
-      SamplerView = 0u; SamplerState = 0u
-      Viewport = ValueNone; VertexBuffers = [||] }
+      DepthSurface = 0u; FrontStencilRef = 0uy; BackStencilRef = 0uy
+      SamplerViews = Array.zeroCreate SamplerSlots; SamplerStates = Array.zeroCreate SamplerSlots
+      FragmentConstants = ValueNone; VertexConstants = ValueNone
+      Viewport = ValueNone; Scissor = ValueNone; VertexBuffers = [||]; IndexBuffer = ValueNone }
 
 /// Sub-contexts have separate objects and bindings but share resources. Zero always exists.
 type Session = { Current: uint32; SubContexts: Map<uint32, State> }
 
 let emptySession = { Current = 0u; SubContexts = Map.ofList [ 0u, emptyState ] }
+
+/// A texture a draw samples, as bound when it was decoded, and its set 0 binding.
+type Sample = { Binding: uint32; Texture: GpuTexture; View: GpuTextureView; Sampler: SamplerDescriptor }
+
+/// What a draw reads through set 0: exactly the bindings its pipeline needs. Compares
+/// samples by value and constants by identity.
+type DrawBindings =
+    { /// In ascending order of binding. None is the target's own texture.
+      Samples: Sample[]
+      Fragment: Constants voption
+      Vertex: Constants voption }
 
 /// Everything a pipeline depends on. Compares shaders by identity and layouts by value.
 type PipelineKey =
@@ -138,46 +258,120 @@ type PipelineKey =
       Layouts: VertexBufferLayout[]
       Mask: ColorWriteMask
       Blend: BlendState option
-      /// Whether the fragment shader reads a combined image and sampler at binding 0.
-      Sampled: bool }
+      /// Whether a depth/stencil buffer is attached, even if no test uses it.
+      HasDepth: bool
+      /// The enabled stencil test. Its reference is dynamic: see DrawCall.StencilRef.
+      Stencil: StencilState option
+      /// Bit n is set if a shader needs set 0 binding n: combined images and samplers at 0
+      /// to 7 (fragment) and 8 to 15 (vertex), constants at 16 (fragment) and 17 (vertex).
+      Bindings: uint32 }
 
-/// The texture a draw samples, as bound when it was decoded.
-type Sample = { Texture: GpuTexture; View: GpuTextureView; Sampler: SamplerDescriptor }
+/// Float32 components that a vertex shader input of this format fetches.
+let private vertexComponents format : int =
+    match format with
+    | VertexFormat.Float32 -> 1
+    | VertexFormat.Float32x2 -> 2
+    | VertexFormat.Float32x3 -> 3
+    | VertexFormat.Float32x4 | VertexFormat.Unorm8x4 -> 4
+    | _ -> reject "Unsupported vertex format"
+
+/// The pipeline's vertex kernel with inputs as wide as its vertex formats, or Rejected.
+/// Translates the kernel each time, so call this only to create a pipeline. The shader's own
+/// kernels and modules are unaffected, and if every input has four components, the result
+/// is the shader's kernel itself.
+let specializedVertex (key: PipelineKey) : Gpu.Ir.Kernel =
+    // Zero is not a valid width, so an input without an attribute is rejected.
+    let widths: int[] = Array.zeroCreate MaxVertexSlots
+    for layout in key.Layouts do
+        for attribute in layout.Attributes do
+            widths[int attribute.ShaderLocation] <- vertexComponents attribute.Format
+    accept (Gpu.TgsiReader.specializeVertexInputs key.Vertex.Kernels[key.Kernel] widths)
 
 type DrawCall =
     { Target: GpuTextureView
+      /// Present exactly if Pipeline.HasDepth.
+      Depth: DepthTarget voption
+      /// For both faces. Zero without a stencil test.
+      StencilRef: byte
       Pipeline: PipelineKey
-      /// Present exactly when the pipeline is Sampled. Never the target's own texture.
-      Sample: Sample voption
+      Bindings: DrawBindings
       Area: Viewport
       /// Buffer and offset for each of the pipeline's layouts.
       Buffers: struct (GpuBuffer * uint64)[]
+      /// X, y, width and height in target pixels: within the target and never empty.
+      /// ValueNone if the scissor test is disabled.
+      Scissor: struct (uint32 * uint32 * uint32 * uint32) voption
+      /// Whether the vertices are a triangle fan, of Count - 2 triangles, instead of a list.
+      /// If so, First is at most Int32.MaxValue, so it can be a base vertex.
+      Fan: bool
+      /// For an indexed list, never a fan: the index buffer, the base vertex added to each
+      /// index, and the highest sum, at most Int32.MaxValue, whose attributes are all within
+      /// their buffers. The Count indices are within the index buffer, but their values are
+      /// unchecked: the executor must require every sum to be from zero to that limit.
+      Index: struct (IndexBinding * int32 * uint32) voption
+      /// Vertices, or indices if Index is present. At least 3, and a multiple of 3 for a list.
       Count: uint32
+      /// Zero if Index is present, whose offset already locates the first index.
       First: uint32 }
 
 [<RequireQualifiedAccess>]
 type Operation =
-    | Clear of GpuTextureView * Color4
+    /// Color attachment, its clear value, depth/stencil attachment, its clear depth and clear
+    /// stencil. An aspect without a clear value keeps its contents. The depth/stencil
+    /// attachment is present exactly if at least one of its aspects is cleared.
+    | Clear of GpuTextureView * Color4 voption * DepthTarget voption * float32 voption * uint32 voption
     | Draw of DrawCall
 
 /// What a stream would execute.
 type Staged() =
+    /// Whether the last draw was scissored, so that the next one has to change that.
+    let mutable scissored = false
     member val Operations = ResizeArray<Operation>()
     member val Pipelines = HashSet<PipelineKey>()
-    /// Every resource that Operations clear or draw to.
+    /// Every color resource that Operations clear or draw to, never a depth/stencil one.
     member val Targets = HashSet<Resource>()
     member val Vertices = 0UL with get, set
     member val Pixels = 0UL with get, set
     member val ShaderUnits = 0 with get, set
+    /// Every distinct constant block that Operations read, and their total padded size.
+    member val Constants = HashSet<Constants>()
+    member val ConstantBytes = 0 with get, set
+    /// Textures of draws beyond the first of each, which count towards MaxOperations.
+    member val ExtraSamples = 0 with get, set
+    /// Index buffers, including those of fans, and scissor changes, which count towards
+    /// MaxOperations.
+    member val ExtraCommands = 0 with get, set
 
-    /// Layers is how many times the operation can cover the whole target.
+    member private this.AddConstants(constants: Constants voption) =
+        match constants with
+        | ValueSome block when this.Constants.Add block ->
+            let padded = (block.Bytes.Length + ConstantAlignment - 1) / ConstantAlignment * ConstantAlignment
+            this.ConstantBytes <- this.ConstantBytes + padded
+            check (this.ConstantBytes <= MaxStreamConstantBytes) "Stream exceeds the constant buffer limit"
+        | _ -> ()
+
+    /// Target is the color buffer, charged for even if only depth or stencil is cleared: a
+    /// depth/stencil buffer has the same size. Layers is how many times the operation can
+    /// cover the whole target.
     member this.Add(target: Resource, layers: uint32, operation: Operation) =
+        match operation with
+        | Operation.Draw call ->
+            this.AddConstants call.Bindings.Fragment
+            this.AddConstants call.Bindings.Vertex
+            this.ExtraSamples <- this.ExtraSamples + max 0 (call.Bindings.Samples.Length - 1)
+            if call.Fan || call.Index.IsSome then this.ExtraCommands <- this.ExtraCommands + 1
+            if call.Scissor.IsSome || scissored then this.ExtraCommands <- this.ExtraCommands + 1
+            scissored <- call.Scissor.IsSome
+        | Operation.Clear _ -> ()
         // Targets have at most 2^24 pixels and draws fewer than 2^21 triangles, and
         // Pixels is within its limit before each addition, so this cannot wrap.
         this.Pixels <- this.Pixels + uint64 layers * uint64 target.Width * uint64 target.Height
-        check (this.Operations.Count < MaxOperations && this.Pixels <= MaxPixels) "Stream exceeds the drawing limit"
+        let used = this.Operations.Count + this.ExtraSamples + this.ExtraCommands
+        check (used < MaxOperations && this.Pixels <= MaxPixels) "Stream exceeds the drawing limit"
         this.Operations.Add operation
-        this.Targets.Add target |> ignore
+        match operation with
+        | Operation.Clear(_, ValueNone, _, _, _) -> ()
+        | _ -> this.Targets.Add target |> ignore
 
 // --- packets ----------------------------------------------------------------
 
@@ -234,22 +428,86 @@ let private createRasterizer (p: Packet) =
     let bits = List.fold (fun word bit -> word ||| (1u <<< bit)) 0u
     let required = bits [ 1; 29 ] // depth_clip, half_pixel_center
     // flatshade_first, the point sprite modes, front_ccw, clamp_fragment_color (the target
-    // clamps anyway), point_size_per_vertex and line_last_pixel. Not bottom_edge_rule (30):
-    // it changes which pixels a triangle covers, and the device has no such option.
+    // clamps anyway), point_size_per_vertex and line_last_pixel.
     let ignored = bits [ 4; 6; 7; 15; 17; 24; 28 ]
-    check (p[1] &&& ~~~ignored = required) "Unsupported rasterizer state"
+    // The device has no option for bottom_edge_rule, so each draw checks it.
+    let scissor, bottomEdge = bits [ 14 ], bits [ 30 ]
+    check (p[1] &&& ~~~(ignored ||| scissor ||| bottomEdge) = required) "Unsupported rasterizer state"
     // The low bits are the line stipple pattern and factor, the rest user clip planes.
     check (p[3] = 0u && p[4] >>> 24 = 0u) "Unsupported rasterizer state"
     for i in [ 2; 5; 6; 7; 8 ] do float p[i] |> ignore
-    Object.Rasterizer
+    Object.Rasterizer((p[1] &&& bottomEdge <> 0u), (p[1] &&& scissor <> 0u))
+
+/// One face of the stencil state, whose fields have no invalid values. Bit 0 enables it.
+let private stencilFace (word: uint32) : StencilFaceState =
+    let operation shift =
+        match (word >>> shift) &&& 7u with
+        | 0u -> StencilOperation.Keep
+        | 1u -> StencilOperation.Zero
+        | 2u -> StencilOperation.Replace
+        | 3u -> StencilOperation.IncrementClamp
+        | 4u -> StencilOperation.DecrementClamp
+        | 5u -> StencilOperation.IncrementWrap
+        | 6u -> StencilOperation.DecrementWrap
+        | _ -> StencilOperation.Invert
+    let compare =
+        match (word >>> 1) &&& 7u with
+        | 0u -> CompareFunction.Never
+        | 1u -> CompareFunction.Less
+        | 2u -> CompareFunction.Equal
+        | 3u -> CompareFunction.LessEqual
+        | 4u -> CompareFunction.Greater
+        | 5u -> CompareFunction.NotEqual
+        | 6u -> CompareFunction.GreaterEqual
+        | _ -> CompareFunction.Always
+    { Compare = compare
+      FailOp = operation 4
+      DepthFailOp = operation 10
+      PassOp = operation 7
+      ReadMask = byte ((word >>> 13) &&& 0xFFu)
+      WriteMask = byte ((word >>> 21) &&& 0xFFu) }
 
 let private createDepthStencilAlpha (p: Packet) =
     p.Exactly 5
     // The write mask and function of a disabled test have no effect.
     check (p[1] &&& ~~~0xE1Eu = 0u) "Depth and alpha tests are not supported"
-    for i in 2 .. 3 do check (p[i] &&& 0xE0000001u = 0u) "Stencil tests are not supported"
+    // Mesa leaves stale fields in a disabled face, but the reserved bits are always zero.
+    for i in 2 .. 3 do check (p[i] >>> 29 = 0u) "Invalid stencil state"
     float p[4] |> ignore
-    Object.DepthStencilAlpha
+    let frontEnabled, backEnabled = (p[2] &&& 1u <> 0u), (p[3] &&& 1u <> 0u)
+    check (frontEnabled || not backEnabled) "Stencil test of only the back face is not supported"
+    if not frontEnabled then Object.DepthStencilAlpha(Option.None, false)
+    else
+        // Different faces would depend on the winding, which the rasterizer state ignores.
+        let front = stencilFace p[2]
+        check (not backEnabled || stencilFace p[3] = front) "Different stencil tests per face are not supported"
+        let stencil: StencilState = { Front = front; Back = front }
+        Object.DepthStencilAlpha(Some stencil, backEnabled)
+
+/// The first sampler slot of the vertex or fragment stage.
+let private firstSlot isVertex = if isVertex then StageSlots else 0
+
+/// Mask of the set 0 bindings a kernel needs, all of which must be supported.
+let private shaderBindings isVertex constantBytes (kernel: Gpu.Ir.Kernel) : uint32 =
+    check kernel.Buffers.IsEmpty "Shader buffers are not supported"
+    let constantBinding = if isVertex then VertexConstantBinding else FragmentConstantBinding
+    let constants =
+        match kernel.Uniforms with
+        | [] ->
+            check (constantBytes = 0) "Invalid shader constant size"
+            0u
+        | [ uniform ] when uniform.Set = 0 && uniform.Binding = constantBinding ->
+            check (constantBytes >= 16 && constantBytes <= MaxConstantBytes && constantBytes % 16 = 0) "Invalid shader constant size"
+            1u <<< constantBinding
+        | _ -> reject "Only constant buffer 0 is supported"
+    let first = firstSlot isVertex
+    let mutable mask = constants
+    for texture in kernel.Textures do
+        check (texture.Binding >= first && texture.Binding < first + StageSlots) "Unsupported shader texture slot"
+        let bit = 1u <<< texture.Binding
+        check (mask &&& bit = 0u) "Duplicate shader texture slot"
+        mask <- mask ||| bit
+    mask
 
 let private createShader (p: Packet) =
     check (p.Length > 5) "Invalid packet length"
@@ -262,26 +520,27 @@ let private createShader (p: Packet) =
     check (p[3] > 0u && p[3] <= MaxShaderTokens) "Invalid shader token count"
     check (p[4] = 0u) "Stream output is not supported"
     let text = StringBuilder(size)
-    for i in 0 .. 4 * (p.Length - 5) - 1 do
+    // The size includes the terminator. Mesa leaves the up to 3 bytes after it uninitialized,
+    // so they are ignored.
+    for i in 0 .. size - 1 do
         let c = (p[5 + i / 4] >>> (8 * (i % 4))) &&& 0xFFu
         if i < size - 1 then
             check (c > 0u && c < 128u) "Shader text is not ASCII"
             text.Append(char c) |> ignore
-        else check (c = 0u) "Shader text is not terminated and padded with zeros"
+        else check (c = 0u) "Shader text is not terminated with a zero"
     let text = text.ToString()
     let isVertex = (stage = 0u)
     let irStage = if isVertex then Gpu.Ir.Stage.Vertex else Gpu.Ir.Stage.Fragment
-    let kernel = accept (Gpu.TgsiReader.readCounted irStage p[3] text)
+    let struct (kernel, constantBytes) = accept (Gpu.TgsiReader.readCountedWithLayout irStage p[3] text)
     let kernels = if isVertex then [| kernel; accept (Gpu.TgsiReader.readVertex true text) |] else [| kernel |]
+    let bindings = shaderBindings isVertex constantBytes kernel
     for kernel in kernels do
-        check (kernel.Uniforms.IsEmpty && kernel.Buffers.IsEmpty) "Shader buffers are not supported"
-        match kernel.Textures with
-        | [] -> ()
-        | [ texture ] when not isVertex && texture.Binding = 0 -> ()
-        | _ -> reject "Only fragment texture 0 is supported"
+        check (shaderBindings isVertex constantBytes kernel = bindings) "Shader variants need different bindings"
     // TgsiReader only produces straight-line code, so there are no nested blocks to count.
     let units = kernels |> Array.sumBy (fun kernel -> kernel.Body.Instrs.Length + kernel.NextId)
-    Object.Shader { IsVertex = isVertex; Kernels = kernels; Units = units; Modules = Array.create kernels.Length ValueNone }
+    Object.Shader
+        { IsVertex = isVertex; Kernels = kernels; Units = units; Modules = Array.create kernels.Length ValueNone
+          Bindings = bindings; ConstantBytes = constantBytes }
 
 let private createVertexElements (p: Packet) =
     let count = (p.Length - 1) / 4
@@ -295,6 +554,9 @@ let private createVertexElements (p: Packet) =
             check (slot < uint32 MaxVertexSlots) "Invalid vertex buffer index"
             let format =
                 match p[at + 3] with
+                | 28u -> VertexFormat.Float32
+                | 29u -> VertexFormat.Float32x2
+                | 30u -> VertexFormat.Float32x3
                 | 31u -> VertexFormat.Float32x4
                 | 67u -> VertexFormat.Unorm8x4
                 | _ -> reject "Unsupported vertex format"
@@ -303,11 +565,13 @@ let private createVertexElements (p: Packet) =
 let private createSamplerView resources (p: Packet) =
     p.Exactly 6
     let resource = find resources p[1]
-    check (resource.Bind &&& BindSamplerView <> 0u) "Resource cannot be sampled"
+    check (resource.Bind &&& BindSamplerView <> 0u && not (isDepthStencilFormat resource.Format)) "Resource cannot be sampled"
     // The top byte is the target: 2D, or zero from older guests, which means the resource's.
-    check (p[2] = 67u || p[2] = (67u ||| (2u <<< 24))) "Unsupported sampler view format or target"
+    // The rest is the format, which cannot be reinterpreted.
+    check (p[2] = resource.Format || p[2] = (resource.Format ||| (2u <<< 24))) "Unsupported sampler view format or target"
     check (p[3] = 0u && p[4] = 0u) "Unsupported sampler view layers or levels"
-    check (p[5] = 0x688u) "Unsupported sampler view swizzle"
+    // RGBA or, where alpha is always one anyway, RGB1.
+    check (p[5] = 0x688u || (isOpaque resource.Format && p[5] = 0xA88u)) "Unsupported sampler view swizzle"
     match resource.Storage with
     | Storage.Target(texture, view) -> Object.SamplerView(resource, texture, view)
     | Storage.Buffer _ -> reject "Sampler view of a buffer"
@@ -340,8 +604,11 @@ let private createSamplerState (p: Packet) =
 let private createSurface resources (p: Packet) =
     p.Exactly 5
     let resource = find resources p[1]
-    check (resource.Bind &&& BindRenderTarget <> 0u) "Resource cannot be rendered to"
-    check (p[2] = 67u && p[3] = 0u && p[4] = 0u) "Unsupported surface format, level or layers"
+    let renderable =
+        if isDepthStencilFormat resource.Format then resource.Bind = BindDepthStencil
+        else resource.Bind &&& BindRenderTarget <> 0u
+    check renderable "Resource cannot be rendered to"
+    check (p[2] = resource.Format && p[3] = 0u && p[4] = 0u) "Unsupported surface format, level or layers"
     match resource.Storage with
     | Storage.Target(_, view) -> Object.Surface(resource, view)
     | Storage.Buffer _ -> reject "Surface of a buffer"
@@ -384,8 +651,8 @@ let private createObject resources (staged: Staged) (state: State) kind (p: Pack
 let private objectType (value: Object) =
     match value with
     | Object.Blend _ -> 1u
-    | Object.Rasterizer -> 2u
-    | Object.DepthStencilAlpha -> 3u
+    | Object.Rasterizer _ -> 2u
+    | Object.DepthStencilAlpha _ -> 3u
     | Object.Shader _ -> 4u
     | Object.VertexElements _ -> 5u
     | Object.SamplerView _ -> 6u
@@ -427,27 +694,68 @@ let private destroyObject (state: State) kind (p: Packet) : State =
         FragmentShader = unbind state.FragmentShader
         VertexElements = unbind state.VertexElements
         ColorSurface = unbind state.ColorSurface
-        SamplerView = unbind state.SamplerView
-        SamplerState = unbind state.SamplerState }
+        DepthSurface = unbind state.DepthSurface
+        SamplerViews = Array.map unbind state.SamplerViews
+        SamplerStates = Array.map unbind state.SamplerStates }
 
-/// The one handle, or zero, of a command that binds slots of a shader stage.
-let private fragmentSlot (p: Packet) =
-    p.Exactly 3
-    check (p[0] = 1u && p[1] = 0u) "Only fragment texture 0 is supported"
-    p[2]
+/// Check the shape of a command that binds slots: stage, first slot, then one or more
+/// handles or zeros for consecutive slots of that stage, which has this many.
+let private checkSlots slots (p: Packet) =
+    check (p.Length >= 3) "Invalid packet length"
+    check (p[1] < uint32 slots && p.Length - 2 <= slots - int p[1]) "Unsupported sampler slot"
+
+/// A copy of the bound handles with those of the packet, which passed checkSlots, applied.
+/// Those past the supported slots are skipped, so the caller must require them to be zero.
+let private replaceSlots (bound: uint32[]) (p: Packet) : uint32[] =
+    let replaced = Array.copy bound
+    let start = int p[1]
+    let first = firstSlot (p[0] = 0u) + start
+    for i in 0 .. min (p.Length - 2) (StageSlots - start) - 1 do replaced[first + i] <- p[i + 2]
+    replaced
 
 let private setSamplerViews resources (state: State) (p: Packet) : State =
-    let handle = fragmentSlot p
-    if handle <> 0u then
-        match lookup state 6u handle with
-        | Object.SamplerView(resource, _, _) when isLive resources resource -> ()
-        | _ -> reject "Sampler view of a destroyed resource"
-    { state with SamplerView = handle }
+    checkSlots StageSlots p
+    check (p[0] <= 1u) "Only vertex and fragment textures are supported"
+    for i in 2 .. p.Length - 1 do
+        if p[i] <> 0u then
+            match lookup state 6u p[i] with
+            | Object.SamplerView(resource, _, _) when isLive resources resource -> ()
+            | _ -> reject "Sampler view of a destroyed resource"
+    { state with SamplerViews = replaceSlots state.SamplerViews p }
 
 let private bindSamplerStates (state: State) (p: Packet) : State =
-    let handle = fragmentSlot p
-    if handle <> 0u then lookup state 7u handle |> ignore
-    { state with SamplerState = handle }
+    checkSlots GalliumSamplers p
+    check (p[0] <= MaxShaderStage) "Invalid shader stage"
+    // A range that reaches an unsupported slot or stage can only unbind.
+    let bindable = p[0] <= 1u && int p[1] + p.Length - 2 <= StageSlots
+    for i in 2 .. p.Length - 1 do
+        if p[i] <> 0u then
+            check bindable "Unsupported sampler stage or slot"
+            lookup state 7u p[i] |> ignore
+    // Nothing can be bound to the other stages, so unbinding them is complete.
+    if p[0] <= 1u then { state with SamplerStates = replaceSlots state.SamplerStates p }
+    else state
+
+/// Stage and slot, then the contents as whole float4 registers, or nothing to unbind.
+/// The values are raw bits: any float is allowed.
+let private setConstantBuffer (state: State) (p: Packet) : State =
+    check (p.Length >= 2) "Invalid packet length"
+    let count = p.Length - 2
+    if p[0] <= 1u && p[1] = 0u then
+        check (count % 4 = 0 && count <= MaxConstantBytes / 4) "Invalid constant buffer size"
+        let constants: Constants voption =
+            if count = 0 then ValueNone
+            else
+                let bytes: byte[] = Array.zeroCreate (4 * count)
+                for i in 0 .. count - 1 do
+                    BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(bytes, 4 * i, 4), p[2 + i])
+                ValueSome { Bytes = bytes }
+        if p[0] = 0u then { state with VertexConstants = constants }
+        else { state with FragmentConstants = constants }
+    else
+        // Nothing can be bound to the other stages and slots, so unbinding them is complete.
+        check (count = 0 && p[0] <= MaxShaderStage && p[1] <= MaxConstantIndex) "Unsupported constant buffer stage or slot"
+        state
 
 let private bindShader (state: State) (p: Packet) =
     p.Exactly 2
@@ -479,17 +787,42 @@ let private setViewport (state: State) (p: Packet) =
     check (unit viewport.Near && unit viewport.Far) "Invalid viewport depth range"
     { state with Viewport = ValueSome viewport }
 
+/// First slot, then x in the low and y in the high half of the minimum and the maximum.
+let private setScissor (state: State) (p: Packet) : State =
+    p.Exactly 3
+    check (p[0] = 0u) "Only one scissor rectangle is supported"
+    let minX, minY = (p[1] &&& 0xFFFFu), (p[1] >>> 16)
+    let maxX, maxY = (p[2] &&& 0xFFFFu), (p[2] >>> 16)
+    check (maxX >= minX && maxY >= minY) "Invalid scissor rectangle"
+    { state with Scissor = ValueSome(struct (minX, minY, maxX, maxY)) }
+
 let private setFramebuffer resources (state: State) (p: Packet) =
     check (p.Length >= 2) "Invalid packet length"
     check (p[0] <= 1u) "Multiple color buffers are not supported"
     p.Exactly(2 + int p[0])
-    check (p[1] = 0u) "Depth buffers are not supported"
-    let handle = if p[0] = 0u then 0u else p[2]
-    if handle <> 0u then
+    let depthHandle = p[1]
+    let colorHandle = if p[0] = 0u then 0u else p[2]
+    let surface handle : Resource =
         match lookup state 8u handle with
-        | Object.Surface(resource, _) when isLive resources resource -> ()
+        | Object.Surface(resource, _) when isLive resources resource -> resource
         | _ -> reject "Surface of a destroyed resource"
-    { state with ColorSurface = handle }
+    if colorHandle = 0u then check (depthHandle = 0u) "A depth buffer without a color buffer is not supported"
+    else
+        let color = surface colorHandle
+        check (not (isDepthStencilFormat color.Format)) "Depth surface bound as a color buffer"
+        if depthHandle <> 0u then
+            let depth = surface depthHandle
+            check (isDepthStencilFormat depth.Format) "Color surface bound as a depth buffer"
+            // Resources attached by several contexts share Attachments.
+            check (not (obj.ReferenceEquals(color.Attachments, depth.Attachments))) "Color and depth buffers are the same resource"
+            check (color.Width = depth.Width && color.Height = depth.Height) "Color and depth buffers differ in size"
+    { state with ColorSurface = colorHandle; DepthSurface = depthHandle }
+
+/// Front reference in the low byte, back in the next.
+let private setStencilRef (state: State) (p: Packet) : State =
+    p.Exactly 1
+    check (p[0] <= 0xFFFFu) "Invalid stencil reference"
+    { state with FrontStencilRef = byte (p[0] &&& 0xFFu); BackStencilRef = byte (p[0] >>> 8) }
 
 let private setVertexBuffers resources (state: State) (p: Packet) =
     let count = p.Length / 3
@@ -507,69 +840,196 @@ let private setVertexBuffers resources (state: State) (p: Packet) =
                 | Storage.Target _ -> reject "Vertex buffer is a texture")
     { state with VertexBuffers = bindings }
 
+/// Zero alone to unbind, or resource, index size and byte offset. The same resource may also
+/// be bound as a vertex buffer.
+let private setIndexBuffer resources (state: State) (p: Packet) : State =
+    check (p.Length > 0) "Invalid packet length"
+    if p[0] = 0u then
+        p.Exactly 1
+        { state with IndexBuffer = ValueNone }
+    else
+        p.Exactly 3
+        let resource = find resources p[0]
+        let size, offset = p[1], p[2]
+        let format =
+            match size with
+            | 2u -> IndexFormat.Uint16
+            | 4u -> IndexFormat.Uint32
+            | _ -> reject "Unsupported index size"
+        check (resource.Bind = BindIndexBuffer) "Resource is not an index buffer"
+        check (uint64 offset < resource.Bytes && offset % size = 0u) "Invalid index buffer offset"
+        match resource.Storage with
+        | Storage.Buffer buffer ->
+            let binding: IndexBinding = { Source = resource; Buffer = buffer; Format = format; Offset = uint64 offset }
+            { state with IndexBuffer = ValueSome binding }
+        | Storage.Target _ -> reject "Index buffer is a texture"
+
 let private colorTarget (state: State) =
     match lookup state 8u state.ColorSurface with
     | Object.Surface(resource, view) -> struct (resource, view)
     | _ -> reject "No color buffer is bound"
 
+let private depthTarget (state: State) : DepthTarget voption =
+    if state.DepthSurface = 0u then ValueNone
+    else
+        match lookup state 8u state.DepthSurface with
+        | Object.Surface(resource, view) ->
+            let target: DepthTarget = { Source = resource; View = view }
+            ValueSome target
+        | _ -> reject "No depth buffer is bound"
+
 /// SET_FRAMEBUFFER_STATE_NO_ATTACH, which Mesa also sends after binding a color buffer.
-/// Accepted only then, and only if it repeats that buffer's size.
+/// Accepted only if it repeats that buffer's size or, with nothing attached, is all zero.
 let private checkNoAttach (state: State) (p: Packet) =
     p.Exactly 2
-    let struct (resource, _) = colorTarget state
-    check (p[0] &&& 0xFFFFu = resource.Width && p[0] >>> 16 = resource.Height) "Framebuffer size does not match the color buffer"
-    // Layers, then samples. Zero and one both mean a plain framebuffer.
-    check (p[1] &&& 0xFFFFu <= 1u && p[1] >>> 16 <= 1u) "Layered and multisampled framebuffers are not supported"
+    let reset = p[0] = 0u && p[1] = 0u && state.ColorSurface = 0u && state.DepthSurface = 0u
+    if not reset then
+        let struct (resource, _) = colorTarget state
+        check (p[0] &&& 0xFFFFu = resource.Width && p[0] >>> 16 = resource.Height) "Framebuffer size does not match the color buffer"
+        // Layers, then samples. Zero and one both mean a plain framebuffer.
+        check (p[1] &&& 0xFFFFu <= 1u && p[1] >>> 16 <= 1u) "Layered and multisampled framebuffers are not supported"
 
 let private clear (staged: Staged) (state: State) (p: Packet) =
     p.Exactly 8
-    check (p[0] = 4u) "Only the color buffer can be cleared"
+    check (p[0] <> 0u && p[0] <= 7u) "Unsupported clear buffers"
+    let clearsDepth, clearsStencil, clearsColor = (p[0] &&& 1u <> 0u), (p[0] &&& 2u <> 0u), (p[0] &&& 4u <> 0u)
+    // Values are checked even for buffers that are not cleared.
     let channel i = Math.Clamp(float p[i], 0f, 1f)
     let color = { R = channel 1; G = channel 2; B = channel 3; A = channel 4 }
     let depth = BitConverter.UInt64BitsToDouble(uint64 p[5] ||| (uint64 p[6] <<< 32))
     check (Double.IsFinite depth && p[7] <= 255u) "Invalid clear value"
+    check (not clearsDepth || (depth >= 0.0 && depth <= 1.0)) "Invalid clear depth"
     let struct (resource, view) = colorTarget state
-    staged.Add(resource, 1u, Operation.Clear(view, color))
+    let color = if isOpaque resource.Format then { color with A = 1f } else color
+    let target = if clearsDepth || clearsStencil then depthTarget state else ValueNone
+    check (target.IsSome || not (clearsDepth || clearsStencil)) "No depth buffer is bound"
+    let clearColor: Color4 voption = if clearsColor then ValueSome color else ValueNone
+    let clearDepth: float32 voption = if clearsDepth then ValueSome(float32 depth) else ValueNone
+    let clearStencil: uint32 voption = if clearsStencil then ValueSome p[7] else ValueNone
+    staged.Add(resource, 1u, Operation.Clear(view, clearColor, target, clearDepth, clearStencil))
 
 let private vertexBytes format =
     match format with
     | VertexFormat.Unorm8x4 -> 4UL
-    | _ -> 16UL
+    | _ -> 4UL * uint64 (vertexComponents format)
+
+/// The highest vertex, at most Int32.MaxValue, that every attribute can be fetched for.
+/// Rejects the draw if there is none.
+let private highestVertex (bindings: VertexBinding[]) (layouts: VertexBufferLayout[]) : uint32 =
+    let mutable highest = uint64 Int32.MaxValue
+    for i in 0 .. bindings.Length - 1 do
+        let bytes = bindings[i].Source.Bytes
+        let stride = layouts[i].ArrayStride
+        for attribute in layouts[i].Attributes do
+            // Where the attribute of vertex zero ends. Every term is far below 2^64.
+            let finish = uint64 bindings[i].Offset + attribute.Offset + vertexBytes attribute.Format
+            check (finish <= bytes) "Draw exceeds a vertex buffer"
+            // With a stride of zero, every vertex fetches the same bytes.
+            if stride <> 0UL then highest <- min highest ((bytes - finish) / stride)
+    uint32 highest
+
+let private noBindings: DrawBindings = { Samples = [||]; Fragment = ValueNone; Vertex = ValueNone }
+
+/// What the shaders read of the bound textures, samplers and constants. Whatever else is
+/// bound has no effect.
+let private resolveBindings (target: Resource) (state: State) (vertex: Shader) (fragment: Shader) : DrawBindings =
+    let used = vertex.Bindings ||| fragment.Bindings
+    let sample slot : Sample =
+        match lookup state 6u state.SamplerViews[slot], lookup state 7u state.SamplerStates[slot] with
+        | Object.SamplerView(source, texture, view), Object.SamplerState sampler ->
+            check (not (obj.ReferenceEquals(source, target))) "Draw samples its own color buffer"
+            { Binding = uint32 slot; Texture = texture; View = view; Sampler = sampler }
+        | _ -> reject "No texture or sampler is bound"
+    let constants (shader: Shader) (bound: Constants voption) : Constants voption =
+        if shader.ConstantBytes = 0 then ValueNone
+        else
+            match bound with
+            | ValueSome block ->
+                check (block.Bytes.Length >= shader.ConstantBytes) "Constant buffer is too small for the shader"
+                bound
+            | ValueNone -> reject "No constant buffer is bound"
+    if used = 0u then noBindings
+    else
+        { Samples =
+            (if used &&& ((1u <<< SamplerSlots) - 1u) = 0u then noBindings.Samples
+             else [| for slot in 0 .. SamplerSlots - 1 do if used &&& (1u <<< slot) <> 0u then sample slot |])
+          Fragment = constants fragment state.FragmentConstants
+          Vertex = constants vertex state.VertexConstants }
 
 let private draw (staged: Staged) (state: State) (p: Packet) =
     p.Exactly 12
     let first, count = p[0], p[1]
-    check (p[2] = 4u) "Only triangle lists are supported"
-    check (p[3] = 0u && p[5] = 0u && p[7] = 0u) "Indexed drawing is not supported"
+    let fan = (p[2] = 6u)
+    check (fan || p[2] = 4u) "Only triangle lists and fans are supported"
+    check (p[3] <= 1u) "Invalid indexed flag"
+    let indexed = (p[3] = 1u)
+    check (not (indexed && fan)) "Indexed triangle fans are not supported"
+    check (indexed || p[5] = 0u) "Base vertex without indices is not supported"
+    check (p[7] = 0u) "Primitive restart is not supported"
     check (p[4] = 1u && p[6] = 0u) "Instanced drawing is not supported"
-    // The restart index (word 8) has no effect while restart is disabled.
+    // The restart index (word 8) has no effect while restart is disabled. The index bounds
+    // are only hints, so nothing relies on them.
     check (p[9] <= p[10]) "Invalid index bounds"
     check (p[11] = 0u) "Drawing from stream output is not supported"
     check (uint64 first + uint64 count <= 0x100000000UL) "Draw range overflow"
-    staged.Vertices <- staged.Vertices + uint64 count
+    check (not fan || first <= uint32 Int32.MaxValue) "First vertex of a fan is too large"
+    let triangles =
+        if not fan then count / 3u
+        elif count < 3u then 0u
+        else count - 2u
+    staged.Vertices <- staged.Vertices + (if fan then 3UL * uint64 triangles else uint64 count)
     check (staged.Vertices <= MaxVertices) "Stream exceeds the vertex limit"
+    // The offset of the binding already includes the first index: Mesa sends both, and
+    // virglrenderer ignores the one in the draw.
+    let indices: IndexBinding voption =
+        if not indexed then ValueNone
+        else
+            match state.IndexBuffer with
+            | ValueSome binding ->
+                let size =
+                    match binding.Format with
+                    | IndexFormat.Uint16 -> 2UL
+                    | IndexFormat.Uint32 -> 4UL
+                // The offset is below 2^32 and the size of the indices below 2^34.
+                check (binding.Offset + uint64 count * size <= binding.Source.Bytes) "Draw exceeds the index buffer"
+                ValueSome binding
+            | ValueNone -> reject "No index buffer is bound"
 
     let struct (resource, view) = colorTarget state
-    lookup state 2u state.Rasterizer |> ignore
-    lookup state 3u state.DepthStencilAlpha |> ignore
+    let struct (bottomEdge, scissorEnabled) =
+        match lookup state 2u state.Rasterizer with
+        | Object.Rasterizer(bottomEdge, scissor) -> struct (bottomEdge, scissor)
+        | _ -> reject "No rasterizer state is bound"
+    // Clamping both ends keeps their order, so the differences cannot wrap.
+    let scissor: struct (uint32 * uint32 * uint32 * uint32) voption =
+        if not scissorEnabled then ValueNone
+        else
+            match state.Scissor with
+            | ValueSome(struct (minX, minY, maxX, maxY)) ->
+                let x, y = min minX resource.Width, min minY resource.Height
+                let right, bottom = min maxX resource.Width, min maxY resource.Height
+                ValueSome(struct (x, y, right - x, bottom - y))
+            | ValueNone -> reject "No scissor rectangle is set"
+    let depth = depthTarget state
+    let stencil =
+        match lookup state 3u state.DepthStencilAlpha with
+        | Object.DepthStencilAlpha(stencil, twoSided) ->
+            check (stencil.IsNone || depth.IsSome) "Stencil test without a stencil buffer"
+            check (not twoSided || state.FrontStencilRef = state.BackStencilRef) "Different stencil references per face are not supported"
+            stencil
+        | _ -> reject "No depth and stencil state is bound"
     let struct (mask, blend) =
         match lookup state 1u state.Blend with
         | Object.Blend(mask, blend) -> struct (mask, blend)
         | _ -> reject "No blend state is bound"
+    // Keeps the alpha of an X format at one. Blending still uses the source alpha.
+    let mask = if isOpaque resource.Format then mask &&& ~~~ColorWriteMask.Alpha else mask
     let shader handle =
         match lookup state 4u handle with
         | Object.Shader shader -> shader
         | _ -> reject "No shader is bound"
     let vertex, fragment = shader state.VertexShader, shader state.FragmentShader
-    // Whatever is bound has no effect on a shader that does not sample.
-    let sample: Sample voption =
-        if fragment.Kernels[0].Textures.IsEmpty then ValueNone
-        else
-            match lookup state 6u state.SamplerView, lookup state 7u state.SamplerState with
-            | Object.SamplerView(source, texture, view), Object.SamplerState sampler ->
-                check (not (obj.ReferenceEquals(source, resource))) "Draw samples its own color buffer"
-                ValueSome { Texture = texture; View = view; Sampler = sampler }
-            | _ -> reject "No texture or sampler is bound"
+    let drawBindings = resolveBindings resource state vertex fragment
     let elements =
         match lookup state 5u state.VertexElements with
         | Object.VertexElements elements -> elements
@@ -578,6 +1038,8 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
         match state.Viewport with
         | ValueSome viewport -> viewport
         | ValueNone -> reject "No viewport is set"
+    // Mesa asks for the bottom edge rule exactly where it also flips y.
+    check (bottomEdge = (viewport.Kernel = 1)) "Edge rule does not match the viewport orientation"
 
     // Only what the shader reads is fetched. Buffers get consecutive pipeline slots.
     let attributes =
@@ -608,8 +1070,16 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
             layout) slots bindings
 
     // As in GL, trailing vertices that do not complete a triangle are ignored.
-    let count = count - count % 3u
-    if count > 0u then
+    let count =
+        if triangles = 0u then 0u
+        elif fan then count
+        else 3u * triangles
+    let index: struct (IndexBinding * int32 * uint32) voption =
+        match indices with
+        // The base vertex is signed.
+        | ValueSome binding when count > 0u -> ValueSome(struct (binding, int32 p[5], highestVertex bindings layouts))
+        | _ -> ValueNone
+    if count > 0u && not indexed then
         let last = uint64 first + uint64 count - 1UL
         Array.iter2 (fun (binding: VertexBinding) (layout: VertexBufferLayout) ->
             for attribute in layout.Attributes do
@@ -618,15 +1088,23 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
                 check (finish <= binding.Source.Bytes) "Draw exceeds a vertex buffer") bindings layouts
     let key: PipelineKey =
         { Vertex = vertex; Kernel = viewport.Kernel; Fragment = fragment; Layouts = layouts
-          Mask = mask; Blend = blend; Sampled = sample.IsSome }
+          Mask = mask; Blend = blend; HasDepth = depth.IsSome; Stencil = stencil
+          Bindings = vertex.Bindings ||| fragment.Bindings }
     if staged.Pipelines.Add key then
         check (staged.Pipelines.Count <= MaxPipelines) "Stream uses too many pipelines"
         accept (Gpu.TgsiReader.link vertex.Kernels[viewport.Kernel] fragment.Kernels[0])
-    if count > 0u then
+    let visible =
+        match scissor with
+        | ValueSome(struct (_, _, width, height)) -> width > 0u && height > 0u
+        | ValueNone -> true
+    if count > 0u && visible then
         let buffers = bindings |> Array.map (fun binding -> struct (binding.Buffer, uint64 binding.Offset))
         let call: DrawCall =
-            { Target = view; Pipeline = key; Sample = sample; Area = viewport; Buffers = buffers; Count = count; First = first }
-        staged.Add(resource, count / 3u, Operation.Draw call)
+            { Target = view; Depth = depth; StencilRef = (if stencil.IsSome then state.FrontStencilRef else 0uy)
+              Pipeline = key; Bindings = drawBindings; Area = viewport; Buffers = buffers
+              Scissor = scissor; Fan = fan; Index = index; Count = count
+              First = (if indexed then 0u else first) }
+        staged.Add(resource, triangles, Operation.Draw call)
 
 /// Check that shaders can be used together. Linking early has no other effect.
 let private linkShaders (state: State) (p: Packet) =
@@ -648,13 +1126,30 @@ let private checkInert command (p: Packet) =
     let floats count =
         p.Exactly count
         for i in 0 .. count - 1 do float p[i] |> ignore
+    // Stage, first slot, then descriptors of this many words, all zero. As these can never
+    // be bound, unbinding them is complete.
+    let unbinds words slots least =
+        check (p.Length >= 2 && (p.Length - 2) % words = 0) "Invalid packet length"
+        let count = (p.Length - 2) / words
+        check (count >= least && count <= slots) "Invalid shader resource count"
+        check (p[0] <= MaxShaderStage) "Invalid shader stage"
+        check (p[1] <= uint32 (slots - count)) "Invalid shader resource slot"
+        for i in 2 .. p.Length - 1 do check (p[i] = 0u) "Shader buffers and images are not supported"
     match command with
     | 14u -> floats 4 // SET_BLEND_COLOR: no supported factor uses it
     | 22u -> p.Exactly 32 // SET_POLYGON_STIPPLE: stippling is off
+    | 24u -> // SET_SAMPLE_MASK: bit 0 is the only sample there is
+        p.Exactly 1
+        check (p[0] &&& 1u = 1u) "Masking out the only sample is not supported"
+    | 25u -> // SET_STREAMOUT_TARGETS: only an append mask of zero, without targets
+        p.Exactly 1
+        check (p[0] = 0u) "Stream output is not supported"
     | 32u -> floats 6 // SET_TESS_STATE: there are no tessellation shaders
-    | 33u -> // SET_MIN_SAMPLES
+    | 33u -> // SET_MIN_SAMPLES: Mesa sets 1, a single sample, to draw and 0 to clean up
         p.Exactly 1
         check (p[0] <= 1u) "Multisampling is not supported"
+    | 34u -> unbinds 3 GalliumShaderBuffers 1 // SET_SHADER_BUFFERS
+    | 35u -> unbinds 5 GalliumShaderImages 0 // SET_SHADER_IMAGES, which Mesa also sends empty
     | 40u -> // SET_ATOMIC_BUFFERS: only unbinding
         let count = (p.Length - 1) / 3
         check (p.Length = 1 + 3 * count && count <= 32) "Invalid atomic buffer count"
@@ -695,6 +1190,10 @@ let private step resources (staged: Staged) (state: State) command kind (p: Pack
         draw staged state p
         state
     | 10u -> setSamplerViews resources state p
+    | 11u -> setIndexBuffer resources state p
+    | 12u -> setConstantBuffer state p
+    | 13u -> setStencilRef state p
+    | 15u -> setScissor state p
     | 18u -> bindSamplerStates state p
     | 31u -> bindShader state p
     | 38u ->
@@ -739,20 +1238,30 @@ let decode (resources: Dictionary<uint32, Resource>) (initial: Session) (words: 
 /// Drop every binding that reaches a resource, directly or through a surface or sampler view.
 let unbindResource (resource: Resource) (session: Session) : Session =
     let unbind (state: State) =
-        let color =
-            match state.Objects.TryGetValue state.ColorSurface with
+        let surface handle =
+            match state.Objects.TryGetValue handle with
             | true, Object.Surface(target, _) when obj.ReferenceEquals(target, resource) -> 0u
-            | _ -> state.ColorSurface
+            | _ -> handle
         let sampled =
-            match state.Objects.TryGetValue state.SamplerView with
-            | true, Object.SamplerView(source, _, _) when obj.ReferenceEquals(source, resource) -> 0u
-            | _ -> state.SamplerView
+            state.SamplerViews |> Array.map (fun handle ->
+                match state.Objects.TryGetValue handle with
+                | true, Object.SamplerView(source, _, _) when obj.ReferenceEquals(source, resource) -> 0u
+                | _ -> handle)
         let buffers =
             state.VertexBuffers |> Array.map (fun bound ->
                 match bound with
                 | ValueSome binding when obj.ReferenceEquals(binding.Source, resource) -> ValueNone
                 | _ -> bound)
-        { state with ColorSurface = color; SamplerView = sampled; VertexBuffers = buffers }
+        let indices =
+            match state.IndexBuffer with
+            | ValueSome binding when obj.ReferenceEquals(binding.Source, resource) -> ValueNone
+            | bound -> bound
+        { state with
+            ColorSurface = surface state.ColorSurface
+            DepthSurface = surface state.DepthSurface
+            SamplerViews = sampled
+            VertexBuffers = buffers
+            IndexBuffer = indices }
     { session with SubContexts = session.SubContexts |> Map.map (fun _ state -> unbind state) }
 
 /// Every shader the session can still draw with.

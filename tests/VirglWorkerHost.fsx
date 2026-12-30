@@ -10,6 +10,10 @@
 //
 // With VIRGL_WORKER_FAIL_RELEASE=1, the first release the worker asks for reports a failure
 // after dropping the image. This is how tests end an epoch by a lane fault.
+//
+// With VIRGL_WORKER_SCOPED=1, the transport leases geometry within its context. This requires
+// a VirglHost.fsx whose callbacks implement and validate geometry leases; there is no fallback.
+// Unset or 0 leaves it off, and any other value is refused before the renderer starts.
 #load "VirglHost.fsx"
 #r "Rbt.Gpu.VirglWorker.dll"
 
@@ -132,12 +136,18 @@ let mutable closeOpenLane : (unit -> unit) option = None
 /// Whether the next release that the worker asks for must report a failure.
 let mutable failNextRelease = (Environment.GetEnvironmentVariable "VIRGL_WORKER_FAIL_RELEASE" = "1")
 
+/// Whether to lease geometry. Checked at startup, and never exposed to the guest.
+let scopedSetting = Environment.GetEnvironmentVariable "VIRGL_WORKER_SCOPED"
+
 let hex (bytes: byte[]) = Convert.ToHexString(bytes).ToLowerInvariant()
 
 let createLane () : VirglWorker.Lane =
-    let device =
-        new Rbt.Gpu.Virgl.VirglDevice(
-            Rbt.Gpu.VirglGpu1.Gpu1Transport(VirglHost.submitImage, VirglHost.submit, VirglHost.releaseTexture))
+    let transport =
+        if scopedSetting = "1" then
+            Rbt.Gpu.VirglGpu1.Gpu1Transport(VirglHost.submitImage, VirglHost.submit, VirglHost.releaseTexture, true)
+        else
+            Rbt.Gpu.VirglGpu1.Gpu1Transport(VirglHost.submitImage, VirglHost.submit, VirglHost.releaseTexture)
+    let device = new Rbt.Gpu.Virgl.VirglDevice(transport)
     /// The native resource behind each outstanding lease of this lane.
     let leases = Dictionary<uint32, int>()
 
@@ -237,7 +247,13 @@ let createLane () : VirglWorker.Lane =
             printCounters ()
 
     closeOpenLane <- Some close
-    { Backend = 2u; Push = push; Wait = wait; Release = releaseForWorker; Close = close }
+    // Only the scoped transport supports more than the baseline.
+    let profile =
+        if scopedSetting = "1" then
+            { Rbt.Gpu.Frontends.Virgl.Profile.Stencil = true
+              Rbt.Gpu.Frontends.Virgl.Profile.ExtendedDescriptors = true }
+        else Rbt.Gpu.Frontends.Virgl.Profile.Baseline
+    { Backend = 2u; Profile = profile; Push = push; Wait = wait; Release = releaseForWorker; Close = close }
 
 let openLane (_: uint32) (_: uint32) : Result<VirglWorker.Lane, string> =
     if closeOpenLane.IsSome then
@@ -274,6 +290,22 @@ let writeFrame (body: byte[]) =
     output.Write(frame, 0, frame.Length)
     output.Flush()
 
+let frameWord (frame: byte[]) (offset: int) =
+    BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(frame, offset, 4))
+
+/// Whether a request or reply has a whole VGW1 header for op 9, IMPORT. Requests are
+/// untrusted and may be shorter than a header.
+let isImportFrame (frame: byte[]) =
+    frame.Length >= 32
+    && frameWord frame 0 = 0x31574756u
+    && frameWord frame 4 = 9u
+    && frameWord frame 28 = uint32 (frame.Length - 32)
+
+/// Successful imports, and the Render frames and native submissions measured across them.
+let mutable imports = 0
+let mutable importFrames = 0
+let mutable importNative = 0
+
 let serve () =
     try
         use worker = new VirglWorker.Worker(openLane)
@@ -284,10 +316,22 @@ let serve () =
                 running <- false
                 if closeOpenLane.IsSome then fail "Input ended with a lane still open"
             | Some request ->
+                let isImport = isImportFrame request
+                let framesBefore, nativeBefore = renderFrames, VirglHost.submissions
                 let reply = worker.Handle request
+                let framesDelta, nativeDelta = renderFrames - framesBefore, VirglHost.submissions - nativeBefore
+                if isImport then
+                    if framesDelta <> 0 || nativeDelta <> 0 then
+                        fail (sprintf "IMPORT caused %d Render frames and %d native submissions" framesDelta nativeDelta)
+                    if isImportFrame reply && reply.Length >= 36 && frameWord reply 32 = 0u then
+                        imports <- imports + 1
+                        importFrames <- importFrames + framesDelta
+                        importNative <- importNative + nativeDelta
                 if fatal then failwith "Stopped after a fatal host failure"
                 writeFrame reply
     finally
+        if imports > 0 then
+            eprintfn "IMPORTS ok=%d rnd1_delta=%d native_delta=%d" imports importFrames importNative
         // Normally closed by now. Native resources must go before the renderer does.
         closeOpenLane |> Option.iter (fun close -> close ())
 
@@ -295,6 +339,9 @@ let exitCode =
     try
         if String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable "VIRGL_REQUIRE_RENDERER") then
             failwith "VIRGL_REQUIRE_RENDERER must name the expected hardware renderer"
+        match scopedSetting with
+        | null | "0" | "1" -> ()
+        | value -> failwithf "VIRGL_WORKER_SCOPED must be unset, 0 or 1, not '%s'" value
         VirglHost.withRenderer serve
         if failures = 0 then 0 else 1
     with error ->

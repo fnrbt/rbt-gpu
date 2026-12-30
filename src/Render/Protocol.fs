@@ -51,6 +51,8 @@ type Command =
     | CreateBindGroup of GpuBindGroup * BindGroupDescriptor
     | DestroyBindGroup of GpuBindGroup
     | CreateRenderPipeline of GpuRenderPipeline * RenderPipelineDescriptor
+    /// Requires IStencilDevice and a Depth24PlusStencil8 depth-stencil state.
+    | CreateStencilRenderPipeline of GpuRenderPipeline * RenderPipelineDescriptor * StencilState
     | DestroyRenderPipeline of GpuRenderPipeline
     | CreateComputePipeline of GpuComputePipeline * ComputePipelineDescriptor
     | DestroyComputePipeline of GpuComputePipeline
@@ -75,7 +77,10 @@ type Command =
     | SetViewport of float32 * float32 * float32 * float32 * float32 * float32
     | SetScissorRect of uint32 * uint32 * uint32 * uint32
     | SetBlendConstant of Color4
+    /// Sets both the front and back references.
     | SetStencilReference of uint32
+    /// front, back. Requires IStencilRenderPass and a Depth24PlusStencil8 attachment.
+    | SetStencilReferences of byte * byte
     | Draw of uint32 * uint32 * uint32 * uint32
     | DrawIndexed of uint32 * uint32 * uint32 * int32 * uint32
     | DispatchWorkgroups of uint32 * uint32 * uint32

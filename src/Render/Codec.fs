@@ -481,6 +481,31 @@ let private readCompare (r: Reader) : CompareFunction =
     | 7uy -> CompareFunction.Always
     | t -> badTag "compare function" t
 
+let private writeStencilOperation (w: Writer) (v: StencilOperation) : unit =
+    let tag =
+        match v with
+        | StencilOperation.Keep -> 0uy
+        | StencilOperation.Zero -> 1uy
+        | StencilOperation.Replace -> 2uy
+        | StencilOperation.IncrementClamp -> 3uy
+        | StencilOperation.DecrementClamp -> 4uy
+        | StencilOperation.Invert -> 5uy
+        | StencilOperation.IncrementWrap -> 6uy
+        | StencilOperation.DecrementWrap -> 7uy
+    w.U8(tag)
+
+let private readStencilOperation (r: Reader) : StencilOperation =
+    match r.U8() with
+    | 0uy -> StencilOperation.Keep
+    | 1uy -> StencilOperation.Zero
+    | 2uy -> StencilOperation.Replace
+    | 3uy -> StencilOperation.IncrementClamp
+    | 4uy -> StencilOperation.DecrementClamp
+    | 5uy -> StencilOperation.Invert
+    | 6uy -> StencilOperation.IncrementWrap
+    | 7uy -> StencilOperation.DecrementWrap
+    | t -> badTag "stencil operation" t
+
 let private writeBlendFactor (w: Writer) (v: BlendFactor) : unit =
     let tag =
         match v with
@@ -1037,6 +1062,37 @@ let private readDepthStencil (r: Reader) : DepthStencilState =
     let compareFn = readCompare r
     { Format = format; DepthWriteEnabled = writeEnabled; DepthCompare = compareFn }
 
+let private writeStencilFace (w: Writer) (f: StencilFaceState) : unit =
+    writeCompare w f.Compare
+    writeStencilOperation w f.FailOp
+    writeStencilOperation w f.DepthFailOp
+    writeStencilOperation w f.PassOp
+    w.U8(f.ReadMask)
+    w.U8(f.WriteMask)
+
+let private readStencilFace (r: Reader) : StencilFaceState =
+    let compareFn = readCompare r
+    let failOp = readStencilOperation r
+    let depthFailOp = readStencilOperation r
+    let passOp = readStencilOperation r
+    let readMask = r.U8()
+    let writeMask = r.U8()
+    { Compare = compareFn
+      FailOp = failOp
+      DepthFailOp = depthFailOp
+      PassOp = passOp
+      ReadMask = readMask
+      WriteMask = writeMask }
+
+let private writeStencilState (w: Writer) (s: StencilState) : unit =
+    writeStencilFace w s.Front
+    writeStencilFace w s.Back
+
+let private readStencilState (r: Reader) : StencilState =
+    let front = readStencilFace r
+    let back = readStencilFace r
+    { Front = front; Back = back }
+
 let private writePrimitive (w: Writer) (p: PrimitiveState) : unit =
     writeTopology w p.Topology
     writeFrontFace w p.FrontFace
@@ -1249,6 +1305,11 @@ let private writeCommand (w: Writer) (command: Command) : unit =
     | Command.DestroyComputePipeline h ->
         w.U16(0x0015us)
         writeComputePipeline w h
+    | Command.CreateStencilRenderPipeline(h, d, stencil) ->
+        w.U16(0x0016us)
+        writeRenderPipeline w h
+        writeRenderPipelineDescriptor w d
+        writeStencilState w stencil
     // encoder: 0x01xx
     | Command.BeginEncoder -> w.U16(0x0101us)
     | Command.Finish h ->
@@ -1357,6 +1418,10 @@ let private writeCommand (w: Writer) (command: Command) : unit =
         w.U32(x)
         w.U32(y)
         w.U32(z)
+    | Command.SetStencilReferences(front, back) ->
+        w.U16(0x020Dus)
+        w.U8(front)
+        w.U8(back)
     // queue: 0x03xx
     | Command.Submit buffers ->
         w.U16(0x0301us)
@@ -1419,6 +1484,10 @@ let private readCommand (dxbc: DxbcDecoder) (r: Reader) : Command =
         let h = readComputePipeline r
         Command.CreateComputePipeline(h, readComputePipelineDescriptor r)
     | 0x0015us -> Command.DestroyComputePipeline(readComputePipeline r)
+    | 0x0016us ->
+        let h = readRenderPipeline r
+        let d = readRenderPipelineDescriptor r
+        Command.CreateStencilRenderPipeline(h, d, readStencilState r)
     // encoder
     | 0x0101us -> Command.BeginEncoder
     | 0x0102us -> Command.Finish(readCommandBuffer r)
@@ -1510,6 +1579,10 @@ let private readCommand (dxbc: DxbcDecoder) (r: Reader) : Command =
         let y = r.U32()
         let z = r.U32()
         Command.DispatchWorkgroups(x, y, z)
+    | 0x020Dus ->
+        let front = r.U8()
+        let back = r.U8()
+        Command.SetStencilReferences(front, back)
     // queue
     | 0x0301us -> Command.Submit(readArray r "command buffer" 8 readCommandBuffer)
     | 0x0302us -> Command.WaitIdle
