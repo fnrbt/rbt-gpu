@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu.Nvidia</RootNamespace>
+    <PackageId>Rbt.Gpu.Nvidia</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Pure-F# NVIDIA Turing/Ampere/Ada/Hopper/Blackwell (SM75-SM120) SASS ISA encoder, decoder, scoreboard, and emulator.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SassTypes.fs" />
+    <Compile Include="SassEncode.fs" />
+    <Compile Include="SassDecode.fs" />
+    <Compile Include="SassScoreboard.fs" />
+    <Compile Include="SassEmu.fs" />
+  </ItemGroup>
+</Project>

@@ -19,6 +19,8 @@
     <Compile Include="Rdna.fs" />
     <Compile Include="AmdTile.fs" />
     <Compile Include="Nvidia.fs" />
+    <Compile Include="NvidiaPush.fs" />
+    <Compile Include="NvidiaSassBackend.fs" />
     <Compile Include="SpirV.fs" />
     <Compile Include="Mobile.fs" />
     <Compile Include="Virgl.fs" />
@@ -37,5 +39,6 @@
     <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
     <ProjectReference Include="../Intel/Rbt.Gpu.Intel.fsproj" />
+    <ProjectReference Include="../Nvidia/Rbt.Gpu.Nvidia.fsproj" />
   </ItemGroup>
 </Project>
