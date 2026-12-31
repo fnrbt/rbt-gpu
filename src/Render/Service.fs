@@ -45,6 +45,74 @@ let private padded (length: int) = (length + 3) &&& ~~~3
 
 let private unwrap = function Ok value -> value | Error message -> invalidOp message
 
+/// Encode a BatchView as zero-copy scatter-gather segments (header + commands + grants + padding).
+/// Avoids allocating a monolithic frame array and avoids Buffer.BlockCopy on every grant payload.
+let encodeViewSegments (batch: BatchView) (presentId: uint64) : Result<ReadOnlyMemory<byte>[], string> =
+    if isNull batch.Grants then Error "Render frame: missing batch data"
+    elif batch.Commands.Length > MaxCommandBytes then Error "Render frame: commands too large"
+    elif batch.Grants.Length > MaxGrants then Error "Render frame: too many grants"
+    else
+        let mutable granted = 0L
+        for i in 0 .. batch.Grants.Length - 1 do
+            granted <- granted + int64 batch.Grants.[i].Length
+        if granted > int64 MaxGrantBytes then Error "Render frame: grants too large"
+        else
+            let high = uint32 (presentId >>> 32)
+            let header = if high = 0u then HeaderBytes else HeaderBytes + 4
+            let table = header + 4 * batch.Grants.Length
+            let hdrBuf = Array.zeroCreate<byte> table
+            let put offset (value: uint32) =
+                BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(hdrBuf, offset, 4), value)
+            put 0 Magic
+            put 4 (uint32 batch.Commands.Length)
+            put 8 (uint32 batch.Grants.Length ||| (if high = 0u then 0u else WidePresent))
+            put 12 (uint32 presentId)
+            if high <> 0u then put HeaderBytes high
+            for i in 0 .. batch.Grants.Length - 1 do
+                put (header + 4 * i) (uint32 batch.Grants.[i].Length)
+            let content = table + batch.Commands.Length + int granted
+            let padBytes = padded content - content
+            let segCount = 2 + batch.Grants.Length + (if padBytes > 0 then 1 else 0)
+            let segs = Array.zeroCreate<ReadOnlyMemory<byte>> segCount
+            segs.[0] <- ReadOnlyMemory<byte>(hdrBuf)
+            segs.[1] <- batch.Commands
+            for i in 0 .. batch.Grants.Length - 1 do
+                segs.[2 + i] <- batch.Grants.[i]
+            if padBytes > 0 then
+                segs.[2 + batch.Grants.Length] <- ReadOnlyMemory<byte>(Array.zeroCreate<byte> padBytes)
+            Ok segs
+
+/// Encode a batch directly into a caller-provided destination span (zero allocation).
+let encode64Into (batch: Batch) (presentId: uint64) (dst: Span<byte>) : Result<int, string> =
+    if isNull (box batch) || isNull batch.Commands || isNull batch.Grants then Error "Render frame: missing batch data"
+    elif batch.Commands.Length > MaxCommandBytes then Error "Render frame: commands too large"
+    elif batch.Grants.Length > MaxGrants then Error "Render frame: too many grants"
+    elif batch.Grants |> Array.exists (fun (grant: byte[]) -> isNull grant) then Error "Render frame: missing grant"
+    else
+        let granted = batch.Grants |> Array.sumBy (fun (grant: byte[]) -> int64 grant.Length)
+        if granted > int64 MaxGrantBytes then Error "Render frame: grants too large"
+        else
+            let high = uint32 (presentId >>> 32)
+            let header = if high = 0u then HeaderBytes else HeaderBytes + 4
+            let table = header + 4 * batch.Grants.Length
+            let total = padded (table + batch.Commands.Length + int granted)
+            if total > dst.Length then Error "Render frame: destination buffer too small"
+            else
+                BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(0, 4), Magic)
+                BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(4, 4), uint32 batch.Commands.Length)
+                BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(8, 4), uint32 batch.Grants.Length ||| (if high = 0u then 0u else WidePresent))
+                BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(12, 4), uint32 presentId)
+                if high <> 0u then BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(HeaderBytes, 4), high)
+                batch.Commands.AsSpan().CopyTo(dst.Slice(table, batch.Commands.Length))
+                let mutable at = table + batch.Commands.Length
+                for i in 0 .. batch.Grants.Length - 1 do
+                    let grant = batch.Grants.[i]
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(header + 4 * i, 4), uint32 grant.Length)
+                    grant.AsSpan().CopyTo(dst.Slice(at, grant.Length))
+                    at <- at + grant.Length
+                if at < total then dst.Slice(at, total - at).Clear()
+                Ok total
+
 /// Encode a batch, presenting the client texture presentId unless it is zero.
 let encode64 (batch: Batch) (presentId: uint64) : Result<byte[], string> =
     if isNull (box batch) || isNull batch.Commands || isNull batch.Grants then Error "Render frame: missing batch data"
@@ -77,6 +145,55 @@ let encode64 (batch: Batch) (presentId: uint64) : Result<byte[], string> =
 
 /// encode64 for clients that allocate 32-bit ids.
 let encode (batch: Batch) (presentId: uint32) : Result<byte[], string> = encode64 batch (uint64 presentId)
+
+/// Zero-copy decode of the first frame.Length bytes into ReadOnlyMemory<byte> slices
+/// directly over `frame` (0 Array.sub copies for commands and all grants!).
+let decodeView (serial: uint64) (frame: ReadOnlyMemory<byte>) : Result<struct (BatchView * uint64), string> =
+    let span = frame.Span
+    let length = span.Length
+    if length < HeaderBytes then Error "Render frame: invalid length"
+    elif BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(0, 4)) <> Magic then Error "Render frame: invalid magic"
+    else
+        let commandBytes = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4, 4))
+        let w8 = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(8, 4))
+        let wide = (w8 &&& WidePresent) <> 0u
+        let grantCount = w8 &&& ~~~WidePresent
+        let header = if wide then HeaderBytes + 4 else HeaderBytes
+        if commandBytes > uint32 MaxCommandBytes then Error "Render frame: commands too large"
+        elif grantCount > uint32 MaxGrants then Error "Render frame: too many grants"
+        elif length < header then Error "Render frame: truncated present id"
+        elif wide && BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(HeaderBytes, 4)) = 0u then Error "Render frame: redundant present id extension"
+        else
+            let high = if wide then BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(HeaderBytes, 4)) else 0u
+            let presentId = (uint64 high <<< 32) ||| uint64 (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(12, 4)))
+            let table = header + 4 * int grantCount
+            if table > length then Error "Render frame: truncated grant table"
+            else
+                let count = int grantCount
+                let mutable granted = 0UL
+                for i in 0 .. count - 1 do
+                    granted <- granted + uint64 (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(header + 4 * i, 4)))
+                if granted > uint64 MaxGrantBytes then Error "Render frame: grants too large"
+                else
+                    let content = table + int commandBytes + int granted
+                    if padded content <> length then Error "Render frame: length mismatch"
+                    else
+                        let mutable padOk = true
+                        let mutable pi = content
+                        while padOk && pi < length do
+                            if span.[pi] <> 0uy then padOk <- false
+                            pi <- pi + 1
+                        if not padOk then Error "Render frame: nonzero padding"
+                        else
+                            let commands = frame.Slice(table, int commandBytes)
+                            let mutable at = table + int commandBytes
+                            let grants = Array.zeroCreate<ReadOnlyMemory<byte>> count
+                            for i in 0 .. count - 1 do
+                                let gLen = int (BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(header + 4 * i, 4)))
+                                grants.[i] <- frame.Slice(at, gLen)
+                                at <- at + gLen
+                            let view: BatchView = { Serial = serial; Commands = commands; Grants = grants }
+                            Ok(struct (view, presentId))
 
 /// Decode the first length bytes of an untrusted frame. The batch owns its arrays,
 /// so the caller may reuse the frame afterwards.
@@ -197,20 +314,37 @@ type Session
                 closed <- closed + "; " + error.Message
                 Some error
 
-    let run (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
+    let runView (view: BatchView) (presentId: uint64) : struct (Output * uint32 * uint32) =
         // The nonzero check also stops the expected serial from wrapping.
-        if serial = 0UL || serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
-        lastSerial <- serial
-        let struct (batch, presentId) = unwrap (decode serial frame length)
-        match unwrap (connection.ExecuteForPresent(batch, presentId)) with
+        if view.Serial = 0UL || view.Serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
+        lastSerial <- view.Serial
+        match unwrap (connection.ExecuteViewForPresent(view, presentId)) with
         | Option.None, Option.None when presentId = 0UL -> struct (Done, 0u, 0u)
         | Some data, Option.None when presentId = 0UL -> struct (Bytes data, 0u, 0u)
         | Option.None, Some(texture, descriptor) when presentId <> 0UL ->
             match exportImage with
-            | Some export -> struct (Image(unwrap (export texture descriptor serial)), 0u, 0u)
+            | Some export -> struct (Image(unwrap (export texture descriptor view.Serial)), 0u, 0u)
             | Option.None ->
                 struct (Bytes(readPixels device texture descriptor), descriptor.Width, descriptor.Height)
         | _ -> invalidOp "Provider returned an inconsistent result"
+
+    let run (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
+        if isNull frame || length < 0 || length > frame.Length then invalidOp "Render frame: invalid length"
+        let struct (view, presentId) = unwrap (decodeView serial (ReadOnlyMemory<byte>(frame, 0, length)))
+        runView view presentId
+
+    /// Zero-copy slice handoff: executes a BatchView directly without wire encode/decode copies.
+    member _.SubmitView(view: BatchView, presentId: uint64)
+        : Result<struct (Output * uint32 * uint32), string> =
+        lock gate (fun () ->
+            if not (isNull closed) then Error("Render session closed: " + closed)
+            else
+                try
+                    let output = runView view presentId
+                    if isNull closed then Ok output else Error("Render session closed: " + closed)
+                with error ->
+                    close error.Message |> ignore
+                    Error closed)
 
     /// Run one frame to completion. Serials are contiguous from 1. Any error,
     /// including a malformed or out of order frame, closes the session.

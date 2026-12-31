@@ -151,12 +151,15 @@ type private Writer() =
         Buffer.BlockCopy(buf, 0, result, 0, pos)
         result
 
-type private Reader(data: byte[]) =
-    let mutable pos = 0
+type private Reader(data: byte[], start: int, length: int) =
+    let limit = start + length
+    let mutable pos = start
     // SPIR-V can lower to RGIR much larger than its wire bytes, so a per-module limit
     // alone lets one stream expand to many times MaxCommandBytes before the provider
     // accounts for any work. All SPIR-V modules in a stream share this budget.
     let mutable spirvIrRemaining = MaxCommandBytes
+
+    new(data: byte[]) = Reader(data, 0, data.Length)
 
     /// Canonical RGIR bytes that SPIR-V modules in this stream may still expand to.
     member _.SpirvIrRemaining : int = spirvIrRemaining
@@ -167,12 +170,12 @@ type private Reader(data: byte[]) =
 
     /// Consume n bytes and return their offset.
     member _.Take(n: int) : int =
-        if n < 0 || n > data.Length - pos then bad "truncated input"
+        if n < 0 || n > limit - pos then bad "truncated input"
         let at = pos
         pos <- pos + n
         at
 
-    member _.Remaining : int = data.Length - pos
+    member _.Remaining : int = limit - pos
 
     member r.U8() : byte =
         let at = r.Take(1)
@@ -1676,13 +1679,14 @@ let encode (commands: Command array) : Result<byte[], string> =
     // Null descriptors and kernels IrBinary refuses to encode.
     | ex -> Error(failure index ex.Message)
 
-let private decodeStream (decoders: ShaderDecoders) (bytes: byte[]) : Result<Command array, string> =
+let private decodeStreamRange (decoders: ShaderDecoders) (bytes: byte[]) (offset: int) (length: int) : Result<Command array, string> =
     let mutable index = -1
     try
         if isNull bytes then bad "input is null"
-        if bytes.Length > MaxCommandBytes then bad "command stream exceeds max size"
-        if bytes.Length < HeaderBytes then bad "input too short for header"
-        let r = Reader(bytes)
+        if offset < 0 || length < 0 || offset > bytes.Length - length then bad "slice out of bounds"
+        if length > MaxCommandBytes then bad "command stream exceeds max size"
+        if length < HeaderBytes then bad "input too short for header"
+        let r = Reader(bytes, offset, length)
         if r.U32() <> Magic then bad "invalid RGCS magic"
         if r.U16() <> FormatVersion then bad "unsupported version"
         if r.U16() <> 0us then bad "reserved flags are not zero"
@@ -1698,6 +1702,22 @@ let private decodeStream (decoders: ShaderDecoders) (bytes: byte[]) : Result<Com
     | CodecError message -> Error(failure index message)
     // Fail closed if shader decoding or validation throws on hostile input.
     | ex -> Error(failure index ex.Message)
+
+let private decodeStream (decoders: ShaderDecoders) (bytes: byte[]) : Result<Command array, string> =
+    if isNull bytes then Error "Render codec: input is null"
+    else decodeStreamRange decoders bytes 0 bytes.Length
+
+/// Decode an untrusted command stream directly from a ReadOnlyMemory<byte> slice (0 copies when array-backed).
+let decodeMemoryWithShaders
+    (decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (bytes: ReadOnlyMemory<byte>)
+    : Result<Command array, string> =
+    let mutable seg = ArraySegment<byte>()
+    if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(bytes, &seg) then
+        decodeStreamRange { Dxbc = decodeDxbc; Spirv = decodeSpirV } seg.Array seg.Offset seg.Count
+    else
+        decodeStream { Dxbc = decodeDxbc; Spirv = decodeSpirV } (bytes.ToArray())
 
 /// Decode an untrusted command stream. Shader modules must be canonical RGIR and
 /// always decode to IrKernel.

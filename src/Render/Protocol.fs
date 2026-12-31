@@ -98,6 +98,15 @@ type Batch = {
     Grants: byte[][]
 }
 
+/// Zero-copy slice view over an encoded command stream and its grant payloads.
+/// Allows Render/1 transports and sessions to pass slices without defensive byte[] copies.
+[<Struct>]
+type BatchView = {
+    Serial: uint64
+    Commands: System.ReadOnlyMemory<byte>
+    Grants: System.ReadOnlyMemory<byte>[]
+}
+
 type Completion = {
     Serial: uint64
     Outcome: Result<byte[] option, string>
@@ -107,3 +116,10 @@ type ITransport =
     abstract Push : Batch -> Result<unit, string>
     /// serial, timeout in nanoseconds
     abstract Wait : uint64 * uint64 -> Completion option
+
+/// Optional zero-copy transport extension: accepts a Batch whose Commands and Grants
+/// arrays are already exclusively owned by the producer (e.g. Render.Client), skipping
+/// defensive deep copies in Ring.Push.
+type IOwnedTransport =
+    inherit ITransport
+    abstract PushOwned : Batch -> Result<unit, string>

@@ -447,7 +447,7 @@ type Connection
     // open encoder or pass does not.
     let ops = ResizeArray<unit -> unit>()
     let submitted = ResizeArray<Recording>()
-    let mutable grants: byte[][] = [||]
+    let mutable grants: ReadOnlyMemory<byte>[] = [||]
     let mutable nextGrant = 0
     let mutable recording: Recording voption = ValueNone
     let mutable pass: Pass voption = ValueNone
@@ -876,8 +876,21 @@ type Connection
 
     // --- host transfers and queue ---
 
+    let sliceTransfer =
+        match device with
+        | :? ISliceTransferDevice as st -> Some st
+        | _ -> Option.None
+
+    let asFullArray (mem: ReadOnlyMemory<byte>) : byte[] =
+        let mutable seg = ArraySegment<byte>()
+        if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(mem, &seg)
+           && seg.Offset = 0 && seg.Count = seg.Array.Length then
+            seg.Array
+        else
+            mem.ToArray()
+
     /// Each write consumes the next grant, so none can be repeated or skipped.
-    let grant index =
+    let grant index : ReadOnlyMemory<byte> =
         require (index = nextGrant && index < grants.Length) "Invalid or out of order grant index"
         nextGrant <- nextGrant + 1
         grants[index]
@@ -920,7 +933,11 @@ type Connection
             charge (size / 4UL)
             if size > 0UL then
                 settle ()
-                emit (fun () -> device.WriteBuffer(bufferOf b.Node, offset, data))
+                match sliceTransfer with
+                | Some st -> emit (fun () -> st.WriteBufferMemory(bufferOf b.Node, offset, data))
+                | Option.None ->
+                    let arr = asFullArray data
+                    emit (fun () -> device.WriteBuffer(bufferOf b.Node, offset, arr))
         | Command.ReadBuffer(h, offset, length) ->
             require isLast "ReadBuffer must be the last command of a batch"
             require (length >= 0 && length <= MaxGrantBytes) "Invalid read length"
@@ -949,7 +966,11 @@ type Connection
             charge (max bytes (uint64 data.Length) / 4UL)
             if bytes > 0UL then
                 settle ()
-                emit (fun () -> device.WriteTexture(textureOf t.Node, data, pitch, w, height))
+                match sliceTransfer with
+                | Some st -> emit (fun () -> st.WriteTextureMemory(textureOf t.Node, data, pitch, w, height))
+                | Option.None ->
+                    let arr = asFullArray data
+                    emit (fun () -> device.WriteTexture(textureOf t.Node, arr, pitch, w, height))
         | Command.WriteTextureLayer(h, layer, index, offset, pitch, x, y, w, height) ->
             let t = texture h TextureUsage.CopyDst
             let data = grant index
@@ -959,7 +980,11 @@ type Connection
             // As for WriteTexture, charge the whole grant.
             charge (size / 4UL)
             settle ()
-            emit (fun () -> writer.WriteTextureLayer(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
+            match sliceTransfer with
+            | Some st -> emit (fun () -> st.WriteTextureLayerMemory(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
+            | Option.None ->
+                let arr = asFullArray data
+                emit (fun () -> writer.WriteTextureLayer(textureOf t.Node, layer, arr, offset, pitch, x, y, w, height))
         | Command.CreateTextureView(h, source, d) -> createView h source d
         | Command.DestroyTextureView h -> destroy views h.Id
         | Command.CreateSampler(h, d) ->
@@ -1159,24 +1184,20 @@ type Connection
         renderPass <- Unchecked.defaultof<IGpuRenderPass>
         computePass <- Unchecked.defaultof<IGpuComputePass>
 
-    /// With present set, also idle the device before returning and, for a nonzero
-    /// ID, resolve the texture that is live under it once the batch has run.
-    let run (batch: Batch) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
-        require (not (isNull (box batch))) "Missing batch"
+    let runView (view: BatchView) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
         // The nonzero check also stops the expected serial from wrapping.
-        require (batch.Serial <> 0UL && batch.Serial = lastSerial + 1UL) "Unexpected batch serial"
-        lastSerial <- batch.Serial
-        require (not (isNull batch.Commands) && batch.Commands.Length <= MaxCommandBytes) "Invalid command stream"
-        require (not (isNull batch.Grants) && batch.Grants.Length <= MaxGrants) "Invalid grant table"
-        // The transport hands over the table and its arrays and must not mutate them.
-        grants <- batch.Grants
+        require (view.Serial <> 0UL && view.Serial = lastSerial + 1UL) "Unexpected batch serial"
+        lastSerial <- view.Serial
+        require (view.Commands.Length <= MaxCommandBytes) "Invalid command stream"
+        require (not (isNull view.Grants) && view.Grants.Length <= MaxGrants) "Invalid grant table"
+        grants <- view.Grants
         nextGrant <- 0
         let mutable granted = 0UL
         for data in grants do
-            require (not (isNull data)) "Missing grant"
             granted <- granted + uint64 data.Length
         require (granted <= uint64 MaxGrantBytes) "Grants too large"
-        let commands: Command array = unwrap (decodeCommands batch.Commands)
+        let commands: Command array =
+            unwrap (Codec.decodeMemoryWithShaders decodeDxbc decodeSpirV view.Commands)
         require (commands.Length <= MaxCommands) "Too many commands"
 
         batchWork <- 0UL
@@ -1185,8 +1206,6 @@ type Connection
         for i in 0 .. commands.Length - 1 do plan (commands[i]) (i = commands.Length - 1)
         require (recording.IsNone && pass.IsNone) "Batch ends with an open encoder or pass"
         require (nextGrant = grants.Length) "Unused grant"
-        // Planning has applied the batch's creates and destroys to the tables, so a
-        // bad present handle is rejected before any backend work runs.
         let target =
             match present with
             | ValueSome id when id <> 0UL ->
@@ -1205,6 +1224,23 @@ type Connection
         let result = readback
         readback <- Option.None
         result, (target |> Option.map (fun t -> (textureOf t.Node, t.Info)))
+
+    /// With present set, also idle the device before returning and, for a nonzero
+    /// ID, resolve the texture that is live under it once the batch has run.
+    let run (batch: Batch) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
+        require (not (isNull (box batch))) "Missing batch"
+        require (not (isNull batch.Commands) && batch.Commands.Length <= MaxCommandBytes) "Invalid command stream"
+        require (not (isNull batch.Grants) && batch.Grants.Length <= MaxGrants) "Invalid grant table"
+        let mems = Array.zeroCreate<ReadOnlyMemory<byte>> batch.Grants.Length
+        for i in 0 .. batch.Grants.Length - 1 do
+            let g = batch.Grants.[i]
+            require (not (isNull g)) "Missing grant"
+            mems.[i] <- ReadOnlyMemory<byte>(g)
+        let view: BatchView =
+            { Serial = batch.Serial
+              Commands = ReadOnlyMemory<byte>(batch.Commands)
+              Grants = mems }
+        runView view present
 
     /// Drop all connection state, then idle and dispose the device exactly once.
     /// This blocks for as long as the backend's WaitIdle and Dispose do. It never
@@ -1247,6 +1283,15 @@ type Connection
                 closed <- closed + "; " + failure.Message
                 Some(failure :> exn)
 
+    let executeView (view: BatchView) (present: uint64 voption) =
+        lock gate (fun () ->
+            if not (isNull closed) then Error("Connection closed: " + closed)
+            else
+                try Ok(runView view present)
+                with error ->
+                    close error.Message |> ignore // closed includes any cleanup failure
+                    Error closed)
+
     let execute (batch: Batch) (present: uint64 voption) =
         lock gate (fun () ->
             if not (isNull closed) then Error("Connection closed: " + closed)
@@ -1264,6 +1309,11 @@ type Connection
         let outcome = execute batch ValueNone |> Result.map fst
         { Serial = serial; Outcome = outcome }
 
+    /// Zero-copy slice-based Execute over ReadOnlyMemory<byte> commands and grants.
+    member _.ExecuteView(view: BatchView) : Completion =
+        let outcome = executeView view ValueNone |> Result.map fst
+        { Serial = view.Serial; Outcome = outcome }
+
     /// Execute, then idle the device. A nonzero presentId names a client texture
     /// that must be live after the batch and have RenderAttachment usage; its
     /// backend texture and descriptor are returned. Such a batch cannot read back.
@@ -1272,6 +1322,11 @@ type Connection
     member internal _.ExecuteForPresent(batch: Batch, presentId: uint64)
         : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
         execute batch (ValueSome presentId)
+
+    /// Zero-copy slice-based ExecuteForPresent over ReadOnlyMemory<byte>.
+    member internal _.ExecuteViewForPresent(view: BatchView, presentId: uint64)
+        : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
+        executeView view (ValueSome presentId)
 
     /// Whether idling or disposing the device raised when the connection closed, on
     /// its own or by Dispose. The device may then still hold resources. Never reset;

@@ -208,9 +208,13 @@ type private Client(transport: ITransport) =
             lastSerial <- lastSerial + 1UL
             let batch : Batch = { Serial = lastSerial; Commands = commands; Grants = grants.ToArray() }
             clearPending ()
+            let pushBatch () =
+                match transport with
+                | :? IOwnedTransport as owned -> owned.PushOwned batch
+                | _ -> transport.Push batch
             let mutable accepted = false
             while not accepted do
-                match attempt "Render transport push failed" (fun () -> transport.Push batch) with
+                match attempt "Render transport push failed" pushBatch with
                 | Ok () -> accepted <- true
                 | Error QueueFull when inFlight.Count > 0 ->
                     // The transport holds fewer batches than we allow: free its oldest slot.
@@ -235,15 +239,18 @@ type private Client(transport: ITransport) =
         reserve 1 cost
         append cost command
 
-    let upload (data: byte[]) (command: int -> Command) =
+    let uploadWithCopy (takeOwnership: bool) (data: byte[]) (command: int -> Command) =
         healthy ()
         if data.Length > MaxGrantBytes then invalidOp "Upload exceeds the render grant size limit"
         // Reserve everything first: a flush restarts grant numbering.
         reserve 1 Unit
         if grants.Count = MaxGrants || grantBytes + int64 data.Length > int64 MaxGrantBytes then flush 0UL NoRead
-        grants.Add(Array.copy data)
+        grants.Add(if takeOwnership then data else Array.copy data)
         grantBytes <- grantBytes + int64 data.Length
         append Unit (command (grants.Count - 1))
+
+    let upload (data: byte[]) (command: int -> Command) =
+        uploadWithCopy false data command
 
     // --- handles ---
 
@@ -467,6 +474,18 @@ type private Client(transport: ITransport) =
                 recordings.Add(handle.Id, recording)
                 handle }
 
+    interface IOwnedGpuWriter with
+        member _.WriteBufferOwned(b, offset, data) =
+            healthy ()
+            checkRange (acquire Kind.Buffer b.Id).Capacity offset (uint64 data.Length)
+            if data.Length > 0 then uploadWithCopy true data (fun grant -> Command.WriteBuffer(b, offset, grant))
+        member _.WriteTextureOwned(t, data, bytesPerRow, w, h) =
+            healthy ()
+            need Kind.Texture t.Id
+            if w > 0u && h > 0u then
+                if data.Length = 0 then invalidOp "Texture upload is empty"
+                uploadWithCopy true data (fun grant -> Command.WriteTexture(t, grant, bytesPerRow, w, h))
+
     interface IGpuDevice with
         member _.DeviceName = "Rbt Render client"
 
@@ -531,14 +550,20 @@ type private Client(transport: ITransport) =
                 // the result is a private copy of the caller's bytes.
                 let bytes =
                     try
-                        let source =
-                            match d.Source with
-                            | IrKernel kernel -> Gpu.IrBinary.encode kernel
-                            | IrBytes bytes -> bytes
-                        checkCost (cost source)
-                        match Gpu.IrBinary.decode source with
-                        | Ok kernel -> Gpu.IrBinary.encode kernel
-                        | Error message -> invalidOp message
+                        match d.Source with
+                        | IrKernel kernel ->
+                            // IrBinary.encode already produces canonical RGIR and a fresh array;
+                            // validate once without re-encoding a second time.
+                            let encoded = Gpu.IrBinary.encode kernel
+                            checkCost (cost encoded)
+                            match Gpu.IrBinary.decode encoded with
+                            | Ok _ -> encoded
+                            | Error message -> invalidOp message
+                        | IrBytes source ->
+                            checkCost (cost source)
+                            match Gpu.IrBinary.decode source with
+                            | Ok kernel -> Gpu.IrBinary.encode kernel
+                            | Error message -> invalidOp message
                     with e -> invalidOp e.Message
                 let snapshot : ShaderModuleDescriptor = { Source = IrBytes bytes; Label = text d.Label }
                 let id =

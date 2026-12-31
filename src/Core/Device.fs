@@ -440,6 +440,31 @@ type ITextureLayerWriter =
         width: uint32 *
         height: uint32 -> unit
 
+// --- optional zero-copy slice transfer & ownership-handoff extensions -------
+// Backends opt in by implementing ISliceTransferDevice alongside IGpuDevice so
+// Render/1 can pass ReadOnlyMemory<byte> wire slices straight to device uploads
+// without allocating intermediate Array.sub copies.
+type ISliceTransferDevice =
+    abstract WriteBufferMemory : GpuBuffer * uint64 * System.ReadOnlyMemory<byte> -> unit
+    abstract WriteTextureMemory : GpuTexture * System.ReadOnlyMemory<byte> * uint32 * uint32 * uint32 -> unit
+    abstract WriteTextureLayerMemory :
+        texture: GpuTexture *
+        layer: uint32 *
+        data: System.ReadOnlyMemory<byte> *
+        offset: uint64 *
+        pitch: uint32 *
+        x: uint32 *
+        y: uint32 *
+        width: uint32 *
+        height: uint32 -> unit
+
+/// Optional ownership-transfer writer implemented by Render/1 Client devices:
+/// callers transfer ownership of an already-private/immutable byte[] without
+/// paying an extra defensive Array.copy on upload.
+type IOwnedGpuWriter =
+    abstract WriteBufferOwned : GpuBuffer * uint64 * byte[] -> unit
+    abstract WriteTextureOwned : GpuTexture * byte[] * uint32 * uint32 * uint32 -> unit
+
 /// Validation predicates for the supported cube texture subset.
 /// Not named Cube, which the TextureDimension.Cube case would shadow.
 module CubeRules =

@@ -202,6 +202,23 @@ type Ring(capacity: int, execute: Batch -> Completion) =
         consumed <- serial
         completion
 
+    interface IOwnedTransport with
+        /// Zero-copy handoff for producers that already exclusively own the batch's
+        /// Commands and Grants arrays (e.g. Render.Client). Skips deep Array.copy.
+        member _.PushOwned(batch: Batch) : Result<unit, string> =
+            match captureGrants batch with
+            | Error message -> Error message
+            | Ok grants ->
+                let owned: Batch = { Serial = batch.Serial; Commands = batch.Commands; Grants = grants }
+                lock gate (fun () ->
+                    match admit owned.Serial with
+                    | Error message -> Error message
+                    | Ok() ->
+                        requests.[slot owned.Serial] <- owned
+                        accepted <- owned.Serial
+                        Monitor.PulseAll(gate)
+                        Ok())
+
     interface ITransport with
         member _.Push(batch: Batch) : Result<unit, string> =
             match captureGrants batch with

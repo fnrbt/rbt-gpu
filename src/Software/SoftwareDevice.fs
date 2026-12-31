@@ -392,4 +392,27 @@ type private Device() =
                 transfer true faces[int layer] x y w h data offset pitch ()
             | _ -> invalidOp "Expected a cube texture"
 
+    interface ISliceTransferDevice with
+        member _.WriteBufferMemory(b, off, data) =
+            let dst = buffer b BufferUsage.CopyDst
+            range dst.Length off (uint64 data.Length)
+            data.Span.CopyTo(Span<byte>(dst, int off, data.Length))
+        member _.WriteTextureMemory(t, data, pitch, w, h) =
+            let mutable seg = ArraySegment<byte>()
+            if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(data, &seg) then
+                transfer true (plane t TextureUsage.CopyDst) 0u 0u w h seg.Array (uint64 seg.Offset) pitch ()
+            else
+                let arr = data.ToArray()
+                transfer true (plane t TextureUsage.CopyDst) 0u 0u w h arr 0UL pitch ()
+        member _.WriteTextureLayerMemory(t, layer, data, offset, pitch, x, y, w, h) =
+            match get textures t.Id with
+            | desc, Faces faces ->
+                require (CubeRules.validWrite desc layer (uint64 data.Length) offset pitch x y w h) "Invalid cube texture write"
+                let mutable seg = ArraySegment<byte>()
+                if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(data, &seg) then
+                    transfer true faces[int layer] x y w h seg.Array (uint64 seg.Offset + offset) pitch ()
+                else
+                    transfer true faces[int layer] x y w h (data.ToArray()) offset pitch ()
+            | _ -> invalidOp "Expected a cube texture"
+
 let create () : Result<IGpuDevice,string> = Ok (new Device() :> IGpuDevice)
