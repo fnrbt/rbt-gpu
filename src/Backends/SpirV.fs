@@ -103,6 +103,7 @@ let private OpULessThanEqual          = 178u
 let private OpSLessThanEqual          = 179u
 let private OpFOrdEqual               = 180u
 let private OpFOrdNotEqual            = 182u
+let private OpFUnordNotEqual          = 183u
 let private OpFOrdLessThan            = 184u
 let private OpFOrdGreaterThan         = 186u
 let private OpFOrdLessThanEqual       = 188u
@@ -353,13 +354,14 @@ type private SpvBuilder() =
             write typesConsts OpTypeMatrix [| id; columnTy; uint32 columns |]
             typePool.[key] <- id; id
 
-    member this.TypeImage(sampledTy: uint32, dim: uint32) =
-        let key = sprintf "img_%d_%d" sampledTy dim
+    member this.TypeImage(sampledTy: uint32, dim: uint32, ?arrayed: uint32) =
+        let arr = defaultArg arrayed 0u
+        let key = sprintf "img_%d_%d_%d" sampledTy dim arr
         match typePool.TryGetValue key with
         | true, id -> id
         | _ ->
             let id = this.Fresh()
-            write typesConsts OpTypeImage [| id; sampledTy; dim; 0u; 0u; 0u; 1u; ImgFmtUnknown |]
+            write typesConsts OpTypeImage [| id; sampledTy; dim; 0u; arr; 0u; 1u; ImgFmtUnknown |]
             typePool.[key] <- id; id
 
     member this.TypeSampler() =
@@ -534,29 +536,54 @@ let private scanUses (root: Block) =
     let usedBuiltins = HashSet<Builtin>()
     let sepTexBindings = HashSet<int>()
     let cubeTexBindings = HashSet<int>()
+    let arrayTexBindings = HashSet<int>()
     let sepSampBindings = HashSet<int>() // shared: one sampler may serve both dimensions
+    let valTypes = Dictionary<ValueId, Ty>()
     let mutable usesTexSize = false
     let mutable usesPositionStore = false
     let mutable usesFragDepthStore = false
+    let isVec3 vid = match valTypes.TryGetValue vid with true, Vec(_, 3) -> true | _ -> false
     let rec walk (blk: Block) =
         for i in blk.Instrs do
             match i with
-            | Instr.LoadBuiltin(_, _, btn) -> usedBuiltins.Add btn |> ignore
+            | Instr.Const(v, t, _) | Instr.Bin(v, t, _, _, _) | Instr.Un(v, t, _, _)
+            | Instr.Extract(v, t, _, _) | Instr.Insert(v, t, _, _, _) | Instr.Compose(v, t, _)
+            | Instr.Select(v, t, _, _, _) | Instr.AllocLocal(v, t) | Instr.LoadLocal(v, t, _)
+            | Instr.LoadInput(v, t, _) | Instr.LoadUniform(v, t, _, _) | Instr.LoadUniformOffset(v, t, _, _, _)
+            | Instr.LoadBuffer(v, t, _, _) | Instr.LoadShared(v, t, _) | Instr.AtomicBuffer(v, t, _, _, _, _)
+            | Instr.AtomicShared(v, t, _, _, _) | Instr.Dfdx(v, t, _) | Instr.Dfdy(v, t, _)
+            | Instr.MatrixTimesVector(v, t, _, _) ->
+                valTypes.[v] <- t
+            | Instr.LoadBuiltin(v, t, btn) ->
+                valTypes.[v] <- t
+                usedBuiltins.Add btn |> ignore
             | Instr.StoreBuiltin(Builtin.Position, _) -> usesPositionStore <- true
             | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesFragDepthStore <- true
-            | Instr.TextureSize _ -> usesTexSize <- true
-            | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
-            | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _) ->
+            | Instr.TextureSize(v, t, tb, _) ->
+                valTypes.[v] <- t
+                usesTexSize <- true
+                match t with Vec(_, 3) -> arrayTexBindings.Add tb |> ignore | _ -> ()
+            | Instr.SampleTexture(v, t, tb, uv) | Instr.SampleTextureLod(v, t, tb, uv, _) ->
+                valTypes.[v] <- t
+                if isVec3 uv then arrayTexBindings.Add tb |> ignore
+            | Instr.TexelFetch(v, t, tb, c, _) ->
+                valTypes.[v] <- t
+                if isVec3 c then arrayTexBindings.Add tb |> ignore
+            | Instr.SampleTextureWithSampler(v, t, tb, sb, uv)
+            | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, _) ->
+                valTypes.[v] <- t
                 sepTexBindings.Add tb |> ignore
                 sepSampBindings.Add sb |> ignore
-            | Instr.SampleCubeWithSampler(_, _, tb, sb, _) ->
+                if isVec3 uv then arrayTexBindings.Add tb |> ignore
+            | Instr.SampleCubeWithSampler(v, t, tb, sb, _) ->
+                valTypes.[v] <- t
                 cubeTexBindings.Add tb |> ignore
                 sepSampBindings.Add sb |> ignore
             | Instr.If(_, t, e) -> walk t; walk e
             | Instr.Loop body -> walk body
             | _ -> ()
     walk root
-    usedBuiltins, sepTexBindings, cubeTexBindings, sepSampBindings, usesTexSize, usesPositionStore, usesFragDepthStore
+    usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPositionStore, usesFragDepthStore
 
 let emit (k: Kernel) : Result<uint32[], string> =
     match Validate.kernel k with
@@ -564,7 +591,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
     | Ok () ->
     try
         let b = SpvBuilder()
-        let usedBuiltins, sepTexBindings, cubeTexBindings, sepSampBindings, usesTexSize, usesPosStore, usesDepthStore = scanUses k.Body
+        let usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPosStore, usesDepthStore = scanUses k.Body
 
         b.Capability(CapShader)
         if usesTexSize then b.Capability(CapImageQuery)
@@ -711,23 +738,26 @@ let emit (k: Kernel) : Result<uint32[], string> =
         let sepTexVars = Dictionary<int, uint32>()
         let sepSampVars = Dictionary<int, uint32>()
         let isCube (tex: TextureDecl) = cubeTexBindings.Contains tex.Binding
-        let imageTypes dim present =
+        let isArray (tex: TextureDecl) = arrayTexBindings.Contains tex.Binding
+        let imageTypes dim arrayed present =
             if present then
-                let img = b.TypeImage(tFloat, dim)
+                let img = b.TypeImage(tFloat, dim, arrayed)
                 (img, b.TypeSampledImage(img))
             else (0u, 0u)
-        let tImg2D, tSampledImg = imageTypes Dim2D (k.Textures |> List.exists (isCube >> not))
-        let tImgCube, tSampledCube = imageTypes DimCube (k.Textures |> List.exists isCube)
+        let tImg2D, tSampledImg = imageTypes Dim2D 0u (k.Textures |> List.exists (fun t -> not (isCube t) && not (isArray t)))
+        let tImg2DArr, tSampledImgArr = imageTypes Dim2D 1u (k.Textures |> List.exists isArray)
+        let tImgCube, tSampledCube = imageTypes DimCube 0u (k.Textures |> List.exists isCube)
         let tSampler = if sepSampBindings.Count > 0 then b.TypeSampler() else 0u
         for tex in k.Textures do
             if isCube tex || sepTexBindings.Contains tex.Binding then
-                let imgTy = if isCube tex then tImgCube else tImg2D
+                let imgTy = if isCube tex then tImgCube elif isArray tex then tImg2DArr else tImg2D
                 let v = b.GlobalVar(b.TypePointer(SCUniformConstant, imgTy), SCUniformConstant)
                 b.Decorate(v, DecDescriptorSet, [| 0u |])
                 b.Decorate(v, DecBinding, [| uint32 tex.Binding |])
                 sepTexVars.[tex.Binding] <- v
             else
-                let v = b.GlobalVar(b.TypePointer(SCUniformConstant, tSampledImg), SCUniformConstant)
+                let sTy = if isArray tex then tSampledImgArr else tSampledImg
+                let v = b.GlobalVar(b.TypePointer(SCUniformConstant, sTy), SCUniformConstant)
                 b.Decorate(v, DecDescriptorSet, [| 0u |])
                 b.Decorate(v, DecBinding, [| uint32 tex.Binding |])
                 texVars.[tex.Binding] <- v
@@ -914,7 +944,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 | _ -> b.EmitRes(OpIEqual, spvRes, [| x; y |])
             | BinOp.Ne ->
                 match opScalar with
-                | F32 -> b.EmitRes(OpFOrdNotEqual, spvRes, [| x; y |])
+                | F32 -> b.EmitRes(OpFUnordNotEqual, spvRes, [| x; y |])
                 | Bool -> b.EmitRes(OpLogicalNotEqual, spvRes, [| x; y |])
                 | _ -> b.EmitRes(OpINotEqual, spvRes, [| x; y |])
             | BinOp.Lt ->
@@ -1154,7 +1184,8 @@ let emit (k: Kernel) : Result<uint32[], string> =
                     let p = b.EmitRes(OpAccessChain, ptrTy, [| bufVar; kI0; idxU |])
                     b.Emit(OpStore, [| p; getV x |])
                 | Instr.SampleTexture(v, t, binding, uv) ->
-                    let sampledImg = b.EmitRes(OpLoad, tSampledImg, [| texVars.[binding] |])
+                    let sTy = if arrayTexBindings.Contains binding then tSampledImgArr else tSampledImg
+                    let sampledImg = b.EmitRes(OpLoad, sTy, [| texVars.[binding] |])
                     let res =
                         match k.Stage with
                         | Fragment ->
@@ -1163,14 +1194,16 @@ let emit (k: Kernel) : Result<uint32[], string> =
                             b.EmitRes(OpImageSampleExplicitLod, tySpv t, [| sampledImg; getV uv; ImgOperandLod; kF0 |])
                     setV v res t
                 | Instr.SampleTextureLod(v, t, binding, uv, lod) ->
-                    let sampledImg = b.EmitRes(OpLoad, tSampledImg, [| texVars.[binding] |])
+                    let sTy = if arrayTexBindings.Contains binding then tSampledImgArr else tSampledImg
+                    let sampledImg = b.EmitRes(OpLoad, sTy, [| texVars.[binding] |])
                     let res = b.EmitRes(OpImageSampleExplicitLod, tySpv t, [| sampledImg; getV uv; ImgOperandLod; getV lod |])
                     setV v res t
                 | Instr.SampleCubeWithSampler(v, t, tb, sb, dir) -> // fragment-only (validated)
                     let sampledImg = loadSeparate tImgCube tSampledCube tb sb
                     setV v (b.EmitRes(OpImageSampleImplicitLod, tySpv t, [| sampledImg; getV dir |])) t
                 | Instr.SampleTextureWithSampler(v, t, tb, sb, uv) ->
-                    let sampledImg = loadSeparate tImg2D tSampledImg tb sb
+                    let imgT, sTy = if arrayTexBindings.Contains tb then tImg2DArr, tSampledImgArr else tImg2D, tSampledImg
+                    let sampledImg = loadSeparate imgT sTy tb sb
                     let res =
                         match k.Stage with
                         | Fragment ->
@@ -1179,25 +1212,28 @@ let emit (k: Kernel) : Result<uint32[], string> =
                             b.EmitRes(OpImageSampleExplicitLod, tySpv t, [| sampledImg; getV uv; ImgOperandLod; kF0 |])
                     setV v res t
                 | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, lod) ->
-                    let sampledImg = loadSeparate tImg2D tSampledImg tb sb
+                    let imgT, sTy = if arrayTexBindings.Contains tb then tImg2DArr, tSampledImgArr else tImg2D, tSampledImg
+                    let sampledImg = loadSeparate imgT sTy tb sb
                     let res = b.EmitRes(OpImageSampleExplicitLod, tySpv t, [| sampledImg; getV uv; ImgOperandLod; getV lod |])
                     setV v res t
                 | Instr.TexelFetch(v, t, binding, coord, lod) ->
+                    let imgT, sTy = if arrayTexBindings.Contains binding then tImg2DArr, tSampledImgArr else tImg2D, tSampledImg
                     let img =
                         if sepTexBindings.Contains binding then
-                            b.EmitRes(OpLoad, tImg2D, [| sepTexVars.[binding] |])
+                            b.EmitRes(OpLoad, imgT, [| sepTexVars.[binding] |])
                         else
-                            let sampledImg = b.EmitRes(OpLoad, tSampledImg, [| texVars.[binding] |])
-                            b.EmitRes(OpImage, tImg2D, [| sampledImg |])
+                            let sampledImg = b.EmitRes(OpLoad, sTy, [| texVars.[binding] |])
+                            b.EmitRes(OpImage, imgT, [| sampledImg |])
                     let res = b.EmitRes(OpImageFetch, tySpv t, [| img; getV coord; ImgOperandLod; getV lod |])
                     setV v res t
                 | Instr.TextureSize(v, t, binding, lod) ->
+                    let imgT, sTy = if arrayTexBindings.Contains binding then tImg2DArr, tSampledImgArr else tImg2D, tSampledImg
                     let img =
                         if sepTexBindings.Contains binding then
-                            b.EmitRes(OpLoad, tImg2D, [| sepTexVars.[binding] |])
+                            b.EmitRes(OpLoad, imgT, [| sepTexVars.[binding] |])
                         else
-                            let sampledImg = b.EmitRes(OpLoad, tSampledImg, [| texVars.[binding] |])
-                            b.EmitRes(OpImage, tImg2D, [| sampledImg |])
+                            let sampledImg = b.EmitRes(OpLoad, sTy, [| texVars.[binding] |])
+                            b.EmitRes(OpImage, imgT, [| sampledImg |])
                     let res = b.EmitRes(OpImageQuerySizeLod, tySpv t, [| img; getV lod |])
                     setV v res t
                 | Instr.Dfdx(v, t, x) ->

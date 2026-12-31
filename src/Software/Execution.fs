@@ -36,8 +36,8 @@ let private binary ty op x y =
     | BinOp.Le -> boolean (if fp then x<=y elif signed then int a<=int b else a<=b)
     | BinOp.Gt -> boolean (if fp then x>y elif signed then int a>int b else a>b)
     | BinOp.Ge -> boolean (if fp then x>=y elif signed then int a>=int b else a>=b)
-    | BinOp.Min -> if fp then min x y elif signed then word (uint32 (min (int a) (int b))) else word (min a b)
-    | BinOp.Max -> if fp then max x y elif signed then word (uint32 (max (int a) (int b))) else word (max a b)
+    | BinOp.Min -> if fp then Single.MinNumber(x,y) elif signed then word (uint32 (min (int a) (int b))) else word (min a b)
+    | BinOp.Max -> if fp then Single.MaxNumber(x,y) elif signed then word (uint32 (max (int a) (int b))) else word (max a b)
     | BinOp.Pow -> MathF.Pow(x,y)
     | BinOp.Atan2 -> MathF.Atan2(x,y)
     | BinOp.Step -> if y < x then 0f else 1f
@@ -49,7 +49,14 @@ let private unary ty op x =
     | UnOp.BitNot -> word (~~~(bits x))
     | UnOp.Neg -> if ty = F32 then -x else word (0u - bits x)
     | UnOp.Abs -> if ty = F32 then abs x elif ty = I32 && integer x < 0 then word (0u-bits x) else x
-    | UnOp.Sign -> if ty = F32 then float32 (sign x) elif ty = I32 then word (uint32 (sign (integer x))) else word (min 1u (bits x))
+    | UnOp.Sign ->
+        if ty = F32 then
+            if Single.IsNaN x then Single.NaN
+            elif x > 0f then 1f
+            elif x < 0f then -1f
+            else 0f
+        elif ty = I32 then word (uint32 (sign (integer x)))
+        else word (min 1u (bits x))
     | UnOp.Sqrt -> sqrt x
     | UnOp.Rsqrt -> 1f/sqrt x
     | UnOp.Rcp -> 1f/x
@@ -154,12 +161,20 @@ type Lane(shader:Shader) =
 
 let private buffer (bindings:Bindings) s b =
     match bindings[struct(s,b)] with Storage m -> m | _ -> invalidOp "Expected buffer"
-let private texture (bindings:Bindings) b =
-    match bindings[struct(0,b)] with Texture(t,_) -> t | _ -> invalidOp "Expected image"
+let private textureLayer (bindings:Bindings) b (layer:int) =
+    match bindings[struct(0,b)] with
+    | Texture(t,_) -> t
+    | ArrayTexture(ls,_) -> ls[Math.Clamp(layer, 0, ls.Length - 1)]
+    | _ -> invalidOp "Expected image"
+let private textureDims (bindings:Bindings) b =
+    match bindings[struct(0,b)] with
+    | Texture(t,_) -> t.Width, t.Height, 1
+    | ArrayTexture(ls,_) -> ls[0].Width, ls[0].Height, ls.Length
+    | _ -> invalidOp "Expected image"
 let private cube (bindings:Bindings) b =
     match bindings[struct(0,b)] with CubeMap faces -> faces | _ -> invalidOp "Expected cube texture"
 let private sampler (bindings:Bindings) b =
-    match bindings[struct(0,b)] with Filter s | Texture(_,Some s) -> s | _ -> invalidOp "Expected sampler"
+    match bindings[struct(0,b)] with Filter s | Texture(_,Some s) | ArrayTexture(_,Some s) -> s | _ -> invalidOp "Expected sampler"
 
 let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lane) =
     let r = lane.Reg
@@ -209,18 +224,27 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
         | Instr.AtomicShared(v,t,op,o,x) -> r[v] <- atomic shared (integer r[o].X) t op r[x].X false
         | Instr.LoadImage(v,_,b,c) | Instr.TexelFetch(v,_,b,c,_) ->
             match p.Code[pc] with Instr.TexelFetch(_,_,_,_,l) -> require (bits r[l].X = 0u) "Invalid mip" | _ -> ()
-            r[v] <- (texture bindings b).Read(integer r[c].X,integer r[c].Y)
+            let layer = if width p.Types[c] >= 3 then integer r[c].Z else 0
+            r[v] <- (textureLayer bindings b layer).Read(integer r[c].X,integer r[c].Y)
         | Instr.StoreImage(b,c,x) ->
-            if not lane.Helper then (texture bindings b).Write(integer r[c].X,integer r[c].Y,r[x],ColorWriteMask.All)
+            if not lane.Helper then (textureLayer bindings b 0).Write(integer r[c].X,integer r[c].Y,r[x],ColorWriteMask.All)
         | Instr.TextureSize(v,_,b,l) ->
             require (bits r[l].X = 0u) "Invalid mip"
-            let t = texture bindings b
-            r[v] <- Vector4(word (uint32 t.Width),word (uint32 t.Height),0f,0f)
-        | Instr.SampleTextureLod(v,_,b,c,l) -> r[v] <- sample (texture bindings b) (sampler bindings b) r[c] r[l].X
-        | Instr.SampleTextureLodWithSampler(v,_,b,s,c,l) -> r[v] <- sample (texture bindings b) (sampler bindings s) r[c] r[l].X
+            let tw,th,tl = textureDims bindings b
+            r[v] <- Vector4(word (uint32 tw),word (uint32 th),word (uint32 tl),0f)
+        | Instr.SampleTextureLod(v,_,b,c,l) ->
+            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            r[v] <- sample (textureLayer bindings b layer) (sampler bindings b) r[c] r[l].X
+        | Instr.SampleTextureLodWithSampler(v,_,b,s,c,l) ->
+            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            r[v] <- sample (textureLayer bindings b layer) (sampler bindings s) r[c] r[l].X
         | Instr.SampleCubeWithSampler(v,_,b,_,d) -> r[v] <- sampleCube (cube bindings b) r[d]
-        | Instr.SampleTexture(v,_,b,c) when not p.Quad -> r[v] <- sample (texture bindings b) (sampler bindings b) r[c] 0f
-        | Instr.SampleTextureWithSampler(v,_,b,s,c) when not p.Quad -> r[v] <- sample (texture bindings b) (sampler bindings s) r[c] 0f
+        | Instr.SampleTexture(v,_,b,c) when not p.Quad ->
+            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            r[v] <- sample (textureLayer bindings b layer) (sampler bindings b) r[c] 0f
+        | Instr.SampleTextureWithSampler(v,_,b,s,c) when not p.Quad ->
+            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            r[v] <- sample (textureLayer bindings b layer) (sampler bindings s) r[c] 0f
         | Instr.SampleTexture _ | Instr.SampleTextureWithSampler _ | Instr.Dfdx _ | Instr.Dfdy _ | Instr.Barrier ->
             pause <- true
             next <- pc
@@ -256,7 +280,8 @@ let run p bindings shared (lanes:Lane[]) =
                 | Instr.Dfdx(v,_,x) -> l.Reg[v] <- derivative lanes i 1 x
                 | Instr.Dfdy(v,_,x) -> l.Reg[v] <- derivative lanes i 2 x
                 | (Instr.SampleTexture(v,_,b,c) | Instr.SampleTextureWithSampler(v,_,b,_,c)) as ins ->
-                    let t = texture bindings b
+                    let layer = if width p.Types[c] >= 3 then int (MathF.Round l.Reg[c].Z) else 0
+                    let t = textureLayer bindings b layer
                     let s = sampler bindings (match ins with Instr.SampleTextureWithSampler(_,_,_,sb,_) -> sb | _ -> b)
                     let scale = Vector4(float32 t.Width,float32 t.Height,0f,0f)
                     let dx,dy = derivative lanes i 1 c * scale, derivative lanes i 2 c * scale

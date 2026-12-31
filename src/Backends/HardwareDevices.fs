@@ -165,6 +165,7 @@ let private normalizeAmdKernel (k: Kernel) : Kernel =
     let composed = Dictionary<ValueId, ValueId list>()
     let bitcastSrc = Dictionary<ValueId, ValueId>()
     let remap = Dictionary<ValueId, ValueId>()
+    let strideFour = HashSet<ValueId>()
     let rec mapV v =
         match remap.TryGetValue v with
         | true, m -> mapV m
@@ -190,9 +191,10 @@ let private normalizeAmdKernel (k: Kernel) : Kernel =
             match bitcastSrc.TryGetValue s with
             | true, orig -> remap.[v] <- orig
             | _ -> out.Add(Optimize.mapInstr mapV ins)
-        | Instr.Bin(v, Scalar U32, BinOp.Mul, a, b) ->
+        | Instr.Bin(v, Scalar U32, BinOp.Mul, a, b) when strideFour.Contains (mapV a) || strideFour.Contains (mapV b) ->
             out.Add(Instr.Bin(v, Scalar I32, BinOp.Mul, mapV a, mapV b))
         | Instr.Const(v, Scalar U32, CU32 4u) ->
+            strideFour.Add v |> ignore
             out.Add(Instr.Const(v, Scalar I32, CI32 4))
         | other ->
             out.Add(Optimize.mapInstr mapV other)

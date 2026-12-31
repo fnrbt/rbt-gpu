@@ -332,6 +332,7 @@ type private SwsbState() =
     /// SBID tokens: sequence number of the op that last set each, and its
     /// resolved state.
     member val TokSeq : int64[] = Array.zeroCreate 16
+    member val TokHasDst : bool[] = Array.zeroCreate 16
     member val TokSrcDone : bool[] = Array.create 16 true
     member val TokDstDone : bool[] = Array.create 16 true
     member val NextSeq = 1L with get, set
@@ -1643,7 +1644,8 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                 s.TokSrcDone.[sw.Sbid] <- true
             elif sw.Mode = SbidMode.Src then s.TokSrcDone.[sw.Sbid] <- true
             if op = Ops.SYNC && inst.SyncFunc = 3 then           // sync.allwr
-                for k in 0 .. 15 do s.TokDstDone.[k] <- true; s.TokSrcDone.[k] <- true
+                for k in 0 .. 15 do
+                    if s.TokHasDst.[k] then s.TokDstDone.[k] <- true; s.TokSrcDone.[k] <- true
             elif op = Ops.SYNC && inst.SyncFunc = 2 then         // sync.allrd
                 for k in 0 .. 15 do s.TokSrcDone.[k] <- true
             if sw.Mode = SbidMode.Set && not unordered then
@@ -1683,8 +1685,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                 s.NextSeq <- seq + 1L
                 // a busy SBID stalls the setter until its previous op is done
                 s.TokSeq.[tok] <- seq
+                s.TokHasDst.[tok] <- writes.Count > 0
                 s.TokSrcDone.[tok] <- false
-                s.TokDstDone.[tok] <- false
+                s.TokDstDone.[tok] <- writes.Count = 0
                 for r in writes do
                     s.WKind.[r] <- 2uy; s.WTok.[r] <- tok; s.WSeq.[r] <- seq; s.WIp.[r] <- curIp
                 for r in reads do

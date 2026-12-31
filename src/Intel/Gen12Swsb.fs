@@ -159,7 +159,13 @@ let private scheduleFor hpg (insts: Inst[]) : Inst[] =
         let isBranch = Ops.isBranch op
         let inOrder = not unord && op <> Ops.SYNC
         if op = Ops.WHILE || op = Ops.BREAK || op = Ops.CONT then
-            out.Add (sync 3 noSwsb)                   // sync.allwr
+            // sync.allwr waits for out-of-order writes (rlen > 0), whereas
+            // write-only sends (rlen = 0, e.g. stores / spill writes) only
+            // track source reads and require sync.allrd on real Gen12/HPG HW.
+            let hasPendingRd = pend.Readers |> Array.exists (fun s -> s.Count > 0)
+            let hasPendingWr = pend.Writers |> Array.exists (fun s -> s.Count > 0)
+            if hasPendingRd then out.Add (sync 2 noSwsb) // sync.allrd
+            if hasPendingWr || not hasPendingRd then out.Add (sync 3 noSwsb) // sync.allwr
             pend.Clear()
         let c = jp
         let (reads, writes) = footprint inst
@@ -182,12 +188,21 @@ let private scheduleFor hpg (insts: Inst[]) : Inst[] =
             for t in pend.Readers.[r] do need t false
         // RegDist: branches always wait for everything in-order
         let mutable dist = if isBranch then 1L else (if ordered.Count = 0 then 0L else ordered |> Seq.map fst |> Seq.min)
-        let distNoMask = ordered |> Seq.exists (fun (d, nm) -> nm && d <= 10L)
+        let branchNoMask =
+            if not isBranch then false
+            else
+                let mutable any = false
+                for r in 0 .. NRegs - 1 do
+                    if wNoMask.[r] && live wJp.[r] then any <- true
+                any
+        let distNoMask = branchNoMask || (ordered |> Seq.exists (fun (d, nm) -> nm && d <= 10L))
         let mutable sw = noSwsb
         // HPG has separate float, integer and long pipelines. A distance
         // measured across mixed instructions cannot be used as a per-pipe
         // distance. A@1 waits for the latest producer on each pipeline.
-        let bakeDist = not hpg && dist > 0L && (inst.NoMask || not distNoMask || isBranch)
+        // Wa_1407528679: never bake a wait for a NoMask producer onto a
+        // masked instruction or branch (which skips waits when all lanes off).
+        let bakeDist = not hpg && dist > 0L && (inst.NoMask || not distNoMask)
         if hpg && dist > 0L then
             dist <- 1L
             out.Add (sync 0 { noSwsb with RegDist = 1; Pipe = Pipe.All })

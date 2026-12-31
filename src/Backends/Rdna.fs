@@ -92,7 +92,20 @@ module private LLVM =
     [<DllImport(Lib)>] extern void LLVMDisposeMemoryBuffer(nativeint buffer)
 
     let triple = "amdgcn-amd-amdhsa"
+    let private llvmCandidates = [| "libLLVM.so.21.1"; "libLLVM.so.20.1"; "libLLVM.so.19.1"; "libLLVM.so.18.1"; "libLLVM.so" |]
+    let private installResolver = lazy (
+        try
+            NativeLibrary.SetDllImportResolver(typeof<Processor>.Assembly, fun name asm path ->
+                if name <> Lib then 0n
+                else
+                    let mutable handle = 0n
+                    for cand in llvmCandidates do
+                        if handle = 0n then
+                            NativeLibrary.TryLoad(cand, asm, path, &handle) |> ignore
+                    handle)
+        with :? InvalidOperationException -> ())
     let init = lazy (
+        installResolver.Force()
         LLVMInitializeAMDGPUTargetInfo()
         LLVMInitializeAMDGPUTarget()
         LLVMInitializeAMDGPUTargetMC()
@@ -124,7 +137,7 @@ module private LLVM =
             LLVMSetModuleDataLayout(program, layout)
             LLVMDisposeTargetData layout
             LLVMVerifyModule(program, 2, &msg) |> check
-            let error = LLVMRunPasses(program, "function(mem2reg,instcombine,simplifycfg)", machine, options)
+            let error = LLVMRunPasses(program, "function(mem2reg,instcombine<no-verify-fixpoint>,simplifycfg)", machine, options)
             if error <> 0n then
                 let ptr = LLVMGetErrorMessage error
                 let text = Marshal.PtrToStringUTF8 ptr
@@ -262,13 +275,20 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
         | BinOp.Div when fp -> bin "fdiv"
         | BinOp.Div | BinOp.Rem when t = I32 || t = U32 ->
             let name = signed + (if op = BinOp.Div then "div" else "rem")
-            let result = bin name
             if t = I32 then
-                // LLVM poisons INT_MIN / -1, while Gpu.Ir wraps.
+                // LLVM treats INT_MIN / -1 and division by zero as immediate UB,
+                // so sanitize the denominator BEFORE sdiv/srem, then select the wrapped result.
                 let minusOne = emit $"icmp eq i32 {b}, -1"
+                let isZero = emit $"icmp eq i32 {b}, 0"
+                let badDen = emit $"or i1 {minusOne}, {isZero}"
+                let safeB = emit $"select i1 {badDen}, i32 1, i32 {b}"
+                let result = emit $"{name} i32 {a}, {safeB}"
                 let wrapped = if op = BinOp.Div then emit $"sub i32 0, {a}" else "0"
                 emit $"select i1 {minusOne}, i32 {wrapped}, i32 {result}"
-            else result
+            else
+                let isZero = emit $"icmp eq i32 {b}, 0"
+                let safeB = emit $"select i1 {isZero}, i32 1, i32 {b}"
+                emit $"{name} i32 {a}, {safeB}"
         | BinOp.Min | BinOp.Max when t <> Bool ->
             let pred = compare (if op = BinOp.Min then "lt" else "gt")
             emit $"select i1 {pred}, {ty} {a}, {ty} {b}"
@@ -502,6 +522,250 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
     append $"!0 = !{{i32 {sx}, i32 {sy}, i32 {sz}}}"
     source.ToString()
 
+/// Lower composite shader ops (Sign, Tan, Asin, Acos, Atan, Atan2, Pow, Step,
+/// Length, Normalize, Distance, Cross, Reflect) into primitive IR ops shared by
+/// Intel and AMD backends.
+let internal lowerExtendedOps (k: Kernel) : Kernel =
+    let types = Dictionary<ValueId, Ty>()
+    let rec collectTypes (blk: Block) =
+        for ins in blk.Instrs do
+            match ins with
+            | Instr.Const(v, t, _) | Instr.Bin(v, t, _, _, _) | Instr.Un(v, t, _, _)
+            | Instr.Extract(v, t, _, _) | Instr.Insert(v, t, _, _, _) | Instr.Compose(v, t, _)
+            | Instr.Select(v, t, _, _, _) | Instr.AllocLocal(v, t) | Instr.LoadLocal(v, t, _)
+            | Instr.LoadInput(v, t, _) | Instr.LoadBuiltin(v, t, _) | Instr.LoadUniform(v, t, _, _)
+            | Instr.LoadUniformOffset(v, t, _, _, _) | Instr.LoadBuffer(v, t, _, _)
+            | Instr.LoadShared(v, t, _) | Instr.AtomicBuffer(v, t, _, _, _, _)
+            | Instr.AtomicShared(v, t, _, _, _) | Instr.LoadImage(v, t, _, _)
+            | Instr.MatrixTimesVector(v, t, _, _) -> types.[v] <- t
+            | Instr.If(_, t, e) -> collectTypes t; collectTypes e
+            | Instr.Loop bd -> collectTypes bd
+            | _ -> ()
+    collectTypes k.Body
+    let tyWidth id =
+        match types.TryGetValue id with
+        | true, Vec(_, n) -> n
+        | _ -> 1
+    let rec hasExt (blk: Block) =
+        blk.Instrs |> List.exists (function
+            | Instr.Un(_, _, (UnOp.Sign | UnOp.Tan | UnOp.Asin | UnOp.Acos | UnOp.Atan | UnOp.Length | UnOp.Normalize), _)
+            | Instr.Bin(_, _, (BinOp.Pow | BinOp.Atan2 | BinOp.Step | BinOp.Cross | BinOp.Reflect | BinOp.Distance), _, _) -> true
+            | Instr.Bin(_, Vec(_, n), _, a, b) when (tyWidth a = 1 && tyWidth b = n) || (tyWidth a = n && tyWidth b = 1) -> true
+            | Instr.If(_, t, e) -> hasExt t || hasExt e
+            | Instr.Loop bd -> hasExt bd
+            | _ -> false)
+    if not (hasExt k.Body) then k
+    else
+    let mutable nextId = k.NextId
+    let fresh () = let id = nextId in nextId <- nextId + 1; id
+
+    let rec rwBlock (blk: Block) : Block =
+        let out = ResizeArray<Instr>()
+        let emitF (ty: Ty) (f: float32) =
+            let id = fresh ()
+            let c = match ty with Scalar F32 -> CF32 f | Vec(F32, n) -> CVec (List.init n (fun _ -> CF32 f)) | _ -> CF32 f
+            out.Add(Instr.Const(id, ty, c)); id
+        let emitI (ty: Ty) (x: int32) =
+            let id = fresh ()
+            let c = match ty with Scalar I32 -> CI32 x | Vec(I32, n) -> CVec (List.init n (fun _ -> CI32 x)) | _ -> CI32 x
+            out.Add(Instr.Const(id, ty, c)); id
+        let emitBin (ty: Ty) op a b = let id = fresh () in out.Add(Instr.Bin(id, ty, op, a, b)); id
+        let emitUn (ty: Ty) op a = let id = fresh () in out.Add(Instr.Un(id, ty, op, a)); id
+        let emitSel (ty: Ty) c a b = let id = fresh () in out.Add(Instr.Select(id, ty, c, a, b)); id
+        let scalarOf = function Scalar s | Vec(s, _) -> s | Ptr _ -> F32
+        let widthOf = function Vec(_, n) -> n | _ -> 1
+        let boolTyOf ty = match ty with Vec(_, n) -> Vec(Bool, n) | _ -> Scalar Bool
+        // Emit per-scalar helper for vector or scalar values.
+        let mapScalar1 (dst: ValueId) (ty: Ty) (a: ValueId) (fn: ValueId -> ValueId) =
+            let n = widthOf ty
+            let st = Scalar (scalarOf ty)
+            if n = 1 then
+                let r = fn a
+                // copy/rebind dst: move via add 0 or rewrite last instr's dst
+                let last = out.[out.Count - 1]
+                match last with
+                | Instr.Bin(id, t, op, x, y) when id = r -> out.[out.Count - 1] <- Instr.Bin(dst, t, op, x, y)
+                | Instr.Un(id, t, op, x) when id = r -> out.[out.Count - 1] <- Instr.Un(dst, t, op, x)
+                | Instr.Select(id, t, c, x, y) when id = r -> out.[out.Count - 1] <- Instr.Select(dst, t, c, x, y)
+                | _ -> out.Add(Instr.Bin(dst, ty, BinOp.Add, r, emitF ty 0.0f))
+            else
+                let parts =
+                    [ for i in 0 .. n - 1 ->
+                        let ai = fresh ()
+                        out.Add(Instr.Extract(ai, st, a, i))
+                        fn ai ]
+                out.Add(Instr.Compose(dst, ty, parts))
+        let mapScalar2 (dst: ValueId) (ty: Ty) (a: ValueId) (b: ValueId) (fn: ValueId -> ValueId -> ValueId) =
+            let n = widthOf ty
+            let st = Scalar (scalarOf ty)
+            if n = 1 then
+                let r = fn a b
+                let last = out.[out.Count - 1]
+                match last with
+                | Instr.Bin(id, t, op, x, y) when id = r -> out.[out.Count - 1] <- Instr.Bin(dst, t, op, x, y)
+                | Instr.Un(id, t, op, x) when id = r -> out.[out.Count - 1] <- Instr.Un(dst, t, op, x)
+                | Instr.Select(id, t, c, x, y) when id = r -> out.[out.Count - 1] <- Instr.Select(dst, t, c, x, y)
+                | _ -> out.Add(Instr.Bin(dst, ty, BinOp.Add, r, emitF ty 0.0f))
+            else
+                let parts =
+                    [ for i in 0 .. n - 1 ->
+                        let ai, bi = fresh (), fresh ()
+                        out.Add(Instr.Extract(ai, st, a, i))
+                        out.Add(Instr.Extract(bi, st, b, i))
+                        fn ai bi ]
+                out.Add(Instr.Compose(dst, ty, parts))
+        let f = Scalar F32
+        let b = Scalar Bool
+        // Abramowitz-Stegun minimax atan polynomial on [0, 1], max err < 5e-5
+        let atanPoly t =
+            let t2 = emitBin f BinOp.Mul t t
+            let p4 = emitF f 0.0208351f
+            let p3 = emitBin f BinOp.Add (emitF f -0.0851330f) (emitBin f BinOp.Mul t2 p4)
+            let p2 = emitBin f BinOp.Add (emitF f 0.1801410f) (emitBin f BinOp.Mul t2 p3)
+            let p1 = emitBin f BinOp.Add (emitF f -0.3302995f) (emitBin f BinOp.Mul t2 p2)
+            let p0 = emitBin f BinOp.Add (emitF f 0.9998660f) (emitBin f BinOp.Mul t2 p1)
+            emitBin f BinOp.Mul t p0
+        let emitAtan2S y x =
+            let ax = emitUn f UnOp.Abs x
+            let ay = emitUn f UnOp.Abs y
+            let mn = emitBin f BinOp.Min ax ay
+            let mx = emitBin f BinOp.Max ax ay
+            let eps = emitF f 1e-30f
+            let den = emitBin f BinOp.Max mx eps
+            let t = emitBin f BinOp.Div mn den
+            let p = atanPoly t
+            let halfPi = emitF f 1.57079637f
+            let pi = emitF f 3.14159274f
+            let zero = emitF f 0.0f
+            let ayGtAx = emitBin b BinOp.Gt ay ax
+            let r0 = emitSel f ayGtAx (emitBin f BinOp.Sub halfPi p) p
+            let xNeg = emitBin b BinOp.Lt x zero
+            let r1 = emitSel f xNeg (emitBin f BinOp.Sub pi r0) r0
+            let yNeg = emitBin b BinOp.Lt y zero
+            emitSel f yNeg (emitUn f UnOp.Neg r1) r1
+        let emitAtanS x =
+            let ax = emitUn f UnOp.Abs x
+            let one = emitF f 1.0f
+            let zero = emitF f 0.0f
+            let halfPi = emitF f 1.57079637f
+            let gt1 = emitBin b BinOp.Gt ax one
+            let invAx = emitUn f UnOp.Rcp (emitBin f BinOp.Max ax one)
+            let t = emitSel f gt1 invAx ax
+            let p = atanPoly t
+            let r = emitSel f gt1 (emitBin f BinOp.Sub halfPi p) p
+            let neg = emitBin b BinOp.Lt x zero
+            emitSel f neg (emitUn f UnOp.Neg r) r
+        let emitAsinS x =
+            let x2 = emitBin f BinOp.Mul x x
+            let oneMinus = emitBin f BinOp.Max (emitBin f BinOp.Sub (emitF f 1.0f) x2) (emitF f 0.0f)
+            let rt = emitUn f UnOp.Sqrt oneMinus
+            emitAtan2S x rt
+        let emitAcosS x =
+            let x2 = emitBin f BinOp.Mul x x
+            let oneMinus = emitBin f BinOp.Max (emitBin f BinOp.Sub (emitF f 1.0f) x2) (emitF f 0.0f)
+            let rt = emitUn f UnOp.Sqrt oneMinus
+            emitAtan2S rt x
+
+        for ins in blk.Instrs do
+            match ins with
+            | Instr.Un(v, ty, UnOp.Sign, a) ->
+                if scalarOf ty = F32 then
+                    mapScalar1 v ty a (fun x ->
+                        let z = emitF f 0.0f
+                        let p1 = emitF f 1.0f
+                        let m1 = emitF f -1.0f
+                        let gt = emitBin b BinOp.Gt x z
+                        let lt = emitBin b BinOp.Lt x z
+                        emitSel f gt p1 (emitSel f lt m1 z))
+                else
+                    mapScalar1 v ty a (fun x ->
+                        let si = Scalar I32
+                        let z = emitI si 0
+                        let p1 = emitI si 1
+                        let m1 = emitI si -1
+                        let gt = emitBin b BinOp.Gt x z
+                        let lt = emitBin b BinOp.Lt x z
+                        emitSel si gt p1 (emitSel si lt m1 z))
+            | Instr.Un(v, ty, UnOp.Tan, a) ->
+                mapScalar1 v ty a (fun x -> emitBin f BinOp.Div (emitUn f UnOp.Sin x) (emitUn f UnOp.Cos x))
+            | Instr.Un(v, ty, UnOp.Atan, a) -> mapScalar1 v ty a emitAtanS
+            | Instr.Un(v, ty, UnOp.Asin, a) -> mapScalar1 v ty a emitAsinS
+            | Instr.Un(v, ty, UnOp.Acos, a) -> mapScalar1 v ty a emitAcosS
+            | Instr.Bin(v, ty, BinOp.Atan2, y, x) -> mapScalar2 v ty y x emitAtan2S
+            | Instr.Bin(v, ty, BinOp.Pow, a, e) ->
+                mapScalar2 v ty a e (fun x y -> emitUn f UnOp.Exp2 (emitBin f BinOp.Mul y (emitUn f UnOp.Log2 x)))
+            | Instr.Bin(v, ty, BinOp.Step, edge, x) ->
+                mapScalar2 v ty edge x (fun ed xv ->
+                    let lt = emitBin b BinOp.Lt xv ed
+                    emitSel f lt (emitF f 0.0f) (emitF f 1.0f))
+            | Instr.Un(v, _ty, UnOp.Length, a) ->
+                let aTy = match types.TryGetValue a with true, t -> t | _ -> Scalar F32
+                if widthOf aTy = 1 then out.Add(Instr.Un(v, f, UnOp.Abs, a))
+                else
+                    let d = emitBin f BinOp.Dot a a
+                    out.Add(Instr.Un(v, f, UnOp.Sqrt, d))
+            | Instr.Un(v, ty, UnOp.Normalize, a) ->
+                let n = widthOf ty
+                if n = 1 then
+                    mapScalar1 v ty a (fun x ->
+                        let z = emitF f 0.0f
+                        let gt = emitBin b BinOp.Gt x z
+                        let lt = emitBin b BinOp.Lt x z
+                        emitSel f gt (emitF f 1.0f) (emitSel f lt (emitF f -1.0f) z))
+                else
+                    let d = emitBin f BinOp.Dot a a
+                    let invLen = emitUn f UnOp.Rsqrt d
+                    let splat = fresh ()
+                    out.Add(Instr.Compose(splat, ty, List.init n (fun _ -> invLen)))
+                    out.Add(Instr.Bin(v, ty, BinOp.Mul, a, splat))
+            | Instr.Bin(v, _ty, BinOp.Distance, a, bVal) ->
+                let aTy = match types.TryGetValue a with true, t -> t | _ -> Scalar F32
+                let diff = emitBin aTy BinOp.Sub a bVal
+                if widthOf aTy = 1 then out.Add(Instr.Un(v, f, UnOp.Abs, diff))
+                else
+                    let d = emitBin f BinOp.Dot diff diff
+                    out.Add(Instr.Un(v, f, UnOp.Sqrt, d))
+            | Instr.Bin(v, ty, BinOp.Cross, a, bVal) ->
+                let ax, ay, az = fresh (), fresh (), fresh ()
+                let bx, by, bz = fresh (), fresh (), fresh ()
+                out.Add(Instr.Extract(ax, f, a, 0)); out.Add(Instr.Extract(ay, f, a, 1)); out.Add(Instr.Extract(az, f, a, 2))
+                out.Add(Instr.Extract(bx, f, bVal, 0)); out.Add(Instr.Extract(by, f, bVal, 1)); out.Add(Instr.Extract(bz, f, bVal, 2))
+                let cx = emitBin f BinOp.Sub (emitBin f BinOp.Mul ay bz) (emitBin f BinOp.Mul az by)
+                let cy = emitBin f BinOp.Sub (emitBin f BinOp.Mul az bx) (emitBin f BinOp.Mul ax bz)
+                let cz = emitBin f BinOp.Sub (emitBin f BinOp.Mul ax by) (emitBin f BinOp.Mul ay bx)
+                out.Add(Instr.Compose(v, ty, [ cx; cy; cz ]))
+            | Instr.Bin(v, ty, BinOp.Reflect, iVal, nVal) ->
+                let n = widthOf ty
+                let d = if n = 1 then emitBin f BinOp.Mul nVal iVal else emitBin f BinOp.Dot nVal iVal
+                let twoD = emitBin f BinOp.Mul (emitF f 2.0f) d
+                let scaledN =
+                    if n = 1 then emitBin f BinOp.Mul twoD nVal
+                    else
+                        let splat = fresh ()
+                        out.Add(Instr.Compose(splat, ty, List.init n (fun _ -> twoD)))
+                        emitBin ty BinOp.Mul splat nVal
+                out.Add(Instr.Bin(v, ty, BinOp.Sub, iVal, scaledN))
+            | Instr.Bin(v, (Vec(st, n) as ty), op, a, bVal) when (tyWidth a = 1 && tyWidth bVal = n) || (tyWidth a = n && tyWidth bVal = 1) ->
+                let a' =
+                    if tyWidth a = 1 then
+                        let s = fresh ()
+                        out.Add(Instr.Compose(s, Vec(st, n), List.init n (fun _ -> a)))
+                        s
+                    else a
+                let b' =
+                    if tyWidth bVal = 1 then
+                        let s = fresh ()
+                        out.Add(Instr.Compose(s, Vec(st, n), List.init n (fun _ -> bVal)))
+                        s
+                    else bVal
+                out.Add(Instr.Bin(v, ty, op, a', b'))
+            | Instr.If(c, t, e) -> out.Add(Instr.If(c, rwBlock t, rwBlock e))
+            | Instr.Loop bd -> out.Add(Instr.Loop(rwBlock bd))
+            | other -> out.Add other
+        { Instrs = List.ofSeq out }
+    let body' = rwBlock k.Body
+    { k with Body = body'; NextId = nextId }
+
 let compile (processor: Processor) (k: Kernel) : Result<Program, string> =
     match Validate.kernel k, k.Stage with
     | Error e, _ -> Error ("IR validation: " + e)
@@ -519,7 +783,7 @@ let compile (processor: Processor) (k: Kernel) : Result<Program, string> =
             if duplicate then Error "duplicate kernarg binding"
             else
                 try
-                    let k = Lower.matrixProducts k
+                    let k = Lower.matrixProducts k |> lowerExtendedOps
                     lower k size args |> LLVM.emit processor (unpack processor size args) |> Ok
                 with
                 | CompilerError e -> Error e

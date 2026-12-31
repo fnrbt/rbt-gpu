@@ -38,14 +38,16 @@ let constantCount pixel major = if not pixel then 256 elif major = 3 then 224 el
 
 // Bits 0-10 hold the register number. The type is split between bits 28-30
 // (low part) and 11-12 (high part). Its meaning and range depend on the profile.
-let private register pixel major token =
+let private register pixel major minor token =
     check (token >= 0x80000000u && token &&& 0xc000u = 0u) "invalid parameter token"
     let index = bits 0 2047 token
     let sm3 = major = 3
-    let flow = sm3 || not pixel
+    let sm2x = major = 2 && minor >= 1
+    let ext = sm3 || sm2x
+    let flow = ext || not pixel
     let file,count =
         match bits 28 7 token ||| (bits 11 3 token <<< 3) with
-        | 0 -> Reg.Temp,(if sm3 then 32 else 12)
+        | 0 -> Reg.Temp,(if ext then 32 else 12)
         | 1 -> Reg.Input,(if not pixel then 16 elif sm3 then 10 else 2)
         | 2 -> Reg.Const,constantCount pixel major
         | 3 when not pixel -> Reg.Address,1
@@ -61,14 +63,14 @@ let private register pixel major token =
         | 14 when flow -> Reg.ConstBool,16
         | 15 when flow -> Reg.Loop,1
         | 17 when pixel && sm3 -> Reg.Misc,2
-        | 19 when sm3 -> Reg.Predicate,1
+        | 19 when ext -> Reg.Predicate,1
         | _ -> reject "unsupported register type for this profile"
     check (index < count) "register index out of range"
     struct(file,index)
 
 // Each instruction has an independent read limit, so a missing operand cannot
 // consume the following instruction.
-type Cursor(bytes:byte[],pixel:bool,major:int) =
+type Cursor(bytes:byte[],pixel:bool,major:int,minor:int) =
     let mutable pos = 4
     let mutable limit = 4
     /// Start of each comment run to the instruction after it, once revisiting.
@@ -114,7 +116,7 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
             limit <- pos
         else
             let flags = token &&& 0xf0000000u
-            check (flags = 0u || (major = 3 && flags = PredicatedFlag)) "unsupported predication, co-issue or reserved instruction flags"
+            check (flags = 0u || ((major = 3 || (major = 2 && minor >= 1)) && flags = PredicatedFlag)) "unsupported predication, co-issue or reserved instruction flags"
             let size = 4*bits 24 15 token
             check (size <= bytes.Length-pos) "invalid instruction extent"
             limit <- pos+size
@@ -134,7 +136,7 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
         index
     member this.Dest() : Dest =
         let token = this.Read()
-        let struct(file,index) = register pixel major token
+        let struct(file,index) = register pixel major minor token
         check (token &&& 0x0f002000u = 0u) "unsupported destination shift or relative address"
         // 1 = saturate, 2 = partial precision (only a hint), 4 = centroid.
         let modifier,mask = bits 20 15 token,bits 16 15 token
@@ -146,14 +148,14 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
         { File=file; Index=index; Mask=mask; Saturate=saturate }
     member this.Source() : Source =
         let token = this.Read()
-        let struct(file,index) = register pixel major token
+        let struct(file,index) = register pixel major minor token
         let modifier = bits 24 15 token
         let boolean = (file = Reg.ConstBool || file = Reg.Predicate)
         let valid =
             match modifier with
             | Modifier.Plain -> true
             | Modifier.Neg -> not boolean
-            | Modifier.Abs | Modifier.AbsNeg -> major = 3 && not boolean
+            | Modifier.Abs | Modifier.AbsNeg -> (major = 3 || (major = 2 && minor >= 1)) && not boolean
             | Modifier.Not -> boolean
             | _ -> false
         check valid "unsupported source modifier"
@@ -161,7 +163,7 @@ type Cursor(bytes:byte[],pixel:bool,major:int) =
             if token &&& 0x2000u = 0u then ValueNone else
             check (file = Reg.Const && not pixel) "relative addressing is only supported for vertex constants"
             let address = this.Read()
-            let struct(source,_) = register pixel major address
+            let struct(source,_) = register pixel major minor address
             check (address &&& 0x0f002000u = 0u) "invalid relative address operand"
             let swizzle = bits 16 255 address
             match source with

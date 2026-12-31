@@ -114,6 +114,27 @@ let private vkBlendOp = function
     | BlendOperation.Min -> 3u
     | BlendOperation.Max -> 4u
 
+let private vkStencilOp = function
+    | StencilOperation.Keep -> 0u
+    | StencilOperation.Zero -> 1u
+    | StencilOperation.Replace -> 2u
+    | StencilOperation.IncrementClamp -> 3u
+    | StencilOperation.DecrementClamp -> 4u
+    | StencilOperation.Invert -> 5u
+    | StencilOperation.IncrementWrap -> 6u
+    | StencilOperation.DecrementWrap -> 7u
+
+let private vkStencilFace (f: StencilFaceState) : VkStencilOpState =
+    let mutable s = Unchecked.defaultof<VkStencilOpState>
+    s.failOp <- vkStencilOp f.FailOp
+    s.passOp <- vkStencilOp f.PassOp
+    s.depthFailOp <- vkStencilOp f.DepthFailOp
+    s.compareOp <- vkCompareOp f.Compare
+    s.compareMask <- uint32 f.ReadMask
+    s.writeMask <- uint32 f.WriteMask
+    s.reference <- 0u
+    s
+
 let private vkFilter = function
     | FilterMode.Nearest -> 0u
     | FilterMode.Linear -> 1u
@@ -640,6 +661,210 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
         with ex ->
             Error (sprintf "VulkanDevice.Create: %s" ex.Message)
 
+    member private _.CreateRenderPipelineInternal (desc: RenderPipelineDescriptor) (stencilOpt: StencilState option) : Result<GpuRenderPipeline, string> =
+        try
+            let vertex = shaders.[desc.VertexShader.Id]
+            let fragment = desc.FragmentShader |> Option.map (fun m -> shaders.[m.Id])
+            let cubePairs, flatTextures =
+                match fragment with
+                | Some f -> f.CubePairs, Array.append vertex.FlatTextures f.FlatTextures
+                | Option.None -> [||], vertex.FlatTextures
+            if vertex.CubePairs.Length > 0 then
+                invalidArg "desc" "cube textures can only be sampled in the fragment stage"
+            if cubePairs.Length > 0 then
+                if desc.BindGroupLayouts.Length = 0 then
+                    invalidArg "desc" "cube sampling needs a bind group layout for set 0"
+                let set0 = layouts.[desc.BindGroupLayouts.[0].Id]
+                for struct (tb, sb) in cubePairs do
+                    if not (hasFragmentBinding set0 tb VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) then
+                        invalidArg "desc" (sprintf "cube texture binding %d must be a fragment-visible SampledTexture in set 0" tb)
+                    if not (hasFragmentBinding set0 sb VK_DESCRIPTOR_TYPE_SAMPLER) then
+                        invalidArg "desc" (sprintf "cube sampler binding %d must be a fragment-visible Sampler in set 0" sb)
+                    if Array.contains tb vertex.FlatTextures || Array.contains sb vertex.FlatTextures then
+                        invalidArg "desc" (sprintf "cube bindings %d and %d conflict with a vertex shader texture" tb sb)
+
+            let setLayouts = desc.BindGroupLayouts |> Array.map (fun l -> layouts.[l.Id].Handle)
+            let hSL, pSL = pinArray setLayouts
+            let mutable pipeLayout = 0UL
+            try
+                let mutable plci = Unchecked.defaultof<VkPipelineLayoutCreateInfo>
+                plci.sType <- VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+                plci.setLayoutCount <- uint32 setLayouts.Length
+                plci.pSetLayouts <- pSL
+                checkVk "vkCreatePipelineLayout" (vkCreatePipelineLayout(device, &plci, 0n, &pipeLayout))
+            finally
+                freePin hSL
+
+            let colorSpecs =
+                desc.Targets |> Array.map (fun t -> vkFormat t.Format, 0u, 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+            let depthSpec =
+                desc.DepthStencil |> Option.map (fun ds -> vkFormat ds.Format, 0u, 0u, 0u, 0u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            let rp = buildRenderPass colorSpecs depthSpec
+
+            let vsEntry = Marshal.StringToHGlobalAnsi(if String.IsNullOrEmpty desc.VertexEntryPoint then "main" else desc.VertexEntryPoint)
+            let fsEntry = Marshal.StringToHGlobalAnsi(if String.IsNullOrEmpty desc.FragmentEntryPoint then "main" else desc.FragmentEntryPoint)
+            try
+                let stages = List<VkPipelineShaderStageCreateInfo>()
+                let mutable vs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
+                vs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+                vs.stage <- VK_SHADER_STAGE_VERTEX_BIT
+                vs.``module`` <- vertex.Handle
+                vs.pName <- vsEntry
+                stages.Add vs
+                match fragment with
+                | Some f ->
+                    let mutable fs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
+                    fs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+                    fs.stage <- VK_SHADER_STAGE_FRAGMENT_BIT
+                    fs.``module`` <- f.Handle
+                    fs.pName <- fsEntry
+                    stages.Add fs
+                | Option.None -> ()
+
+                let bindDescs = List<VkVertexInputBindingDescription>()
+                let attrDescs = List<VkVertexInputAttributeDescription>()
+                desc.VertexBuffers |> Array.iteri (fun i vb ->
+                    let mutable bd = Unchecked.defaultof<VkVertexInputBindingDescription>
+                    bd.binding <- uint32 i
+                    bd.stride <- uint32 vb.ArrayStride
+                    bd.inputRate <- (match vb.StepMode with VertexStepMode.Vertex -> 0u | VertexStepMode.Instance -> 1u)
+                    bindDescs.Add bd
+                    for a in vb.Attributes do
+                        let mutable ad = Unchecked.defaultof<VkVertexInputAttributeDescription>
+                        ad.location <- a.ShaderLocation
+                        ad.binding <- uint32 i
+                        ad.format <- vkVertexFormat a.Format
+                        ad.offset <- uint32 a.Offset
+                        attrDescs.Add ad)
+
+                let blendAtts =
+                    desc.Targets |> Array.map (fun t ->
+                        let mutable ba = Unchecked.defaultof<VkPipelineColorBlendAttachmentState>
+                        ba.colorWriteMask <- uint32 t.WriteMask
+                        match t.Blend with
+                        | Some bl ->
+                            ba.blendEnable <- VK_TRUE
+                            ba.srcColorBlendFactor <- vkBlendFactor bl.Color.SrcFactor
+                            ba.dstColorBlendFactor <- vkBlendFactor bl.Color.DstFactor
+                            ba.colorBlendOp <- vkBlendOp bl.Color.Operation
+                            ba.srcAlphaBlendFactor <- vkBlendFactor bl.Alpha.SrcFactor
+                            ba.dstAlphaBlendFactor <- vkBlendFactor bl.Alpha.DstFactor
+                            ba.alphaBlendOp <- vkBlendOp bl.Alpha.Operation
+                        | Option.None ->
+                            ba.blendEnable <- VK_FALSE
+                        ba)
+
+                let dynStates = [| VK_DYNAMIC_STATE_VIEWPORT; VK_DYNAMIC_STATE_SCISSOR; VK_DYNAMIC_STATE_DEPTH_BIAS; VK_DYNAMIC_STATE_BLEND_CONSTANTS; VK_DYNAMIC_STATE_STENCIL_REFERENCE |]
+
+                let stArr = stages.ToArray()
+                let bdArr = bindDescs.ToArray()
+                let adArr = attrDescs.ToArray()
+                let hSt, pSt = pinArray stArr
+                let hBd, pBd = pinArray bdArr
+                let hAd, pAd = pinArray adArr
+                let hBa, pBa = pinArray blendAtts
+                let hDs, pDs = pinArray dynStates
+                try
+                    let mutable vi = Unchecked.defaultof<VkPipelineVertexInputStateCreateInfo>
+                    vi.sType <- VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO
+                    vi.vertexBindingDescriptionCount <- uint32 bdArr.Length
+                    vi.pVertexBindingDescriptions <- pBd
+                    vi.vertexAttributeDescriptionCount <- uint32 adArr.Length
+                    vi.pVertexAttributeDescriptions <- pAd
+
+                    let mutable ia = Unchecked.defaultof<VkPipelineInputAssemblyStateCreateInfo>
+                    ia.sType <- VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO
+                    ia.topology <- vkTopology desc.Primitive.Topology
+
+                    let mutable vp = Unchecked.defaultof<VkPipelineViewportStateCreateInfo>
+                    vp.sType <- VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO
+                    vp.viewportCount <- 1u
+                    vp.scissorCount <- 1u
+
+                    let mutable rs = Unchecked.defaultof<VkPipelineRasterizationStateCreateInfo>
+                    rs.sType <- VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO
+                    rs.polygonMode <- VK_POLYGON_MODE_FILL
+                    rs.cullMode <- vkCullMode desc.Primitive.CullMode
+                    rs.frontFace <- vkFrontFace desc.Primitive.FrontFace
+                    rs.depthBiasEnable <- VK_TRUE
+                    rs.lineWidth <- 1.0f
+
+                    let mutable ms = Unchecked.defaultof<VkPipelineMultisampleStateCreateInfo>
+                    ms.sType <- VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
+                    ms.rasterizationSamples <- VK_SAMPLE_COUNT_1_BIT
+
+                    let mutable dss = Unchecked.defaultof<VkPipelineDepthStencilStateCreateInfo>
+                    dss.sType <- VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+                    match desc.DepthStencil with
+                    | Some ds ->
+                        dss.depthTestEnable <- if ds.DepthCompare <> CompareFunction.Always || ds.DepthWriteEnabled then VK_TRUE else VK_FALSE
+                        dss.depthWriteEnable <- if ds.DepthWriteEnabled then VK_TRUE else VK_FALSE
+                        dss.depthCompareOp <- vkCompareOp ds.DepthCompare
+                    | Option.None ->
+                        dss.depthTestEnable <- VK_FALSE
+                        dss.depthWriteEnable <- VK_FALSE
+                    match stencilOpt with
+                    | Some st ->
+                        dss.stencilTestEnable <- VK_TRUE
+                        dss.front <- vkStencilFace st.Front
+                        dss.back <- vkStencilFace st.Back
+                    | Option.None ->
+                        dss.stencilTestEnable <- VK_FALSE
+
+                    let mutable cb = Unchecked.defaultof<VkPipelineColorBlendStateCreateInfo>
+                    cb.sType <- VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
+                    cb.attachmentCount <- uint32 blendAtts.Length
+                    cb.pAttachments <- pBa
+
+                    let mutable dyn = Unchecked.defaultof<VkPipelineDynamicStateCreateInfo>
+                    dyn.sType <- VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO
+                    dyn.dynamicStateCount <- uint32 dynStates.Length
+                    dyn.pDynamicStates <- pDs
+
+                    let hVi, pVi = pinArray [| vi |]
+                    let hIa, pIa = pinArray [| ia |]
+                    let hVp, pVp = pinArray [| vp |]
+                    let hRs, pRs = pinArray [| rs |]
+                    let hMs, pMs = pinArray [| ms |]
+                    let hDss, pDss = pinArray [| dss |]
+                    let hCb, pCb = pinArray [| cb |]
+                    let hDyn, pDyn = pinArray [| dyn |]
+                    try
+                        let mutable gpci = Unchecked.defaultof<VkGraphicsPipelineCreateInfo>
+                        gpci.sType <- VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
+                        gpci.stageCount <- uint32 stArr.Length
+                        gpci.pStages <- pSt
+                        gpci.pVertexInputState <- pVi
+                        gpci.pInputAssemblyState <- pIa
+                        gpci.pViewportState <- pVp
+                        gpci.pRasterizationState <- pRs
+                        gpci.pMultisampleState <- pMs
+                        gpci.pDepthStencilState <- if desc.DepthStencil.IsSome then pDss else 0n
+                        gpci.pColorBlendState <- pCb
+                        gpci.pDynamicState <- pDyn
+                        gpci.layout <- pipeLayout
+                        gpci.renderPass <- rp
+                        gpci.subpass <- 0u
+                        let mutable pipe = 0UL
+                        let r = vkCreateGraphicsPipelines(device, 0UL, 1u, &gpci, 0n, &pipe)
+                        if r <> VK_SUCCESS then
+                            vkDestroyRenderPass(device, rp, 0n)
+                            vkDestroyPipelineLayout(device, pipeLayout, 0n)
+                            Error (sprintf "vkCreateGraphicsPipelines failed (%d)" r)
+                        else
+                            let id = allocId ()
+                            renderPipes.[id] <- { Pipeline = pipe; Layout = pipeLayout; RenderPass = rp; CubePairs = cubePairs; FlatTextures = flatTextures }
+                            Ok { Id = id }
+                    finally
+                        freePin hVi; freePin hIa; freePin hVp; freePin hRs; freePin hMs; freePin hDss; freePin hCb; freePin hDyn
+                finally
+                    freePin hSt; freePin hBd; freePin hAd; freePin hBa; freePin hDs
+            finally
+                Marshal.FreeHGlobal(vsEntry)
+                Marshal.FreeHGlobal(fsEntry)
+        with ex ->
+            Error (sprintf "CreateRenderPipeline: %s" ex.Message)
+
     // internal helpers kept on interface implementation only
 
     interface IGpuDevice with
@@ -770,17 +995,21 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             if cube && not (CubeRules.validView t.Desc desc) then
                 invalidArg "desc" "Cube texture views must cover the whole cube in its own format"
             let fmt = defaultArg desc.Format t.Format
-            let mutable ci = Unchecked.defaultof<VkImageViewCreateInfo>
-            ci.sType <- VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
-            ci.image <- t.Handle
-            ci.viewType <- if cube then VK_IMAGE_VIEW_TYPE_CUBE elif t.Depth > 1u then VK_IMAGE_VIEW_TYPE_3D else VK_IMAGE_VIEW_TYPE_2D
-            ci.format <- vkFormat fmt
             let mutable range = Unchecked.defaultof<VkImageSubresourceRange>
             range.aspectMask <- aspectMask fmt
             range.baseMipLevel <- desc.BaseMipLevel
             range.levelCount <- if desc.MipLevelCount = 0u then t.Mips - desc.BaseMipLevel else desc.MipLevelCount
             range.baseArrayLayer <- desc.BaseArrayLayer
             range.layerCount <- if desc.ArrayLayerCount = 0u then t.Layers - desc.BaseArrayLayer else desc.ArrayLayerCount
+            let mutable ci = Unchecked.defaultof<VkImageViewCreateInfo>
+            ci.sType <- VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+            ci.image <- t.Handle
+            ci.viewType <-
+                if cube then VK_IMAGE_VIEW_TYPE_CUBE
+                elif t.Depth > 1u then VK_IMAGE_VIEW_TYPE_3D
+                elif t.Layers > 1u && range.layerCount > 1u then VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                else VK_IMAGE_VIEW_TYPE_2D
+            ci.format <- vkFormat fmt
             ci.subresourceRange <- range
             let mutable view = 0UL
             checkVk "vkCreateImageView" (vkCreateImageView(device, &ci, 0n, &view))
@@ -1061,202 +1290,8 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 vkDestroyPipelineLayout(device, obj.Layout, 0n)
             | _ -> ()
 
-        member _.CreateRenderPipeline(desc: RenderPipelineDescriptor) =
-            try
-                let vertex = shaders.[desc.VertexShader.Id]
-                let fragment = desc.FragmentShader |> Option.map (fun m -> shaders.[m.Id])
-                let cubePairs, flatTextures =
-                    match fragment with
-                    | Some f -> f.CubePairs, Array.append vertex.FlatTextures f.FlatTextures
-                    | Option.None -> [||], vertex.FlatTextures
-                if vertex.CubePairs.Length > 0 then
-                    invalidArg "desc" "cube textures can only be sampled in the fragment stage"
-                if cubePairs.Length > 0 then
-                    if desc.BindGroupLayouts.Length = 0 then
-                        invalidArg "desc" "cube sampling needs a bind group layout for set 0"
-                    let set0 = layouts.[desc.BindGroupLayouts.[0].Id]
-                    for struct (tb, sb) in cubePairs do
-                        if not (hasFragmentBinding set0 tb VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) then
-                            invalidArg "desc" (sprintf "cube texture binding %d must be a fragment-visible SampledTexture in set 0" tb)
-                        if not (hasFragmentBinding set0 sb VK_DESCRIPTOR_TYPE_SAMPLER) then
-                            invalidArg "desc" (sprintf "cube sampler binding %d must be a fragment-visible Sampler in set 0" sb)
-                        if Array.contains tb vertex.FlatTextures || Array.contains sb vertex.FlatTextures then
-                            invalidArg "desc" (sprintf "cube bindings %d and %d conflict with a vertex shader texture" tb sb)
-
-                let setLayouts = desc.BindGroupLayouts |> Array.map (fun l -> layouts.[l.Id].Handle)
-                let hSL, pSL = pinArray setLayouts
-                let mutable pipeLayout = 0UL
-                try
-                    let mutable plci = Unchecked.defaultof<VkPipelineLayoutCreateInfo>
-                    plci.sType <- VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
-                    plci.setLayoutCount <- uint32 setLayouts.Length
-                    plci.pSetLayouts <- pSL
-                    checkVk "vkCreatePipelineLayout" (vkCreatePipelineLayout(device, &plci, 0n, &pipeLayout))
-                finally
-                    freePin hSL
-
-                // Compatible render pass
-                let colorSpecs =
-                    desc.Targets |> Array.map (fun t -> vkFormat t.Format, 0u, 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                let depthSpec =
-                    desc.DepthStencil |> Option.map (fun ds -> vkFormat ds.Format, 0u, 0u, 2u, 1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                let rp = buildRenderPass colorSpecs depthSpec
-
-                let vsEntry = Marshal.StringToHGlobalAnsi(if String.IsNullOrEmpty desc.VertexEntryPoint then "main" else desc.VertexEntryPoint)
-                let fsEntry = Marshal.StringToHGlobalAnsi(if String.IsNullOrEmpty desc.FragmentEntryPoint then "main" else desc.FragmentEntryPoint)
-                try
-                    let stages = List<VkPipelineShaderStageCreateInfo>()
-                    let mutable vs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
-                    vs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-                    vs.stage <- VK_SHADER_STAGE_VERTEX_BIT
-                    vs.``module`` <- vertex.Handle
-                    vs.pName <- vsEntry
-                    stages.Add vs
-                    match fragment with
-                    | Some f ->
-                        let mutable fs = Unchecked.defaultof<VkPipelineShaderStageCreateInfo>
-                        fs.sType <- VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-                        fs.stage <- VK_SHADER_STAGE_FRAGMENT_BIT
-                        fs.``module`` <- f.Handle
-                        fs.pName <- fsEntry
-                        stages.Add fs
-                    | Option.None -> ()
-
-                    let bindDescs = List<VkVertexInputBindingDescription>()
-                    let attrDescs = List<VkVertexInputAttributeDescription>()
-                    desc.VertexBuffers |> Array.iteri (fun i vb ->
-                        let mutable bd = Unchecked.defaultof<VkVertexInputBindingDescription>
-                        bd.binding <- uint32 i
-                        bd.stride <- uint32 vb.ArrayStride
-                        bd.inputRate <- (match vb.StepMode with VertexStepMode.Vertex -> 0u | VertexStepMode.Instance -> 1u)
-                        bindDescs.Add bd
-                        for a in vb.Attributes do
-                            let mutable ad = Unchecked.defaultof<VkVertexInputAttributeDescription>
-                            ad.location <- a.ShaderLocation
-                            ad.binding <- uint32 i
-                            ad.format <- vkVertexFormat a.Format
-                            ad.offset <- uint32 a.Offset
-                            attrDescs.Add ad)
-
-                    let blendAtts =
-                        desc.Targets |> Array.map (fun t ->
-                            let mutable ba = Unchecked.defaultof<VkPipelineColorBlendAttachmentState>
-                            ba.colorWriteMask <- uint32 t.WriteMask
-                            match t.Blend with
-                            | Some bl ->
-                                ba.blendEnable <- VK_TRUE
-                                ba.srcColorBlendFactor <- vkBlendFactor bl.Color.SrcFactor
-                                ba.dstColorBlendFactor <- vkBlendFactor bl.Color.DstFactor
-                                ba.colorBlendOp <- vkBlendOp bl.Color.Operation
-                                ba.srcAlphaBlendFactor <- vkBlendFactor bl.Alpha.SrcFactor
-                                ba.dstAlphaBlendFactor <- vkBlendFactor bl.Alpha.DstFactor
-                                ba.alphaBlendOp <- vkBlendOp bl.Alpha.Operation
-                            | Option.None ->
-                                ba.blendEnable <- VK_FALSE
-                            ba)
-
-                    let dynStates = [| VK_DYNAMIC_STATE_VIEWPORT; VK_DYNAMIC_STATE_SCISSOR; VK_DYNAMIC_STATE_BLEND_CONSTANTS; VK_DYNAMIC_STATE_STENCIL_REFERENCE |]
-
-                    let stArr = stages.ToArray()
-                    let bdArr = bindDescs.ToArray()
-                    let adArr = attrDescs.ToArray()
-                    let hSt, pSt = pinArray stArr
-                    let hBd, pBd = pinArray bdArr
-                    let hAd, pAd = pinArray adArr
-                    let hBa, pBa = pinArray blendAtts
-                    let hDs, pDs = pinArray dynStates
-                    try
-                        let mutable vi = Unchecked.defaultof<VkPipelineVertexInputStateCreateInfo>
-                        vi.sType <- VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO
-                        vi.vertexBindingDescriptionCount <- uint32 bdArr.Length
-                        vi.pVertexBindingDescriptions <- pBd
-                        vi.vertexAttributeDescriptionCount <- uint32 adArr.Length
-                        vi.pVertexAttributeDescriptions <- pAd
-
-                        let mutable ia = Unchecked.defaultof<VkPipelineInputAssemblyStateCreateInfo>
-                        ia.sType <- VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO
-                        ia.topology <- vkTopology desc.Primitive.Topology
-
-                        let mutable vp = Unchecked.defaultof<VkPipelineViewportStateCreateInfo>
-                        vp.sType <- VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO
-                        vp.viewportCount <- 1u
-                        vp.scissorCount <- 1u
-
-                        let mutable rs = Unchecked.defaultof<VkPipelineRasterizationStateCreateInfo>
-                        rs.sType <- VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO
-                        rs.polygonMode <- VK_POLYGON_MODE_FILL
-                        rs.cullMode <- vkCullMode desc.Primitive.CullMode
-                        rs.frontFace <- vkFrontFace desc.Primitive.FrontFace
-                        rs.lineWidth <- 1.0f
-
-                        let mutable ms = Unchecked.defaultof<VkPipelineMultisampleStateCreateInfo>
-                        ms.sType <- VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
-                        ms.rasterizationSamples <- VK_SAMPLE_COUNT_1_BIT
-
-                        let mutable dss = Unchecked.defaultof<VkPipelineDepthStencilStateCreateInfo>
-                        dss.sType <- VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
-                        match desc.DepthStencil with
-                        | Some ds ->
-                            dss.depthTestEnable <- if ds.DepthCompare <> CompareFunction.Always || ds.DepthWriteEnabled then VK_TRUE else VK_FALSE
-                            dss.depthWriteEnable <- if ds.DepthWriteEnabled then VK_TRUE else VK_FALSE
-                            dss.depthCompareOp <- vkCompareOp ds.DepthCompare
-                        | Option.None ->
-                            dss.depthTestEnable <- VK_FALSE
-                            dss.depthWriteEnable <- VK_FALSE
-
-                        let mutable cb = Unchecked.defaultof<VkPipelineColorBlendStateCreateInfo>
-                        cb.sType <- VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
-                        cb.attachmentCount <- uint32 blendAtts.Length
-                        cb.pAttachments <- pBa
-
-                        let mutable dyn = Unchecked.defaultof<VkPipelineDynamicStateCreateInfo>
-                        dyn.sType <- VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO
-                        dyn.dynamicStateCount <- uint32 dynStates.Length
-                        dyn.pDynamicStates <- pDs
-
-                        let hVi, pVi = pinArray [| vi |]
-                        let hIa, pIa = pinArray [| ia |]
-                        let hVp, pVp = pinArray [| vp |]
-                        let hRs, pRs = pinArray [| rs |]
-                        let hMs, pMs = pinArray [| ms |]
-                        let hDss, pDss = pinArray [| dss |]
-                        let hCb, pCb = pinArray [| cb |]
-                        let hDyn, pDyn = pinArray [| dyn |]
-                        try
-                            let mutable gpci = Unchecked.defaultof<VkGraphicsPipelineCreateInfo>
-                            gpci.sType <- VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
-                            gpci.stageCount <- uint32 stArr.Length
-                            gpci.pStages <- pSt
-                            gpci.pVertexInputState <- pVi
-                            gpci.pInputAssemblyState <- pIa
-                            gpci.pViewportState <- pVp
-                            gpci.pRasterizationState <- pRs
-                            gpci.pMultisampleState <- pMs
-                            gpci.pDepthStencilState <- if desc.DepthStencil.IsSome then pDss else 0n
-                            gpci.pColorBlendState <- pCb
-                            gpci.pDynamicState <- pDyn
-                            gpci.layout <- pipeLayout
-                            gpci.renderPass <- rp
-                            gpci.subpass <- 0u
-                            let mutable pipe = 0UL
-                            let r = vkCreateGraphicsPipelines(device, 0UL, 1u, &gpci, 0n, &pipe)
-                            if r <> VK_SUCCESS then
-                                vkDestroyRenderPass(device, rp, 0n)
-                                vkDestroyPipelineLayout(device, pipeLayout, 0n)
-                                Error (sprintf "vkCreateGraphicsPipelines failed (%d)" r)
-                            else
-                                let id = allocId ()
-                                renderPipes.[id] <- { Pipeline = pipe; Layout = pipeLayout; RenderPass = rp; CubePairs = cubePairs; FlatTextures = flatTextures }
-                                Ok { Id = id }
-                        finally
-                            freePin hVi; freePin hIa; freePin hVp; freePin hRs; freePin hMs; freePin hDss; freePin hCb; freePin hDyn
-                    finally
-                        freePin hSt; freePin hBd; freePin hAd; freePin hBa; freePin hDs
-                finally
-                    Marshal.FreeHGlobal(vsEntry)
-                    Marshal.FreeHGlobal(fsEntry)
-            with ex ->
-                Error (sprintf "CreateRenderPipeline: %s" ex.Message)
+        member this.CreateRenderPipeline(desc: RenderPipelineDescriptor) =
+            this.CreateRenderPipelineInternal desc Option.None
 
         member _.DestroyRenderPipeline(p: GpuRenderPipeline) =
             match renderPipes.TryGetValue p.Id with
@@ -1357,13 +1392,15 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                     finally
                         freePin hC
 
-                    // Set default full-target viewport & scissor
+                    // Set default full-target viewport, scissor, depth bias & stencil ref
                     let mutable vp = Unchecked.defaultof<VkViewport>
                     vp.x <- 0.0f; vp.y <- 0.0f; vp.width <- float32 w; vp.height <- float32 h; vp.minDepth <- 0.0f; vp.maxDepth <- 1.0f
                     vkCmdSetViewport(cmd, 0u, 1u, &vp)
                     let mutable sc = Unchecked.defaultof<VkRect2D>
                     sc.x <- 0; sc.y <- 0; sc.width <- w; sc.height <- h
                     vkCmdSetScissor(cmd, 0u, 1u, &sc)
+                    vkCmdSetDepthBias(cmd, 0.0f, 0.0f, 0.0f)
+                    vkCmdSetStencilReference(cmd, 3u, 0u)
 
                     let mutable boundPipe = noPipe
                     let mutable boundGroup0 = noGroup
@@ -1414,7 +1451,14 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                             checkCubes ()
                             vkCmdDrawIndexed(cmd, idxCount, instCount, firstIdx, baseVert, firstInst)
                         member _.End() =
-                            vkCmdEndRenderPass(cmd) }
+                            vkCmdEndRenderPass(cmd)
+                      interface IStencilRenderPass with
+                        member _.SetStencilReferences(front, back) =
+                            vkCmdSetStencilReference(cmd, 1u, uint32 front)
+                            vkCmdSetStencilReference(cmd, 2u, uint32 back)
+                      interface IDepthBiasRenderPass with
+                        member _.SetDepthBias(constantFactor, slopeFactor) =
+                            vkCmdSetDepthBias(cmd, constantFactor, 0.0f, slopeFactor) }
 
                 member _.BeginComputePass(_label) =
                     let mutable boundLayout = 0UL
@@ -1572,29 +1616,44 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 vkDestroyDevice(device, 0n)
                 vkDestroyInstance(instance, 0n)
 
+    interface IStencilDevice with
+        member this.CreateStencilRenderPipeline(desc, stencil) =
+            this.CreateRenderPipelineInternal desc (Some stencil)
+
     interface ITextureLayerWriter with
         member _.WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height) =
             let t =
                 match textures.TryGetValue texture.Id with
                 | true, t -> t
                 | _ -> invalidArg "texture" "Unknown texture"
-            if isNull data || not (CubeRules.validWrite t.Desc layer (uint64 data.LongLength) offset pitch x y width height) then
-                invalidArg "data" "Invalid cube texture layer write"
-            // validWrite bounds the region by the array length, so these fit in int.
+            let isCubeTex = isCube t
+            let isArray2D = t.Desc.Dimension = TextureDimension.D2 && layer < t.Layers && t.Desc.Usage &&& TextureUsage.CopyDst = TextureUsage.CopyDst
+            if isNull data then invalidArg "data" "Null texture data"
+            if isCubeTex then
+                if not (CubeRules.validWrite t.Desc layer (uint64 data.LongLength) offset pitch x y width height) then
+                    invalidArg "data" "Invalid cube texture layer write"
+            elif not isArray2D then
+                invalidArg "texture" "Invalid texture layer write"
+            let bpp = bytesPerPixel t.Format
             let start = int offset
-            let rowBytes = int width * 4
+            let rowBytes = int (width * bpp)
             let size = rowBytes * int height
             uploadStaging (uint64 size)
                 (fun ptr ->
-                    if height = 1u || pitch = uint32 rowBytes then
+                    if height = 1u || pitch = uint32 rowBytes || pitch = 0u then
                         Marshal.Copy(data, start, ptr, size)
                     else
                         for row in 0 .. int height - 1 do
                             Marshal.Copy(data, start + row * int pitch, ptr + nativeint (row * rowBytes), rowBytes))
                 (fun buffer cmd ->
-                    layerBarrier cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL layer 1u
-                    copyBufferToLayer cmd buffer t width layer x y width height
-                    layerBarrier cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL layer 1u)
+                    if isCubeTex then
+                        layerBarrier cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL layer 1u
+                        copyBufferToLayer cmd buffer t width layer x y width height
+                        layerBarrier cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL layer 1u
+                    else
+                        transitionImage cmd t VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                        copyBufferToLayer cmd buffer t width layer x y width height
+                        transitionImage cmd t VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 
 let create () : Result<IGpuDevice, string> =
     VulkanDevice.Create() |> Result.map (fun d -> d :> IGpuDevice)

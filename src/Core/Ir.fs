@@ -860,8 +860,8 @@ module Interp =
         | BinOp.Le  -> VBool (a <= b)
         | BinOp.Gt  -> VBool (a > b)
         | BinOp.Ge  -> VBool (a >= b)
-        | BinOp.Min -> VF32 (min a b)
-        | BinOp.Max -> VF32 (max a b)
+        | BinOp.Min -> VF32 (System.Single.MinNumber(a, b))
+        | BinOp.Max -> VF32 (System.Single.MaxNumber(a, b))
         | _         -> failwithf "binOpF32: %A unsupported" op
 
     let private asF32 = function VF32 v -> v | VI32 v -> float32 v | v -> failwithf "expected f32, got %A" v

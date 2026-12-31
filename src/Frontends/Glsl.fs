@@ -447,11 +447,13 @@ let private tokenize (src: string) : Tok[] =
                     if i < n && (src.[i] = '+' || src.[i] = '-') then i <- i + 1
                     while i < n && Char.IsDigit src.[i] do i <- i + 1
             let mutable isUint = false
-            if i < n && (src.[i] = 'f' || src.[i] = 'F') then
+            if not isHex && i < n && (src.[i] = 'f' || src.[i] = 'F') then
                 isFloat <- true; i <- i + 1
             elif i < n && (src.[i] = 'u' || src.[i] = 'U') then
                 isUint <- true; i <- i + 1
-            let raw = src.Substring(s, i - s).TrimEnd('f', 'F', 'u', 'U')
+            let raw =
+                if isHex then src.Substring(s, i - s).TrimEnd('u', 'U')
+                else src.Substring(s, i - s).TrimEnd('f', 'F', 'u', 'U')
             if isFloat then
                 toks.Add(TFloat (Single.Parse(raw, CultureInfo.InvariantCulture)))
             elif isHex then
@@ -1181,7 +1183,15 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             globalEnv.["gl_FragCoord"] <- SBuiltinIn(Builtin.FragCoord, Vec(F32, 4))
             globalEnv.["gl_FrontFacing"] <- SBuiltinIn(Builtin.FrontFacing, Scalar Bool)
             globalEnv.["gl_FragDepth"] <- SBuiltinOut(Builtin.FragDepth, Scalar F32)
-            if version < 300 || source.Contains("gl_FragColor") then
+            if source.Contains("gl_FragData") then
+                let slots =
+                    [| for idx in 0 .. 3 ->
+                        if not (outputs |> Seq.exists (fun o -> o.Location = idx)) then
+                            let loc = allocLoc (Some idx) Map.empty (sprintf "gl_FragData[%d]" idx) usedOutLocs
+                            outputs.Add { Name = sprintf "gl_FragData[%d]" idx; Location = loc; GlslTy = GVec(F32, 4); IrTy = Vec(F32, 4) }
+                        SOutput(idx, Vec(F32, 4), GVec(F32, 4)) |]
+                globalEnv.["gl_FragData"] <- SArray slots
+            if (version < 300 && not (source.Contains("gl_FragData"))) || source.Contains("gl_FragColor") then
                 let loc = allocLoc (Some 0) Map.empty "gl_FragColor" usedOutLocs
                 if not (outputs |> Seq.exists (fun o -> o.Location = 0)) then
                     outputs.Add { Name = "gl_FragColor"; Location = loc; GlslTy = GVec(F32, 4); IrTy = Vec(F32, 4) }
@@ -1913,10 +1923,26 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let dx = b.Fresh() in b.Emit(Instr.Dfdx(dx, t, x))
                 let dy = b.Fresh() in b.Emit(Instr.Dfdy(dy, t, x))
                 RVal(emitBin t BinOp.Add (emitUn t UnOp.Abs dx) (emitUn t UnOp.Abs dy), t)
-            | "floatBitsToInt" -> unarySame UnOp.BitcastFToI
-            | "floatBitsToUint" -> unarySame UnOp.BitcastFToU
-            | "intBitsToFloat" -> unarySame UnOp.BitcastIToF
-            | "uintBitsToFloat" -> unarySame UnOp.BitcastUToF
+            | "floatBitsToInt" ->
+                let t = tyOfRVal args.Head
+                let dstT = match t with Vec(_, n) -> Vec(I32, n) | _ -> Scalar I32
+                let srcT = match t with Vec(_, n) -> Vec(F32, n) | _ -> Scalar F32
+                RVal(emitUn dstT UnOp.BitcastFToI (coerceTy args.Head srcT), dstT)
+            | "floatBitsToUint" ->
+                let t = tyOfRVal args.Head
+                let dstT = match t with Vec(_, n) -> Vec(U32, n) | _ -> Scalar U32
+                let srcT = match t with Vec(_, n) -> Vec(F32, n) | _ -> Scalar F32
+                RVal(emitUn dstT UnOp.BitcastFToU (coerceTy args.Head srcT), dstT)
+            | "intBitsToFloat" ->
+                let t = tyOfRVal args.Head
+                let dstT = match t with Vec(_, n) -> Vec(F32, n) | _ -> Scalar F32
+                let srcT = match t with Vec(_, n) -> Vec(I32, n) | _ -> Scalar I32
+                RVal(emitUn dstT UnOp.BitcastIToF (coerceTy args.Head srcT), dstT)
+            | "uintBitsToFloat" ->
+                let t = tyOfRVal args.Head
+                let dstT = match t with Vec(_, n) -> Vec(F32, n) | _ -> Scalar F32
+                let srcT = match t with Vec(_, n) -> Vec(U32, n) | _ -> Scalar U32
+                RVal(emitUn dstT UnOp.BitcastUToF (coerceTy args.Head srcT), dstT)
             | "texture" | "texture2D" | "textureProj" ->
                 match args with
                 | RSampler(binding, GSampler2DArray) :: uvw :: _ ->

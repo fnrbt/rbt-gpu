@@ -36,10 +36,10 @@ let private maxConstantSlot = 14
 let private maxColorAttachments = 4
 
 [<RequireQualifiedAccess>]
-type private File = In | Out | Temp | Imm | Const | Sv
+type private File = In | Out | Temp | Imm | Const | Sv | Addr
 
 [<RequireQualifiedAccess>]
-type private TexTarget = D2 | D2Array
+type private TexTarget = D2 | D2Array | Cube
 
 /// Value of one register component. Moves only copy these, without emitting IR.
 [<RequireQualifiedAccess>]
@@ -77,6 +77,7 @@ let private isWhole (s:ScalarTy) (id:ValueId) (lanes:Lane[]) =
 let private positionLocation = -1
 let private fragCoordLocation = -2
 let private faceLocation = -3
+let private depthLocation = -4
 let private maxGenericLocations = 16
 
 /// A partial mask is part of the name, so that linking also compares masks.
@@ -208,15 +209,19 @@ type private Scanner(line:string) =
             check (Single.TryParse(number,NumberStyles.Float,CultureInfo.InvariantCulture,&x)) "invalid number"
         check (Single.IsFinite x) "immediate is not finite"
         x
-    /// Scan a texture target: `2D` or `2D_ARRAY`.
+    /// Scan a texture target: `2D`, `2D_ARRAY`, or `CUBE`.
     member this.TexTarget() : TexTarget =
         this.Comma()
-        check (this.Try('2') && this.Try('D')) "unsupported texture target"
-        if this.Try('_') then
-            check (this.Word() = "ARRAY") "unsupported texture target"
-            TexTarget.D2Array
+        if this.Try('2') then
+            check (this.Try('D')) "unsupported texture target"
+            if this.Try('_') then
+                check (this.Word() = "ARRAY") "unsupported texture target"
+                TexTarget.D2Array
+            else
+                TexTarget.D2
         else
-            TexTarget.D2
+            check (this.Word() = "CUBE") "unsupported texture target"
+            TexTarget.Cube
 
 let private fileOf word =
     match word with
@@ -226,6 +231,7 @@ let private fileOf word =
     | "IMM" -> File.Imm
     | "CONST" -> File.Const
     | "SV" -> File.Sv
+    | "ADDR" -> File.Addr
     | _ -> reject "unsupported register file"
 
 let private lastIndex file =
@@ -234,6 +240,7 @@ let private lastIndex file =
     | File.Temp | File.Imm -> 63
     | File.Const -> 255
     | File.Sv -> 7
+    | File.Addr -> 1
 
 /// Set 0 binding of sampler slot 0, and the last slot. Slots are tracked in 32-bit masks.
 let private textureLayout vertex = if vertex then struct(8,7) else struct(0,15)
@@ -270,12 +277,16 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
     charge 2u // header and processor
 
     let builder = Builder()
+    let prologue = ResizeArray<Instr>()
+    let mutable blockEmit = fun (ins: Instr) -> builder.Emit ins
     let value (make:ValueId -> Instr) : ValueId =
         let id = builder.Fresh()
-        builder.Emit(make id)
+        blockEmit (make id)
         id
     // Keyed by (File, slot, index) where slot=0 for all files except CONST[slot][idx].
     let registers = Dictionary<struct(File*int*int),Lane[]>()
+    let mutable promoted = false
+    let localSlots = Dictionary<struct(File*int*int*int), ValueId>()
     let inputs = ResizeArray<InputDecl>()
     /// Location and output register, one per semantic.
     let outputs = SortedDictionary<int,int>()
@@ -446,6 +457,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             else 0
         match name with
         | "POSITION" when vertex && file = File.Out && index = 0 -> positionLocation
+        | "POSITION" when not vertex && file = File.Out && index = 0 -> depthLocation
         | "POSITION" when not vertex && file = File.In && index = 0 -> fragCoordLocation
         | "FACE" when not vertex && file = File.In && index = 0 -> faceLocation
         | "COLOR" when not vertex && file = File.Out && index < maxColorAttachments -> index
@@ -498,8 +510,8 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             let mask = s.Mask()
             let varying = (file = File.Out || (file = File.In && not vertex))
             check (not varying || first = last) "register range with a semantic"
-            // Only the interface between the stages can be partial, which excludes POSITION below.
-            let interstage = (file = (if vertex then File.Out else File.In))
+            // Only the interface between the stages (or fragment depth OUT.z) can be partial.
+            let interstage = (file = (if vertex then File.Out else File.In)) || (not vertex && file = File.Out && mask = [|2|])
             check (mask.Length = 4 || interstage) "partial register declaration"
             for i in first..last do
                 let lanes = Array.create 4 Lane.Undeclared
@@ -530,8 +542,11 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                         charge 1u
                         check (s.Word() = "CONSTANT") "unsupported interpolation"
                     let v = value (fun id -> Instr.LoadBuiltin(id, Scalar Bool, Builtin.FrontFacing))
+                    let posOne = value (fun id -> Instr.Const(id, Scalar F32, CF32 1.0f))
+                    let negOne = value (fun id -> Instr.Const(id, Scalar F32, CF32 -1.0f))
+                    let faceF = value (fun id -> Instr.Select(id, Scalar F32, v, posOne, negOne))
                     let lanes = registers[struct(file, 0, first)]
-                    for lane in mask do lanes[lane] <- Lane.Component(v, Bool, 1, 0)
+                    for lane in mask do lanes[lane] <- Lane.Component(faceF, F32, 1, 0)
                 else
                     charge 1u // interpolation
                     s.Comma()
@@ -540,7 +555,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                     load first location (varyingName location mask)
             | File.Out ->
                 let location = semantic s file
-                check (mask.Length = 4 || location <> positionLocation) "partial position declaration"
+                check (mask.Length = 4 || (location <> positionLocation && (location <> depthLocation || mask = [|2|]))) "partial position declaration"
                 check (not (outputs.ContainsKey location)) "duplicate output semantic"
                 outputs.Add(location, first)
             | _ -> if s.More() then check (s.Word() = "LOCAL") "unsupported temporary qualifier"
@@ -586,38 +601,106 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         s.Done()
         registers.Add(struct(File.Imm, 0, index), lanes)
 
+    // --- mutable register promotion for structured control flow ---
+    let isMutableFile = function File.Temp | File.Out | File.Addr -> true | _ -> false
+
+    let ensureLocal (file: File) (idx: int) (lane: int) : ValueId =
+        let key = struct(file, 0, idx, lane)
+        match localSlots.TryGetValue key with
+        | true, slot -> slot
+        | _ ->
+            let slot = builder.Fresh()
+            prologue.Add(Instr.AllocLocal(slot, Scalar U32))
+            let z = builder.Fresh()
+            prologue.Add(Instr.Const(z, Scalar U32, CU32 0u))
+            prologue.Add(Instr.StoreLocal(slot, z))
+            localSlots.[key] <- slot
+            slot
+
+    let storeLocalLane (file: File) (idx: int) (lane: int) (v: Lane) =
+        let slot = ensureLocal file idx lane
+        let u = scalarAs U32 v
+        blockEmit (Instr.StoreLocal(slot, u))
+
+    let loadLocalLane (file: File) (idx: int) (lane: int) : Lane =
+        let slot = ensureLocal file idx lane
+        let u = value (fun id -> Instr.LoadLocal(id, Scalar U32, slot))
+        Lane.Component(u, U32, 1, 0)
+
+    let promote () =
+        if not promoted then
+            promoted <- true
+            for KeyValue(struct(file, slot, idx), lanes) in registers do
+                if isMutableFile file && slot = 0 then
+                    for l in 0 .. 3 do
+                        match lanes[l] with
+                        | Lane.Undeclared | Lane.Unwritten -> ()
+                        | existing ->
+                            storeLocalLane file idx l existing
+                            lanes[l] <- Lane.ConstU32 0u
+
     // --- instructions ---
     /// A source or destination operand: one word, including its modifiers.
-    let register (s:Scanner) =
+    let register (s:Scanner) : struct(File * int * Lane[]) =
         charge 1u
         let file = fileOf (s.Word())
         let slot = if file = File.Const then constantDimension s else 0
         s.Expect('[')
-        let index = s.Nat(lastIndex file)
-        s.Expect(']')
-        match registers.TryGetValue(struct(file, slot, index)) with
-        | true, lanes -> struct(file, lanes)
-        | _ when file = File.Const && declaredConstants[slot].[index] ->
+        if file = File.Const && not s.AtDigit then
+            let addrFile = fileOf (s.Word())
+            check (addrFile = File.Addr) "expected ADDR in relative constant index"
+            s.Expect('[')
+            let addrIdx = s.Nat(lastIndex File.Addr)
+            s.Expect(']')
+            let addrSwz = s.Swizzle()
+            s.Expect(']')
+            let addrLanes =
+                match registers.TryGetValue(struct(File.Addr, 0, addrIdx)) with
+                | true, al -> al
+                | _ -> reject "undeclared address register"
+            let addrVal =
+                if promoted then loadLocalLane File.Addr addrIdx addrSwz[0]
+                else addrLanes[addrSwz[0]]
+            let idxI = scalarAs I32 addrVal
+            let sixteen = value (fun v -> Instr.Const(v, Scalar I32, CI32 16))
+            let byteOff = value (fun v -> Instr.Bin(v, Scalar I32, BinOp.Mul, idxI, sixteen))
             let binding = constantSlotBinding vertex slot
-            let offset = value (fun v -> Instr.Const(v, Scalar I32, CI32(index * 16)))
-            let lanes = components (value (fun v -> Instr.LoadUniformOffset(v, float4, 0, binding, offset))) 4
-            registers.Add(struct(file, slot, index), lanes)
-            constantBytes[slot] <- max constantBytes[slot] ((index + 1) * 16)
-            struct(file, lanes)
-        | _ -> reject "undeclared register"
+            let lanes = components (value (fun v -> Instr.LoadUniformOffset(v, float4, 0, binding, byteOff))) 4
+            constantBytes[slot] <- max constantBytes[slot] (16 * 256)
+            struct(file, 0, lanes)
+        else
+            let index = s.Nat(lastIndex file)
+            s.Expect(']')
+            match registers.TryGetValue(struct(file, slot, index)) with
+            | true, lanes -> struct(file, index, lanes)
+            | _ when file = File.Const && declaredConstants[slot].[index] ->
+                let binding = constantSlotBinding vertex slot
+                let offset = value (fun v -> Instr.Const(v, Scalar I32, CI32(index * 16)))
+                let lanes = components (value (fun v -> Instr.LoadUniformOffset(v, float4, 0, binding, offset))) 4
+                if not promoted then registers.Add(struct(file, slot, index), lanes)
+                constantBytes[slot] <- max constantBytes[slot] ((index + 1) * 16)
+                struct(file, index, lanes)
+            | _ -> reject "undeclared register"
 
     let parseSourceOperand (s:Scanner) =
         s.Comma()
         let negated = s.Try('-')
         let isAbs = s.Try('|')
-        let struct(_, lanes) = register s
+        let struct(file, idx, lanes) = register s
         let swizzle = s.Swizzle()
         if isAbs then s.Expect('|')
-        struct(negated, isAbs, lanes, swizzle)
+        struct(negated, isAbs, file, idx, lanes, swizzle)
 
-    let evalSourceOperand (struct(negated, isAbs, lanes:Lane[], swizzle:int[])) (mask:int[]) : Lane[] =
-        let x = mask |> Array.map (fun i -> lanes[swizzle[i]])
-        check (x |> Array.forall (fun lane -> lane <> Lane.Undeclared && lane <> Lane.Unwritten)) "read of an undeclared or unwritten component"
+    let evalSourceOperand (struct(negated, isAbs, file, idx, lanes:Lane[], swizzle:int[])) (mask:int[]) : Lane[] =
+        let x = mask |> Array.map (fun i ->
+            let ch = swizzle[i]
+            let raw = lanes[ch]
+            check (raw <> Lane.Undeclared) "read of an undeclared or unwritten component"
+            if promoted && isMutableFile file then
+                loadLocalLane file idx ch
+            else
+                check (raw <> Lane.Unwritten) "read of an undeclared or unwritten component"
+                raw)
         let x = if isAbs then absLanes x else x
         if negated then negate x else x
 
@@ -643,11 +726,16 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         charge 2u
         let coordOp = parseSourceOperand s
         let struct(slot, target) = scanSamplerAndTarget s
-        let coord =
-            match target with
-            | TexTarget.D2 -> gather (evalSourceOperand coordOp [|0;1|])
-            | TexTarget.D2Array -> gather (evalSourceOperand coordOp [|0;1;2|])
-        components (value (fun v -> Instr.SampleTexture(v, float4, textureBase + slot, coord))) 4
+        match target with
+        | TexTarget.Cube ->
+            let dir = gather (evalSourceOperand coordOp [|0;1;2|])
+            components (value (fun v -> Instr.SampleCubeWithSampler(v, float4, textureBase + slot, 64 + slot, dir))) 4
+        | TexTarget.D2 ->
+            let coord = gather (evalSourceOperand coordOp [|0;1|])
+            components (value (fun v -> Instr.SampleTexture(v, float4, textureBase + slot, coord))) 4
+        | TexTarget.D2Array ->
+            let coord = gather (evalSourceOperand coordOp [|0;1;2|])
+            components (value (fun v -> Instr.SampleTexture(v, float4, textureBase + slot, coord))) 4
 
     let sampleTxl (s:Scanner) : Lane[] =
         charge 2u
@@ -661,6 +749,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             | TexTarget.D2Array ->
                 let c = evalSourceOperand coordOp allLanes
                 gather [| c[0]; c[1]; c[2] |], scalar c[3]
+            | TexTarget.Cube -> reject "TXL not supported on CUBE"
         components (value (fun v -> Instr.SampleTextureLod(v, float4, textureBase + slot, coord, lod))) 4
 
     let sampleTxf (s:Scanner) : Lane[] =
@@ -675,6 +764,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             | TexTarget.D2Array ->
                 let c = evalSourceOperand coordOp allLanes
                 gatherAs I32 [| c[0]; c[1]; c[2] |], scalarAs I32 c[3]
+            | TexTarget.Cube -> reject "TXF not supported on CUBE"
         components (value (fun v -> Instr.TexelFetch(v, float4, textureBase + slot, coord, lod))) 4
 
     let sampleTxd (s:Scanner) : Lane[] =
@@ -687,6 +777,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             match target with
             | TexTarget.D2 -> gather (evalSourceOperand coordOp [|0;1|])
             | TexTarget.D2Array -> gather (evalSourceOperand coordOp [|0;1;2|])
+            | TexTarget.Cube -> reject "TXD not supported on CUBE"
         let dxV = gather (evalSourceOperand ddxOp [|0;1|])
         let dyV = gather (evalSourceOperand ddyOp [|0;1|])
         let len2X = value (fun v -> Instr.Bin(v, Scalar F32, BinOp.Dot, dxV, dxV))
@@ -704,7 +795,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         let lod = source s [|0|]
         let struct(slot, target) = scanSamplerAndTarget s
         let lodV = scalarAs I32 lod[0]
-        let width = match target with TexTarget.D2 -> 2 | TexTarget.D2Array -> 3
+        let width = match target with TexTarget.D2 -> 2 | TexTarget.D2Array -> 3 | TexTarget.Cube -> 2
         let res = value (fun v -> Instr.TextureSize(v, typedVec I32 width, textureBase + slot, lodV))
         let zero = Lane.ConstI32 0
         Array.init 4 (fun i -> if i < width then Lane.Component(res, I32, width, i) else zero)
@@ -716,20 +807,88 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         let d = value (fun v -> Instr.Bin(v, Scalar F32, BinOp.Dot, a, b))
         Array.create mask.Length (Lane.Component(d, F32, 1, 0))
 
+    // Control-flow block stack for UIF/IF/ELSE/ENDIF and BGNLOOP/ENDLOOP
+    let cfStack = Stack<int * ValueId * ResizeArray<Instr> * ResizeArray<Instr> option * (Instr -> unit)>()
+    let mutable loopDepth = 0
+
     let instruction (s:Scanner) opcode =
-        if opcode = "KILL" then
+        match opcode with
+        | "KILL" ->
             check (not vertex) "KILL is only valid in fragment shaders"
             s.Done()
-            builder.Emit Instr.Discard
-        else
+            blockEmit Instr.Discard
+        | "RET" ->
+            s.Done()
+            if cfStack.Count > 0 then blockEmit Instr.Return
+        | "UIF" | "IF" ->
+            promote ()
             s.Space()
-            let struct(file, target) = register s
-            check (file = File.Out || file = File.Temp) "register file is not writable"
+            let negated = s.Try('-')
+            let isAbs = s.Try('|')
+            let struct(file, idx, lanes) = register s
+            let swz = s.Swizzle()
+            if isAbs then s.Expect('|')
+            s.Done()
+            let raw = evalSourceOperand (struct(negated, isAbs, file, idx, lanes, swz)) [|0|]
+            let cond =
+                if opcode = "UIF" then scalarAs Bool raw[0]
+                else
+                    let fv = scalarAs F32 raw[0]
+                    let z = value (fun id -> Instr.Const(id, Scalar F32, CF32 0.0f))
+                    value (fun id -> Instr.Bin(id, Scalar Bool, BinOp.Ne, fv, z))
+            let prevEmit = blockEmit
+            let thenList = ResizeArray<Instr>()
+            blockEmit <- (fun ins -> thenList.Add ins)
+            cfStack.Push(0, cond, thenList, None, prevEmit)
+        | "ELSE" ->
+            s.Done()
+            check (cfStack.Count > 0) "ELSE without IF"
+            let (kind, cond, thenList, elseOpt, prevEmit) = cfStack.Pop()
+            check (kind = 0 && elseOpt.IsNone) "unexpected ELSE"
+            let elseList = ResizeArray<Instr>()
+            blockEmit <- (fun ins -> elseList.Add ins)
+            cfStack.Push(0, cond, thenList, Some elseList, prevEmit)
+        | "ENDIF" ->
+            s.Done()
+            check (cfStack.Count > 0) "ENDIF without IF"
+            let (kind, cond, thenList, elseOpt, prevEmit) = cfStack.Pop()
+            check (kind = 0) "ENDIF does not match IF"
+            blockEmit <- prevEmit
+            let elseInstrs = match elseOpt with Some el -> List.ofSeq el | None -> []
+            blockEmit (Instr.If(cond, { Instrs = List.ofSeq thenList }, { Instrs = elseInstrs }))
+        | "BGNLOOP" ->
+            promote ()
+            s.Done()
+            let prevEmit = blockEmit
+            let bodyList = ResizeArray<Instr>()
+            blockEmit <- (fun ins -> bodyList.Add ins)
+            loopDepth <- loopDepth + 1
+            cfStack.Push(1, 0, bodyList, None, prevEmit)
+        | "ENDLOOP" ->
+            s.Done()
+            check (cfStack.Count > 0) "ENDLOOP without BGNLOOP"
+            let (kind, _, bodyList, _, prevEmit) = cfStack.Pop()
+            check (kind = 1) "ENDLOOP does not match BGNLOOP"
+            loopDepth <- loopDepth - 1
+            blockEmit <- prevEmit
+            blockEmit (Instr.Loop { Instrs = List.ofSeq bodyList })
+        | "BRK" ->
+            s.Done()
+            check (loopDepth > 0) "BRK outside loop"
+            blockEmit Instr.Break
+        | "CONT" ->
+            s.Done()
+            check (loopDepth > 0) "CONT outside loop"
+            blockEmit Instr.Continue
+        | _ ->
+            s.Space()
+            let struct(file, targetIdx, target) = register s
+            check (file = File.Out || file = File.Temp || (file = File.Addr && opcode = "UARL")) "register file is not writable"
             let mask = s.Mask()
             check (mask |> Array.forall (fun lane -> target[lane] <> Lane.Undeclared)) "write to an undeclared component"
             let result =
                 match opcode with
-                | "MOV" -> source s mask
+                | "MOV" | "UARL" -> source s mask
                 // --- Float ALU ---
                 | "ADD" -> bin BinOp.Add (source s mask) (source s mask)
                 | "SUB" -> bin BinOp.Sub (source s mask) (source s mask)
@@ -755,6 +914,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 | "FRC" -> unTyped F32 F32 UnOp.Fract (source s mask)
                 | "TRUNC" -> unTyped F32 F32 UnOp.Trunc (source s mask)
                 | "ROUND" -> unTyped F32 F32 UnOp.Round (source s mask)
+                | "SSG" -> unTyped F32 F32 UnOp.Sign (source s mask)
                 | "SIN" -> unTyped F32 F32 UnOp.Sin (source s mask)
                 | "COS" -> unTyped F32 F32 UnOp.Cos (source s mask)
                 | "EX2" -> unTyped F32 F32 UnOp.Exp2 (source s mask)
@@ -828,6 +988,17 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                         let av = scalarAs F32 a[i]
                         let bv = scalarAs F32 b[i]
                         Lane.Component(value (fun v -> Instr.Select(v, Scalar F32, cond, av, bv)), F32, 1, 0))
+                | "CMP" ->
+                    let c = source s mask
+                    let a = source s mask
+                    let b = source s mask
+                    Array.init mask.Length (fun i ->
+                        let cv = scalarAs F32 c[i]
+                        let z = value (fun v -> Instr.Const(v, Scalar F32, CF32 0.0f))
+                        let cond = value (fun v -> Instr.Bin(v, Scalar Bool, BinOp.Lt, cv, z))
+                        let av = scalarAs F32 a[i]
+                        let bv = scalarAs F32 b[i]
+                        Lane.Component(value (fun v -> Instr.Select(v, Scalar F32, cond, av, bv)), F32, 1, 0))
                 // --- Textures (2D & 2D_ARRAY) ---
                 | "TEX" ->
                     let texel = sampleTex s
@@ -847,7 +1018,12 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 | _ -> reject "unsupported instruction"
             s.Done()
             // Every source is read by now, so MOV TEMP[0].xy, TEMP[0].yxzw swaps.
-            mask |> Array.iteri (fun i lane -> target[lane] <- result[i])
+            if promoted && isMutableFile file then
+                mask |> Array.iteri (fun i lane ->
+                    storeLocalLane file targetIdx lane result[i]
+                    target[lane] <- Lane.ConstU32 0u)
+            else
+                mask |> Array.iteri (fun i lane -> target[lane] <- result[i])
 
     // --- program: properties, declarations mixed with immediates, instructions, END ---
     let lines = text.Split('\n')
@@ -893,28 +1069,38 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 instruction s opcode
                 instructions <- instructions+1
     check ended "missing END"
+    check (cfStack.Count = 0) "unclosed control flow block"
 
     // --- outputs ---
-    check (outputs.ContainsKey(if vertex then positionLocation else 0)) "missing position or color output"
+    if vertex then check (outputs.ContainsKey positionLocation) "missing position or color output"
     let results = ResizeArray<OutputDecl>()
     for KeyValue(location,index) in outputs do
         let lanes = registers[struct(File.Out, 0, index)]
-        check (not (Array.contains Lane.Unwritten lanes)) "output is not completely written"
+        let readOutLane l =
+            if promoted then loadLocalLane File.Out index l
+            else
+                match lanes[l] with
+                | Lane.Unwritten -> Lane.ConstF32 (if l = 3 then 1.0f else 0.0f)
+                | v -> v
+        let anyWritten = lanes |> Array.exists (fun l -> l <> Lane.Undeclared && l <> Lane.Unwritten)
+        check anyWritten "output is not completely written"
         if location = positionLocation then
             // GL clips z to -w..w, the IR to 0..w.
-            let x = scalar lanes[0]
-            let y = scalar (if flipY then (negate [|lanes[1]|])[0] else lanes[1])
-            let w = scalar lanes[3]
-            let sum = bin BinOp.Add [|lanes[2]|] [|Lane.Component(w, F32, 1, 0)|]
+            let x = scalar (readOutLane 0)
+            let y = scalar (if flipY then (negate [|readOutLane 1|])[0] else readOutLane 1)
+            let w = scalar (readOutLane 3)
+            let sum = bin BinOp.Add [|readOutLane 2|] [|Lane.Component(w, F32, 1, 0)|]
             let z = gather (bin BinOp.Mul sum [|Lane.ConstF32 0.5f|])
             let position = value (fun v -> Instr.Compose(v,float4,[x;y;z;w]))
-            builder.Emit(Instr.StoreBuiltin(Builtin.Position,position))
+            blockEmit (Instr.StoreBuiltin(Builtin.Position,position))
+        elif location = depthLocation then
+            blockEmit (Instr.StoreBuiltin(Builtin.FragDepth, scalar (readOutLane 2)))
         else
             // Undeclared lanes are never written, so the rest are the declared mask.
             let mask = allLanes |> Array.filter (fun lane -> lanes[lane] <> Lane.Undeclared)
             let outName = if vertex then varyingName location mask else "COLOR" + string location
             results.Add { Index=location; Ty=floats mask.Length; Name=outName }
-            builder.Emit(Instr.StoreOutput(location, gather (mask |> Array.map (fun lane -> lanes[lane]))))
+            blockEmit (Instr.StoreOutput(location, gather (mask |> Array.map readOutLane)))
 
     let textures : TextureDecl list =
         [ if sampled.Value <> 0u then
@@ -928,9 +1114,13 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                   Binding = constantSlotBinding vertex slot
                   Ty = float4
                   Name = if slot = 0 then "CONST" else "CONST" + string slot } ]
+    let mainBody = builder.Take()
+    let fullBody =
+        if prologue.Count = 0 then mainBody
+        else { Instrs = List.ofSeq prologue @ mainBody.Instrs }
     let kernel =
         { Name="main"; Stage=stage; Inputs=List.ofSeq inputs; Outputs=List.ofSeq results
-          Uniforms=uniforms; Buffers=[]; Textures=textures; Body=builder.Take(); NextId=builder.NextId; SharedBytes=0 }
+          Uniforms=uniforms; Buffers=[]; Textures=textures; Body=fullBody; NextId=builder.NextId; SharedBytes=0 }
     struct(kernel, constantBytes)
 
 let private translateWithUniformLayout stage flipY capacity text : Result<struct(Kernel*int[]),string> =

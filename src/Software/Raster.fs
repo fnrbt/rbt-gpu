@@ -9,7 +9,7 @@ open Rbt.Gpu.Software.Memory
 open Rbt.Gpu.Software.Shader
 open Rbt.Gpu.Software.Execution
 
-type Pipeline = { Desc: RenderPipelineDescriptor; VS: Shader; FS: Shader option }
+type Pipeline = { Desc: RenderPipelineDescriptor; VS: Shader; FS: Shader option; Stencil: StencilState option }
 type Target = { Colors: Image[]; Depth: Image option; W: int; H: int }
 type Viewport = { X: float32; Y: float32; W: float32; H: float32; Near: float32; Far: float32 }
 type Scissor = { Left: int; Top: int; Right: int; Bottom: int }
@@ -21,6 +21,10 @@ type Draw = {
     Viewport: Viewport
     Scissor: Scissor
     Blend: Vector4
+    StencilRefFront: byte
+    StencilRefBack: byte
+    DepthBiasConstant: float32
+    DepthBiasSlope: float32
     Count: int
     Instances: int
     First: uint32
@@ -33,7 +37,7 @@ let private attributeType = function
     | VertexFormat.Int32 -> Scalar I32 | Int32x2 -> Vec(I32,2) | Int32x3 -> Vec(I32,3) | Int32x4 -> Vec(I32,4)
     | VertexFormat.Uint32 -> Scalar U32 | Uint32x2 -> Vec(U32,2) | Uint32x3 -> Vec(U32,3) | Uint32x4 -> Vec(U32,4)
 
-let pipeline (desc:RenderPipelineDescriptor) layouts vs fs =
+let pipeline (desc:RenderPipelineDescriptor) (stencil:StencilState option) layouts vs fs =
     require (vs.Kernel.Stage = Stage.Vertex) "Expected vertex shader"
     validateLayout layouts desc.VertexEntryPoint vs
     let attrs = Dictionary<uint32,Ty>()
@@ -48,6 +52,10 @@ let pipeline (desc:RenderPipelineDescriptor) layouts vs fs =
         | _ -> invalidOp "Missing or incompatible vertex input"
     for t in desc.Targets do require (not (depthFormat t.Format) && uint32 t.WriteMask <= 15u) "Invalid color target"
     desc.DepthStencil |> Option.iter (fun d -> require (depthFormat d.Format) "Invalid depth target")
+    if stencil.IsSome then
+        match desc.DepthStencil with
+        | Some d when d.Format = Depth24PlusStencil8 -> ()
+        | _ -> invalidOp "Stencil pipeline requires Depth24PlusStencil8 attachment"
     match fs with
     | Some f ->
         require (f.Kernel.Stage = Fragment) "Expected fragment shader"
@@ -59,7 +67,7 @@ let pipeline (desc:RenderPipelineDescriptor) layouts vs fs =
             require (vs.Kernel.Outputs |> List.exists (fun o -> o.Index = i.Index && o.Ty = i.Ty)) "Mismatched vertex/fragment interface"
         for o in f.Kernel.Outputs do require (o.Index < desc.Targets.Length && kind o.Ty = F32) "Invalid fragment target"
     | Option.None -> require (desc.Targets.Length = 0) "Color pipeline requires fragment shader"
-    { VS=vs; FS=fs; Desc={desc with VertexBuffers=buffers; Targets=Array.copy desc.Targets; BindGroupLayouts=Array.copy desc.BindGroupLayouts} }
+    { VS=vs; FS=fs; Stencil=stencil; Desc={desc with VertexBuffers=buffers; Targets=Array.copy desc.Targets; BindGroupLayouts=Array.copy desc.BindGroupLayouts} }
 
 let compatible (p:Pipeline) (target:Target) =
     require (p.Desc.Targets.Length = target.Colors.Length && Array.forall2 (fun (a:ColorTargetState) (b:Image) -> a.Format = b.Format) p.Desc.Targets target.Colors) "Mismatched color attachments"
@@ -111,19 +119,68 @@ let private blend (state:BlendState) fixedPoint (src:Vector4) (dst:Vector4) (con
 let private saturate (v:Vector4) = Vector4.MinNumber(Vector4.MaxNumber(v,Vector4.Zero),Vector4.One)
 let private toUnorm8 v = Vector4.Round(saturate v*255f)
 
-let private store (d:Draw) (target:Target) x y z (outputs:Vector4[]) =
+let private compareStencil op (refVal:byte) (curVal:byte) =
+    match op with
+    | Never -> false | Less -> refVal < curVal | Equal -> refVal = curVal | LessEqual -> refVal <= curVal
+    | Greater -> refVal > curVal | NotEqual -> refVal <> curVal | GreaterEqual -> refVal >= curVal | Always -> true
+
+let private applyStencilOp op (cur:byte) (refVal:byte) : byte =
+    match op with
+    | StencilOperation.Keep -> cur
+    | StencilOperation.Zero -> 0uy
+    | StencilOperation.Replace -> refVal
+    | StencilOperation.IncrementClamp -> if cur = 255uy then 255uy else cur + 1uy
+    | StencilOperation.DecrementClamp -> if cur = 0uy then 0uy else cur - 1uy
+    | StencilOperation.Invert -> ~~~cur
+    | StencilOperation.IncrementWrap -> byte ((int cur + 1) &&& 0xFF)
+    | StencilOperation.DecrementWrap -> byte ((int cur - 1) &&& 0xFF)
+
+let private store (d:Draw) (target:Target) x y z (front:bool) (maxSlope:float32) (outputs:Vector4[]) =
     let pass =
         match d.Pipeline.Desc.DepthStencil,target.Depth with
         | Some ds,Some t ->
-            let depth = Math.Clamp(z,0f,1f)
+            let biasedZ =
+                if d.DepthBiasConstant = 0f && d.DepthBiasSlope = 0f then z
+                else
+                    let r =
+                        match t.Format with
+                        | Depth16Unorm -> 1f / 65535f
+                        | Depth24Plus | Depth24PlusStencil8 -> 1f / 16777215f
+                        | _ -> 1e-6f
+                    z + d.DepthBiasConstant * r + d.DepthBiasSlope * maxSlope
+            let depth = Math.Clamp(biasedZ,0f,1f)
             let rounded =
                 match t.Format with
                 | Depth16Unorm -> round (depth*65535f)/65535f
                 | Depth24Plus | Depth24PlusStencil8 -> round (depth*16777215f)/16777215f
                 | _ -> depth
-            let ok = compareDepth ds.DepthCompare rounded (t.Read(x,y).X)
-            if ok && ds.DepthWriteEnabled then t.Write(x,y,scalar rounded,ColorWriteMask.All)
-            ok
+            let stencilOff = t.Offset(x, y) + 3
+            let writeStencil (face:StencilFaceState) (cur:byte) (refVal:byte) (op:StencilOperation) =
+                if face.WriteMask <> 0uy then
+                    let next = applyStencilOp op cur refVal
+                    t.Data[stencilOff] <- (cur &&& (~~~face.WriteMask)) ||| (next &&& face.WriteMask)
+            match d.Pipeline.Stencil with
+            | Some st when t.Format = Depth24PlusStencil8 ->
+                let face = if front then st.Front else st.Back
+                let refVal = if front then d.StencilRefFront else d.StencilRefBack
+                let cur = t.Data[stencilOff]
+                let sOk = compareStencil face.Compare (refVal &&& face.ReadMask) (cur &&& face.ReadMask)
+                if not sOk then
+                    writeStencil face cur refVal face.FailOp
+                    false
+                else
+                    let dOk = compareDepth ds.DepthCompare rounded (t.Read(x,y).X)
+                    if dOk then
+                        if ds.DepthWriteEnabled then t.Write(x,y,scalar rounded,ColorWriteMask.All)
+                        writeStencil face cur refVal face.PassOp
+                        true
+                    else
+                        writeStencil face cur refVal face.DepthFailOp
+                        false
+            | _ ->
+                let ok = compareDepth ds.DepthCompare rounded (t.Read(x,y).X)
+                if ok && ds.DepthWriteEnabled then t.Write(x,y,scalar rounded,ColorWriteMask.All)
+                ok
         | _ -> true
     if pass then
         match d.Pipeline.FS with
@@ -196,11 +253,11 @@ let private project (vp:Viewport) v =
 
 let private edge (a:Vector4) (b:Vector4) x y = (b.X-a.X)*(y-a.Y)-(b.Y-a.Y)*(x-a.X)
 
-let private shade (target:Target) (d:Draw) (lanes:Lane[]) x y =
+let private shade (target:Target) (d:Draw) (lanes:Lane[]) x y (maxSlope:float32) =
     run d.Pipeline.FS.Value d.Bindings Unchecked.defaultof<Slice> lanes
     for i = 0 to lanes.Length-1 do
         let l = lanes[i]
-        if not l.Helper then store d target (x+i%2) (y+i/2) l.Depth l.Outputs
+        if not l.Helper then store d target (x+i%2) (y+i/2) l.Depth l.Front maxSlope l.Outputs
 
 // Triangle edge in 24.8-style fixed point, relative to pixel centers. For a triangle of positive
 // area, inclusive edges are the top and left ones.
@@ -298,6 +355,7 @@ let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Pl
             let v2 = if swap then b else c
             let setup = planeSetup pa p1 p2
             let position = plane setup pa p1 p2
+            let maxSlope = max (abs position.StepX.Z) (abs position.StepY.Z)
             match d.Pipeline.FS with
             | Some f ->
                 for input in f.Kernel.Inputs do
@@ -322,7 +380,7 @@ let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Pl
                         if active || step = 2 then
                             let px,py = Vector4(float32 ix),Vector4(float32 iy)
                             let pos = evaluate position px py
-                            if lanes.Length = 0 then store d target ix iy pos.Z Array.empty
+                            if lanes.Length = 0 then store d target ix iy pos.Z front maxSlope Array.empty
                             else
                                 let lane = lanes[i]
                                 let w = 1f/pos.W
@@ -334,7 +392,7 @@ let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Pl
                                     lane.Inputs[j] <-
                                         if kind input.Ty <> F32 then provoking.Vary[j]
                                         else evaluate planes[j] px py*w
-                    if any then shade target d lanes x y
+                    if any then shade target d lanes x y maxSlope
 
 // Points (count 1, a = b) and lines (count 2), using perspective weights.
 let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a b =
@@ -363,7 +421,7 @@ let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a 
                     let active = covered && ix >= minX && ix < maxX && iy >= minY && iy < maxY
                     let z = u*pa.Z+v*pb.Z
                     if lanes.Length = 0 then
-                        if active then store d target ix iy z Array.empty
+                        if active then store d target ix iy z true 0f Array.empty
                     else
                         let lane = lanes[i]
                         lane.Helper <- not active
@@ -379,7 +437,7 @@ let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a 
                                 lane.Inputs[j] <-
                                     if kind input.Ty <> F32 then provoking.Vary[j]
                                     else (a.Vary[j]*l+b.Vary[j]*m)/invW
-                if any then shade target d lanes x y
+                if any then shade target d lanes x y 0f
 
 let draw target (d:Draw) =
     let vs = [|Lane d.Pipeline.VS|]

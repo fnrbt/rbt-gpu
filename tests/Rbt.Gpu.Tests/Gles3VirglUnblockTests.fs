@@ -460,7 +460,7 @@ DCL CONST[1][0..1]
             packet ContextCmd.SetFramebufferState 0 [| 1u; 0u; 105u |]
             packet ContextCmd.Clear 0 [| 4u; fBits 0.25f; fBits 0.5f; fBits 0.75f; oneBits; 0u; 0u; 0u |]
             packet ContextCmd.Blit 0 [|
-                (1u ||| (0u <<< 8)); 0u; 0u;
+                (0xFu ||| (0u <<< 8)); 0u; 0u;
                 6u; 0u; 67u; 0u; 0u; 0u; 4u; 4u; 1u;
                 5u; 0u; 67u; 0u; 0u; 0u; 4u; 4u; 1u
             |]

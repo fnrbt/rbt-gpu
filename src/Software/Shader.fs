@@ -206,18 +206,18 @@ let compile (k:Kernel) =
             | Instr.SampleTexture(v,t,_,uv) | Instr.SampleTextureWithSampler(v,t,_,_,uv)
             | Instr.SampleTextureLod(v,t,_,uv,_) | Instr.SampleTextureLodWithSampler(v,t,_,_,uv,_) ->
                 define v t
-                require (kind t = F32 && kind types[uv] = F32 && width types[uv] <= 2) "Invalid texture sample"
+                require (kind t = F32 && kind types[uv] = F32 && width types[uv] <= 3) "Invalid texture sample"
                 match i with
                 | Instr.SampleTextureLod(_,_,_,_,l) | Instr.SampleTextureLodWithSampler(_,_,_,_,_,l) -> expect l (Scalar F32)
                 | _ -> if k.Stage = Fragment then quad <- true
             | Instr.SampleCubeWithSampler(v,t,_,_,_) -> define v t
-            | Instr.TextureSize(v,t,_,l) -> define v t; offset l; require (width t <= 2 && (kind t = I32 || kind t = U32)) "Invalid texture size"
+            | Instr.TextureSize(v,t,_,l) -> define v t; offset l; require (width t <= 3 && (kind t = I32 || kind t = U32)) "Invalid texture size"
             | (Instr.LoadImage(v,_,_,c) | Instr.TexelFetch(v,_,_,c,_) | Instr.StoreImage(_,c,v)) as op ->
                 match op with
                 | Instr.LoadImage(_,ty,_,_) -> define v ty
                 | Instr.TexelFetch(_,ty,_,_,l) -> define v ty; offset l
                 | _ -> ()
-                require (kind types[v] = F32 && width types[c] <= 2 && (kind types[c] = I32 || kind types[c] = U32)) "Invalid image access"
+                require (kind types[v] = F32 && width types[c] <= 3 && (kind types[c] = I32 || kind types[c] = U32)) "Invalid image access"
         while scope.Count > outer do visible.Remove(scope.Pop()) |> ignore
     lower 0 (ResizeArray()) k.Body
     require (k.Stage <> Stage.Vertex || position) "Vertex shader does not write Position"

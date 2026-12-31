@@ -118,6 +118,11 @@ let image (d: TextureDescriptor) =
     require (pixels <= uint64 (Array.MaxLength / stride)) "Texture too large"
     { Width = int d.Width; Height = int d.Height; Format = d.Format; Data = Array.zeroCreate (int pixels * stride) }
 
+let arrayImages (d: TextureDescriptor) =
+    require (d.Dimension = D2 && d.Width > 0u && d.Height > 0u && d.DepthOrArrayLayers >= 1u && d.DepthOrArrayLayers <= 256u && d.MipLevelCount >= 1u) "Expected a valid 2D array texture"
+    let single = { d with DepthOrArrayLayers = 1u }
+    Array.init (int d.DepthOrArrayLayers) (fun _ -> image single)
+
 let cubeFaces (d: TextureDescriptor) =
     require (CubeRules.validTexture d) "Unsupported cube texture"
     require (uint64 d.Width * uint64 d.Height <= uint64 (Array.MaxLength / 24)) "Texture too large"
@@ -196,6 +201,7 @@ let sampleCube (faces:Image[]) (d:Vector4) =
 type Resource =
     | Storage of Slice
     | Texture of Image * SamplerDescriptor option
+    | ArrayTexture of Image[] * SamplerDescriptor option
     | CubeMap of Image[]
     | Filter of SamplerDescriptor
 

@@ -70,9 +70,10 @@ let scalar (read:Source -> int -> Value) (s:Source) =
     check (s.Replicate || (s.File = Reg.Misc && s.Index = 1)) "scalar operand requires a replicate swizzle"
     read s 0
 
-let lowerAlu (e:Emitter) pixel major (source:unit -> Source) (dest:unit -> Dest)
+let lowerAlu (e:Emitter) pixel major minor (source:unit -> Source) (dest:unit -> Dest)
              (read:Source -> int -> Value) (write:Dest -> int -> Value -> unit) =
     let sm3 = (major = 3)
+    let ext = sm3 || (major = 2 && minor >= 1)
     let fp (x:float32) = e.Float x
     let sub x y = e.Bin(BinOp.Sub,x,y)
     let abs x = e.Un(UnOp.Abs,x)
@@ -196,6 +197,6 @@ let lowerAlu (e:Emitter) pixel major (source:unit -> Source) (dest:unit -> Dest)
         | 90 when pixel -> // dp2add
             let a,b,c = source(),source(),source()
             splat (e.Add(dot 2 a b,scalar read c))
-        | 91 when pixel && sm3 -> map (fun x -> e.Value(F32,fun v -> Instr.Dfdx(v,Scalar F32,x.Id)))
-        | 92 when pixel && sm3 -> map (fun x -> e.Value(F32,fun v -> Instr.Dfdy(v,Scalar F32,x.Id)))
+        | 91 when pixel && ext -> map (fun x -> e.Value(F32,fun v -> Instr.Dfdx(v,Scalar F32,x.Id)))
+        | 92 when pixel && ext -> map (fun x -> e.Value(F32,fun v -> Instr.Dfdy(v,Scalar F32,x.Id)))
         | _ -> reject (sprintf "unsupported opcode %d for this profile" opcode)

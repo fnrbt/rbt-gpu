@@ -20,7 +20,7 @@ let private withoutSrgb = function
 
 type private Commands = { Dependencies: HashSet<uint64>; Steps: ResizeArray<unit -> unit> }
 type private Group = { Layout: GpuBindGroupLayout; Values: BindGroupEntry[] }
-type private Texels = Plane of Image | Faces of Image[]
+type private Texels = Plane of Image | Layers of Image[] | Faces of Image[]
 
 // Handles are device-specific. Destroying a buffer/image invalidates all outstanding references,
 // including those reached indirectly through views and bind groups.
@@ -65,7 +65,7 @@ type private Device() =
         require (d.Usage &&& usage = usage) "Incorrect texture usage"
         texels
     let plane t usage =
-        match texture t usage with Plane image -> image | Faces _ -> invalidOp "Expected a non-cube texture"
+        match texture t usage with Plane image -> image | Layers ls -> ls[0] | Faces _ -> invalidOp "Expected a non-cube texture"
     // Shares the texture's bytes, but reads and writes them in the view's format.
     let viewed t format usage : Image = { plane t usage with Image.Format=format }
     let layoutEntries(ls:GpuBindGroupLayout[]) = Array.map (fun (l:GpuBindGroupLayout) -> get layouts l.Id) ls
@@ -87,9 +87,17 @@ type private Device() =
             track t.Id
             match texture t TextureUsage.TextureBinding with
             | Plane image -> Texture({ image with Image.Format=format },Option.None)
+            | Layers ls -> ArrayTexture(ls |> Array.map (fun im -> { im with Image.Format=format }), Option.None)
             | Faces faces -> CubeMap faces
         | StorageTexture,TextureViewBinding v -> Texture(view v TextureUsage.StorageBinding,Option.None)
-        | CombinedImageSampler,CombinedImageSamplerBinding(v,s) -> Texture(view v TextureUsage.TextureBinding,Some (get samplers s.Id))
+        | CombinedImageSampler,CombinedImageSamplerBinding(v,s) ->
+            let struct (t,format) = get views v.Id
+            track t.Id
+            let samp = get samplers s.Id
+            match texture t TextureUsage.TextureBinding with
+            | Plane image -> Texture({ image with Image.Format=format }, Some samp)
+            | Layers ls -> ArrayTexture(ls |> Array.map (fun im -> { im with Image.Format=format }), Some samp)
+            | Faces _ -> invalidOp "Expected a non-cube texture"
         | _ -> invalidOp "Resource does not match bind group layout"
     let encoder () =
         check ()
@@ -192,6 +200,10 @@ type private Device() =
                 let mutable viewport = { X=0f; Y=0f; W=float32 w; H=float32 h; Near=0f; Far=1f }
                 let mutable scissor = { Left=0; Top=0; Right=w; Bottom=h }
                 let mutable blend = Vector4.Zero
+                let mutable stencilRefFront = 0uy
+                let mutable stencilRefBack = 0uy
+                let mutable depthBiasConstant = 0f
+                let mutable depthBiasSlope = 0f
                 let mutable indices = Option.None
                 let vertices = Dictionary<uint32,Slice>()
                 let slice b off usage =
@@ -225,6 +237,8 @@ type private Device() =
                             require (not (Array.exists aliases colors || Option.exists aliases depth)) "Render attachment feedback loop"
                         | _ -> ()
                     let d = { Pipeline=p; Vertices=vb; Indices=ib; Viewport=viewport; Scissor=scissor; Blend=blend
+                              StencilRefFront=stencilRefFront; StencilRefBack=stencilRefBack
+                              DepthBiasConstant=depthBiasConstant; DepthBiasSlope=depthBiasSlope
                               Count=int count; Instances=int instances; First=first; Base=baseVertex; FirstInstance=firstInstance; Bindings=bindings }
                     if count <> 0u && instances <> 0u then cmd.Steps.Add(fun () -> draw target d)
                 { new IGpuRenderPass with
@@ -248,11 +262,14 @@ type private Device() =
                         require (uint64 x+uint64 sw <= uint64 w && uint64 y+uint64 sh <= uint64 h) "Invalid scissor"
                         scissor <- { Left=int x; Top=int y; Right=int (x+sw); Bottom=int (y+sh) }
                     member _.SetBlendConstant c = active (); blend <- color c
-                    // Core exposes no stencil compare/write state: a reference alone enables no test.
-                    member _.SetStencilReference _ = active ()
+                    member _.SetStencilReference r = active (); let b = byte (r &&& 0xFFu) in stencilRefFront <- b; stencilRefBack <- b
                     member _.Draw(n,m,v,i) = record false n m v 0 i
                     member _.DrawIndexed(n,m,v,b,i) = record true n m v b i
-                    member _.End() = finish (); cmd.Steps.AddRange discard }
+                    member _.End() = finish (); cmd.Steps.AddRange discard
+                  interface IStencilRenderPass with
+                    member _.SetStencilReferences(front, back) = active (); stencilRefFront <- front; stencilRefBack <- back
+                  interface IDepthBiasRenderPass with
+                    member _.SetDepthBias(constantFactor, slopeFactor) = active (); depthBiasConstant <- constantFactor; depthBiasSlope <- slopeFactor }
             member _.PrepareSampledTexture t =
                 idle ()
                 texture t TextureUsage.TextureBinding |> ignore
@@ -297,7 +314,10 @@ type private Device() =
         member _.CreateTexture d =
             check ()
             require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u) "Invalid texture usage"
-            let texels = if d.Dimension = TextureDimension.Cube then Faces (cubeFaces d) else Plane (image d)
+            let texels =
+                if d.Dimension = TextureDimension.Cube then Faces (cubeFaces d)
+                elif d.Dimension = TextureDimension.D2 && d.DepthOrArrayLayers > 1u then Layers (arrayImages d)
+                else Plane (image d)
             { Id=add textures (d,texels) }
         member _.DestroyTexture t = remove textures t.Id
         member _.WriteTexture(t,data,pitch,w,h) = transfer true (plane t TextureUsage.CopyDst) 0u 0u w h data 0UL pitch ()
@@ -307,7 +327,7 @@ type private Device() =
             let valid =
                 match texels with
                 | Faces _ -> CubeRules.validView desc d
-                | Plane _ ->
+                | Plane _ | Layers _ ->
                     d.BaseMipLevel = 0u
                     && d.MipLevelCount <= desc.MipLevelCount
                     && d.BaseArrayLayer < desc.DepthOrArrayLayers
@@ -341,7 +361,7 @@ type private Device() =
         member _.DestroyBindGroup g = remove groups g.Id
         member _.CreateRenderPipeline d =
             result (fun () ->
-                let p = pipeline d (layoutEntries d.BindGroupLayouts) (get shaders d.VertexShader.Id) (d.FragmentShader |> Option.map (fun s -> get shaders s.Id))
+                let p = pipeline d Option.None (layoutEntries d.BindGroupLayouts) (get shaders d.VertexShader.Id) (d.FragmentShader |> Option.map (fun s -> get shaders s.Id))
                 { Id=add graphics p } : GpuRenderPipeline)
         member _.DestroyRenderPipeline p = remove graphics p.Id
         member _.CreateComputePipeline d =
@@ -384,13 +404,22 @@ type private Device() =
             compute.Clear()
             commands.Clear()
 
+    interface IStencilDevice with
+        member _.CreateStencilRenderPipeline(d, stencil) =
+            result (fun () ->
+                let p = pipeline d (Some stencil) (layoutEntries d.BindGroupLayouts) (get shaders d.VertexShader.Id) (d.FragmentShader |> Option.map (fun s -> get shaders s.Id))
+                { Id=add graphics p } : GpuRenderPipeline)
+
     interface ITextureLayerWriter with
         member _.WriteTextureLayer(t,layer,data,offset,pitch,x,y,w,h) =
             match get textures t.Id with
             | desc,Faces faces ->
                 require (CubeRules.validWrite desc layer (uint64 data.Length) offset pitch x y w h) "Invalid cube texture write"
                 transfer true faces[int layer] x y w h data offset pitch ()
-            | _ -> invalidOp "Expected a cube texture"
+            | desc,Layers ls ->
+                require (desc.Usage &&& TextureUsage.CopyDst = TextureUsage.CopyDst && layer < uint32 ls.Length) "Invalid array texture write"
+                transfer true ls[int layer] x y w h data offset pitch ()
+            | _ -> invalidOp "Expected a cube or array texture"
 
     interface ISliceTransferDevice with
         member _.WriteBufferMemory(b, off, data) =

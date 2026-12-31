@@ -86,7 +86,9 @@ let private OP_SHR = Ops.idx "shr"
 let private OP_ASR = Ops.idx "asr"
 let private OP_SEL = Ops.idx "sel"
 let private OP_CMP = Ops.idx "cmp"
+let private OP_FRC = Ops.idx "frc"
 let private OP_RNDD = Ops.idx "rndd"
+let private OP_RNDE = Ops.idx "rnde"
 let private OP_RNDZ = Ops.idx "rndz"
 
 let private hwTy (s: ScalarTy) =
@@ -623,6 +625,8 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                     l.Alu Ops.MOV d [ cs xa c (hw xa) ] |> ignore
                 | UnOp.Floor -> l.Alu OP_RNDD d [ sa ] |> ignore
                 | UnOp.Trunc -> l.Alu OP_RNDZ d [ sa ] |> ignore
+                | UnOp.Fract -> l.Alu OP_FRC d [ sa ] |> ignore
+                | UnOp.Round -> l.Alu OP_RNDE d [ sa ] |> ignore
                 | UnOp.Ceil ->
                     // ceil(x) = -floor(-x)
                     l.Alu OP_RNDD d [ modded true false ] |> ignore
@@ -842,9 +846,18 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
         { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0 }
     else
         if not l.CanSpill then raise RegisterPressure
+        // Compute tight spill-temporary budget needed by the worst instruction
+        // and refuse to clobber r0 (thread header) or r1 (per-thread CURBE).
+        let mutable maxNeeded = 1
+        for i in insts do
+            let (rs, ws) = vrefs i
+            let need = (rs @ ws) |> List.distinct |> List.sumBy (fun v -> size.[v])
+            if need > maxNeeded then maxNeeded <- need
+        let spillTemps = min tempCount maxNeeded
         // spilling: header in rHdr, temporaries below it
         let rHdr = top
-        let tBase = top - tempCount
+        let tBase = top - spillTemps
+        if tBase < 2 then fail (sprintf "MaxGrf (%d) too small for spill header and %d temporaries" top spillTemps)
         let limit = tBase - 1
         let (assign, spilled) = unpack (runAlloc limit)
         let slot = Array.create nv -1
@@ -949,7 +962,7 @@ let private compileBufferKernel gfx (k: Kernel) : Result<Gen12Kernel, string> =
         match Validate.kernel k with
         | Error e -> Error ("ir validation: " + e)
         | Ok () ->
-            let k = Lower.matrixProducts k
+            let k = Lower.matrixProducts k |> Rdna.lowerExtendedOps
             try Ok (compileFor gfx k 16 0)
             with RegisterPressure when gfx < 1200 -> Ok (compileFor gfx k 8 0)
     with
@@ -968,7 +981,7 @@ let compileKernelWith (opts: Options) (k: Kernel) : Result<Gen12Kernel, string> 
         match Validate.kernel k with
         | Error e -> fail ("ir validation: " + e)
         | Ok () -> ()
-        let k = Lower.matrixProducts k
+        let k = Lower.matrixProducts k |> Rdna.lowerExtendedOps
         match opts.Simd with
         | 8 | 16 | 32 -> Ok (compileAt k opts.Simd opts.MaxGrf)
         | 0 ->

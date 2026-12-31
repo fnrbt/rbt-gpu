@@ -76,17 +76,21 @@ let private join (a:Set<int> option) (b:Set<int> option) =
 
 let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     check (not (isNull bytes) && bytes.Length >= 8 && bytes.Length%4 = 0) "truncated or misaligned shader"
-    let pixel,major =
+    let pixel,major,minor =
         match word bytes 0 with
-        | 0xfffe0200u -> false,2
-        | 0xfffe0300u -> false,3
-        | 0xffff0200u -> true,2
-        | 0xffff0300u -> true,3
-        | _ -> reject "expected vs_2_0, ps_2_0, vs_3_0 or ps_3_0"
+        | 0xfffe0200u -> false,2,0
+        | 0xfffe0201u -> false,2,1
+        | 0xfffe0300u -> false,3,0
+        | 0xffff0200u -> true,2,0
+        | 0xffff0201u -> true,2,1
+        | 0xffff0300u -> true,3,0
+        | _ -> reject "expected vs_2_0, vs_2_x, ps_2_0, ps_2_x, vs_3_0 or ps_3_0"
     let sm3 = (major = 3)
-    check (fog.IsNone || (pixel && not sm3)) "pixel fog requires ps_2_0"
+    let sm2x = (major = 2 && minor >= 1)
+    let ext = sm3 || sm2x
+    check (fog.IsNone || (pixel && not sm3)) "pixel fog requires ps_2_0/ps_2_x"
     check (not (fogDepth && pixel)) "fog depth requires a vertex shader"
-    let cursor = Cursor(bytes,pixel,major)
+    let cursor = Cursor(bytes,pixel,major,minor)
     let e = Emitter()
     let inputs,results,textures = ResizeArray<InputDecl>(),ResizeArray<OutputDecl>(),ResizeArray<TextureDecl>()
     let floats,ints,bools = Dictionary<int,float32[]>(),Dictionary<int,int[]>(),Dictionary<int,bool>()
@@ -244,7 +248,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         if predicated then guard <- ValueSome(predicate())
         d
     let source () : Source = cursor.Source()
-    let alu = lowerAlu e pixel major source dest read write
+    let alu = lowerAlu e pixel major minor source dest read write
 
     let textureOf index = if pixel then textureBinding index else vertexTextureBinding index
     let samplerOf index = if pixel then samplerBinding index else vertexSamplerBinding index
@@ -365,7 +369,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         assign e write d (fun i -> e.Extract(texel.Id,sampler.Channel i))
     /// texld, texldp (control 1), texldb (control 2), texldd (93) and texldl (95).
     let sample depth opcode control =
-        check (control = 0 || (opcode = 66 && (control = 1 || (control = 2 && sm3)))) "unsupported texture instruction controls"
+        check (control = 0 || (opcode = 66 && (control = 1 || (control = 2 && ext)))) "unsupported texture instruction controls"
         check (control <> 2 || depth = 0) "texldb requires uniform control flow"
         let d = dest()
         check (d.File <> Reg.Address) "invalid texture destination"
@@ -547,25 +551,25 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             if not declaration then executing <- true
             match opcode with
             | 29 | 39 | 42 | 43 -> stop <- opcode
-            | 28 when sm3 || not pixel -> stop <- opcode // ret only closes a whole function
+            | 28 when ext || not pixel -> stop <- opcode // ret only closes a whole function
             | 30 -> reject "label without a preceding ret"
             | _ when defined.IsNone -> reject "instruction after unconditional break"
             | 0 -> ()
             | 31 -> declare()
             | 47 | 48 | 81 -> define opcode
-            | 25 | 26 when sm3 || not pixel -> call depth loops opcode
-            | 40 when sm3 || not pixel -> conditional depth loops exits (boolean()) // if [!]b# or if [!]p0.c
-            | 41 when sm3 -> conditional depth loops exits (compare control)
-            | 27 | 38 when sm3 || not pixel -> repeat depth loops opcode
-            | 44 when sm3 ->
+            | 25 | 26 when ext || not pixel -> call depth loops opcode
+            | 40 when ext || not pixel -> conditional depth loops exits (boolean()) // if [!]b# or if [!]p0.c
+            | 41 when ext -> conditional depth loops exits (compare control)
+            | 27 | 38 when ext || not pixel -> repeat depth loops opcode
+            | 44 when ext ->
                 leave exits
                 defined <- None
-            | 45 when sm3 -> leaveIf exits (compare control)
-            | 96 when sm3 -> leaveIf exits (flag (source())) // breakp [!]p0.c
-            | 94 when sm3 -> setp control
+            | 45 when ext -> leaveIf exits (compare control)
+            | 96 when ext -> leaveIf exits (flag (source())) // breakp [!]p0.c
+            | 94 when ext -> setp control
             | 65 when pixel -> texkill()
             | 66 when pixel -> sample depth opcode control
-            | 93 when pixel && sm3 -> sample depth opcode control
+            | 93 when pixel && ext -> sample depth opcode control
             | 95 when sm3 -> sample depth opcode control
             | _ -> alu opcode
             cursor.Done()

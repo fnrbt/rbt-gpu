@@ -21,7 +21,7 @@ let private opcode op =
     | "if" -> 0x22 | "else" -> 0x24 | "endif" -> 0x25
     | "while" -> 0x27 | "break" -> 0x28 | "continue" -> 0x29
     | "math" -> 0x38 | "add" -> 0x40 | "mul" -> 0x41
-    | "rndd" -> 0x45 | "rndz" -> 0x47
+    | "frc" -> 0x43 | "rndd" -> 0x45 | "rnde" -> 0x46 | "rndz" -> 0x47
     | name -> unsupported name
 
 let private file = function

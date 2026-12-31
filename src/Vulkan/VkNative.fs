@@ -170,7 +170,8 @@ let VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000u
 // Dynamic states
 let VK_DYNAMIC_STATE_VIEWPORT = 0u
 let VK_DYNAMIC_STATE_SCISSOR = 1u
-let VK_DYNAMIC_STATE_BLEND_CONSTANTS = 3u
+let VK_DYNAMIC_STATE_DEPTH_BIAS = 3u
+let VK_DYNAMIC_STATE_BLEND_CONSTANTS = 4u
 let VK_DYNAMIC_STATE_STENCIL_REFERENCE = 8u
 
 // Misc
@@ -182,6 +183,7 @@ let VK_IMAGE_VIEW_TYPE_1D = 0u
 let VK_IMAGE_VIEW_TYPE_2D = 1u
 let VK_IMAGE_VIEW_TYPE_3D = 2u
 let VK_IMAGE_VIEW_TYPE_CUBE = 3u
+let VK_IMAGE_VIEW_TYPE_2D_ARRAY = 5u
 let VK_IMAGE_TILING_OPTIMAL = 0u
 let VK_SAMPLE_COUNT_1_BIT = 1u
 let VK_POLYGON_MODE_FILL = 0u
@@ -969,6 +971,9 @@ extern void vkCmdSetViewport(nativeint commandBuffer, uint32 firstViewport, uint
 
 [<DllImport(LibVulkan)>]
 extern void vkCmdSetScissor(nativeint commandBuffer, uint32 firstScissor, uint32 scissorCount, VkRect2D& pScissors)
+
+[<DllImport(LibVulkan)>]
+extern void vkCmdSetDepthBias(nativeint commandBuffer, float32 depthBiasConstantFactor, float32 depthBiasClamp, float32 depthBiasSlopeFactor)
 
 [<DllImport(LibVulkan)>]
 extern void vkCmdSetBlendConstants(nativeint commandBuffer, float32[] blendConstants)

@@ -222,6 +222,17 @@ let private mapCompare = function
     | c when c = GL_GEQUAL -> CompareFunction.GreaterEqual
     | _ -> CompareFunction.Always
 
+let private mapStencilOp = function
+    | o when o = GL_KEEP -> StencilOperation.Keep
+    | o when o = GL_ZERO -> StencilOperation.Zero
+    | o when o = GL_REPLACE -> StencilOperation.Replace
+    | o when o = GL_INCR -> StencilOperation.IncrementClamp
+    | o when o = GL_DECR -> StencilOperation.DecrementClamp
+    | o when o = GL_INVERT -> StencilOperation.Invert
+    | o when o = GL_INCR_WRAP -> StencilOperation.IncrementWrap
+    | o when o = GL_DECR_WRAP -> StencilOperation.DecrementWrap
+    | _ -> StencilOperation.Keep
+
 let private mapBlendFactor = function
     | f when f = GL_ZERO -> BlendFactor.Zero
     | f when f = GL_ONE -> BlendFactor.One
@@ -370,7 +381,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         backColorView <- device.CreateTextureView(backColor, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
         backDepth <- device.CreateTexture {
             Width = uint32 backW; Height = uint32 backH; DepthOrArrayLayers = 1u; MipLevelCount = 1u
-            Dimension = TextureDimension.D2; Format = TextureFormat.Depth32Float
+            Dimension = TextureDimension.D2; Format = TextureFormat.Depth24PlusStencil8
             Usage = TextureUsage.RenderAttachment
             Label = "gles3_backbuffer_depth"
         }
@@ -496,6 +507,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     let mutable clearStencilVal = 0u
     let mutable pendingClearColor = false
     let mutable pendingClearDepth = false
+    let mutable pendingClearStencil = false
     let mutable disposed = false
 
     let getVao () =
@@ -549,10 +561,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                     | Option.None -> ()
                 res.ToArray()
 
-    let getTargetAttachments (fboId: uint32) : (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32) option * (GpuTexture * GpuTextureView * TextureFormat) option =
+    let getTargetAttachments (fboId: uint32) : (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32) option * (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32) option =
         if fboId = 0u then
             Some (backColor, backColorView, RGBA8Unorm, uint32 backW, uint32 backH),
-            Some (backDepth, backDepthView, Depth32Float)
+            Some (backDepth, backDepthView, Depth24PlusStencil8, uint32 backW, uint32 backH)
         else
             match framebuffers.TryGetValue fboId with
             | false, _ -> Option.None, Option.None
@@ -560,11 +572,11 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 let resolveDepth = function
                     | AttTexture tid ->
                         match textures.TryGetValue tid with
-                        | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format)
+                        | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format, t.Width, t.Height)
                         | _ -> Option.None
                     | AttRenderbuffer rid ->
                         match renderbuffers.TryGetValue rid with
-                        | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format)
+                        | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format, r.Width, r.Height)
                         | _ -> Option.None
                     | AttNone -> Option.None
                 resolveColorAttachment fb.ColorAttachments.[0], resolveDepth fb.Depth
@@ -575,19 +587,19 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         pendingFences.Clear()
 
     let ensureClearExecuted () =
-        if pendingClearColor || pendingClearDepth then
+        if pendingClearColor || pendingClearDepth || pendingClearStencil then
             let colors = getAllColorAttachments boundDrawFbo
             let _, depthOpt = getTargetAttachments boundDrawFbo
-            if colors.Length > 0 then
+            if colors.Length > 0 || depthOpt.IsSome then
                 let enc = device.CreateCommandEncoder()
                 let da =
-                    depthOpt |> Option.map (fun (_, dv, _) ->
+                    depthOpt |> Option.map (fun (_, dv, _, _, _) ->
                         { View = dv
                           DepthLoadOp = if pendingClearDepth then LoadOp.Clear else LoadOp.Load
                           DepthStoreOp = StoreOp.Store
                           DepthClearValue = clearDepthVal
-                          StencilLoadOp = LoadOp.Load
-                          StencilStoreOp = StoreOp.Discard
+                          StencilLoadOp = if pendingClearStencil then LoadOp.Clear else LoadOp.Load
+                          StencilStoreOp = StoreOp.Store
                           StencilClearValue = clearStencilVal })
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear"
@@ -604,6 +616,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 pendingFences.Add f
             pendingClearColor <- false
             pendingClearDepth <- false
+            pendingClearStencil <- false
 
     let resolveBufferTarget (target: uint32) : uint32 =
         match target with
@@ -744,6 +757,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     member _.Clear(mask: uint32) =
         if (mask &&& GL_COLOR_BUFFER_BIT) <> 0u then pendingClearColor <- true
         if (mask &&& GL_DEPTH_BUFFER_BIT) <> 0u then pendingClearDepth <- true
+        if (mask &&& GL_STENCIL_BUFFER_BIT) <> 0u then pendingClearStencil <- true
 
     member _.ClearBufferfv(buffer: uint32, drawbuffer: int, values: float32[]) =
         if drawbuffer <> 0 || values.Length = 0 then () else
@@ -779,7 +793,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             clearR <- sr; clearG <- sg; clearB <- sb; clearA <- sa
         | b when b = GL_STENCIL ->
             match getTargetAttachments boundDrawFbo with
-            | Some (_, cView, _, _, _), Some (_, dv, _) ->
+            | Some (_, cView, _, _, _), Some (_, dv, _, _, _) ->
                 let enc = device.CreateCommandEncoder()
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear_stencil_i"
@@ -805,7 +819,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             clearR <- sr; clearG <- sg; clearB <- sb; clearA <- sa
         | b when b = GL_STENCIL ->
             match getTargetAttachments boundDrawFbo with
-            | Some (_, cView, _, _, _), Some (_, dv, _) ->
+            | Some (_, cView, _, _, _), Some (_, dv, _, _, _) ->
                 let enc = device.CreateCommandEncoder()
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear_stencil_u"
@@ -821,7 +835,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         if drawbuffer <> 0 then () else
         if buffer = GL_DEPTH_STENCIL then
             match getTargetAttachments boundDrawFbo with
-            | Some (_, cView, _, _, _), Some (_, dv, _) ->
+            | Some (_, cView, _, _, _), Some (_, dv, _, _, _) ->
                 let enc = device.CreateCommandEncoder()
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear_ds"
@@ -1074,6 +1088,23 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 t.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = uint32 (max 1 levels); BaseArrayLayer = 0u; ArrayLayerCount = d }))
                 t.Width <- w; t.Height <- h; t.ArrayLayers <- d; t.Format <- fmt; t.MipLevels <- uint32 levels
 
+    member _.TexSubImage3D(_target: uint32, level: int, xoff: int, yoff: int, zoff: int, w: int, h: int, d: int, format: uint32, glType: uint32, pixels: byte[]) =
+        if level > 0 || pixels.Length = 0 || w <= 0 || h <= 0 || d <= 0 then () else
+        let tid = texUnits.[activeTexUnit]
+        match textures.TryGetValue tid with
+        | true, t when t.Gpu.IsSome ->
+            match box device with
+            | :? ITextureLayerWriter as lw ->
+                let sliceInBytes = pixels.Length / d
+                for slice in 0 .. d - 1 do
+                    let sliceRaw =
+                        if d = 1 then pixels
+                        else Array.sub pixels (slice * sliceInBytes) sliceInBytes
+                    let rgba = convertPixelsToRgba8 w h format glType unpackAlignment unpackFlipY sliceRaw
+                    lw.WriteTextureLayer(t.Gpu.Value, uint32 (zoff + slice), rgba, 0UL, uint32 (w * 4), uint32 xoff, uint32 yoff, uint32 w, uint32 h)
+            | _ -> lastError <- GL_INVALID_OPERATION
+        | _ -> lastError <- GL_INVALID_OPERATION
+
     member _.GenerateMipmap(_target: uint32) = ()
 
     member _.CreateSampler() =
@@ -1234,8 +1265,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         let bot = p01 + (p11 - p01) * fx
                         byte (Math.Clamp(int (top + (bot - top) * fy + 0.5f), 0, 255))
                     else
-                        let ix = Math.Clamp(int sx, 0, cw - 1)
-                        let iy = Math.Clamp(int sy, 0, ch - 1)
+                        let ix = Math.Clamp(int (MathF.Floor(sx + 0.5f)), 0, cw - 1)
+                        let iy = Math.Clamp(int (MathF.Floor(sy + 0.5f)), 0, ch - 1)
                         srcBytes.[(iy * cw + ix) * 4 + c]
 
                 for dy in 0 .. dh - 1 do
@@ -1626,10 +1657,14 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         | true, p ->
         let colorTargets = getAllColorAttachments boundDrawFbo
         let _, depthOpt = getTargetAttachments boundDrawFbo
-        if colorTargets.Length = 0 then
+        if colorTargets.Length = 0 && depthOpt.IsNone then
             lastError <- GL_INVALID_FRAMEBUFFER_OPERATION
         else
-            let (cTex, cView, cFmt, rtW, rtH) = colorTargets.[0]
+            let rtW, rtH =
+                if colorTargets.Length > 0 then
+                    let (_, _, _, w, h) = colorTargets.[0] in w, h
+                else
+                    let (_, _, _, w, h) = depthOpt.Value in w, h
             let vao = getVao ()
             let vsComp = p.VsCompiled.Value
             let fsComp = p.FsCompiled.Value
@@ -1730,7 +1765,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             // Build pipeline cache key
             let topo = if isFan then PrimitiveTopology.TriangleList else mapTopology mode
             let hasDepth = depthOpt.IsSome
-            let depthFmt = match depthOpt with Some (_, _, f) -> f | Option.None -> Depth32Float
+            let depthFmt = match depthOpt with Some (_, _, f, _, _) -> f | Option.None -> Depth24PlusStencil8
             // Invert winding because render targets use bottom-up GL coordinates!
             let ff = if frontFace = GL_CCW then FrontFace.CW else FrontFace.CCW
             let cull =
@@ -1738,11 +1773,13 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 elif cullFace = GL_FRONT then CullMode.Front
                 else CullMode.Back
             let fmtKey = colorTargets |> Array.map (fun (_, _, f, _, _) -> string f) |> String.concat ","
+            let useStencilPipe = stencilTestEnabled && hasDepth && depthFmt = Depth24PlusStencil8 && (box device :? IStencilDevice)
             let pipeKey =
-                sprintf "%s|%s|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d"
+                sprintf "%s|%s|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d|%b|%d|%d|%d|%d|%d|%d"
                     (layoutKey.ToString()) fmtKey hasDepth depthFmt topo ff cull
                     depthTestEnabled depthWriteEnabled depthFunc blendEnabled
                     blendSrcRgb blendDstRgb blendSrcAlpha blendDstAlpha blendEqRgb blendEqAlpha (int colorMask)
+                    useStencilPipe stencilFunc stencilReadMask stencilWriteMask stencilFailOp stencilDepthFailOp stencilDepthPassOp
 
             let pipeOpt =
                 match p.PipeCache.TryGetValue pipeKey with
@@ -1763,7 +1800,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                                 DepthCompare = if depthTestEnabled then mapCompare depthFunc else CompareFunction.Always
                             }
                         else Option.None
-                    match device.CreateRenderPipeline {
+                    let rpDesc = {
                         Label = sprintf "gl_pipe_%d" currentProgram
                         BindGroupLayouts = [| p.BindGroupLayout.Value |]
                         VertexShader = p.VsModule.Value; VertexEntryPoint = "main"
@@ -1772,7 +1809,21 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         Targets = colorTargets |> Array.map (fun (_, _, tf, _, _) -> { Format = tf; Blend = blend; WriteMask = colorMask })
                         Primitive = { Topology = topo; FrontFace = ff; CullMode = cull }
                         DepthStencil = ds
-                    } with
+                    }
+                    let created =
+                        if useStencilPipe then
+                            let face : StencilFaceState = {
+                                Compare = mapCompare stencilFunc
+                                FailOp = mapStencilOp stencilFailOp
+                                DepthFailOp = mapStencilOp stencilDepthFailOp
+                                PassOp = mapStencilOp stencilDepthPassOp
+                                ReadMask = byte (stencilReadMask &&& 0xFFu)
+                                WriteMask = byte (stencilWriteMask &&& 0xFFu)
+                            }
+                            (box device :?> IStencilDevice).CreateStencilRenderPipeline(rpDesc, { Front = face; Back = face })
+                        else
+                            device.CreateRenderPipeline rpDesc
+                    match created with
                     | Ok rp -> p.PipeCache.[pipeKey] <- rp; Some rp
                     | Error e -> p.InfoLog <- e; Option.None
 
@@ -1828,13 +1879,13 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 enc.PrepareSampledTexture st
 
             let da =
-                depthOpt |> Option.map (fun (_, dv, _) ->
+                depthOpt |> Option.map (fun (_, dv, _, _, _) ->
                     { View = dv
                       DepthLoadOp = if pendingClearDepth then LoadOp.Clear else LoadOp.Load
                       DepthStoreOp = StoreOp.Store
                       DepthClearValue = clearDepthVal
-                      StencilLoadOp = LoadOp.Load
-                      StencilStoreOp = StoreOp.Discard
+                      StencilLoadOp = if pendingClearStencil then LoadOp.Clear else LoadOp.Load
+                      StencilStoreOp = StoreOp.Store
                       StencilClearValue = clearStencilVal })
             let pass = enc.BeginRenderPass {
                 Label = "gles3_draw"
@@ -1848,6 +1899,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             }
             pendingClearColor <- false
             pendingClearDepth <- false
+            pendingClearStencil <- false
 
             pass.SetViewport(float32 vpX, float32 vpY, float32 vpW, float32 vpH, depthNear, depthFar)
             if scissorEnabled then
@@ -1859,6 +1911,11 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             else
                 pass.SetScissorRect(0u, 0u, rtW, rtH)
             pass.SetBlendConstant blendConst
+            match box pass with
+            | :? IDepthBiasRenderPass as dbp ->
+                if polygonOffsetFillEnabled then dbp.SetDepthBias(polygonOffsetUnits, polygonOffsetFactor)
+                else dbp.SetDepthBias(0.0f, 0.0f)
+            | _ -> ()
             if stencilTestEnabled then
                 pass.SetStencilReference(uint32 (stencilRef &&& 0xFF))
             pass.SetPipeline pipe

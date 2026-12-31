@@ -415,6 +415,11 @@ type IStencilDevice =
 type IStencilRenderPass =
     abstract SetStencilReferences : byte * byte -> unit
 
+/// Optional polygon offset / depth bias extension on IGpuRenderPass.
+/// Backends opt in by implementing this alongside IGpuRenderPass.
+type IDepthBiasRenderPass =
+    abstract SetDepthBias : constantFactor: float32 * slopeFactor: float32 -> unit
+
 // --- optional texture layer upload extension --------------------------------
 // Backends opt in by implementing this alongside IGpuDevice.
 // Callers must type-test for support; there is no implicit fallback.
