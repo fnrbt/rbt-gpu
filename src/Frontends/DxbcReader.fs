@@ -24,8 +24,9 @@ let private join a b =
     | Some x,Some y -> Some (Set.intersect x y)
     | None,x | x,None -> x
 
-// Whether a pixel shader both discards and takes explicit derivatives. The
-// main decoder validates instruction lengths; this only has to stay in bounds.
+// Whether a pixel shader both discards and takes explicit or implicit derivatives
+// (deriv_rtx, deriv_rty, or sample with implicit LOD). The main decoder validates
+// instruction lengths; this only has to stay in bounds.
 let private discardsWithDerivatives bytes start finish =
     let mutable p = start
     let mutable derivative = false
@@ -33,7 +34,7 @@ let private discardsWithDerivatives bytes start finish =
     while p < finish do
         let token = word bytes p
         match bits 0 2047 token with
-        | 11 | 12 -> derivative <- true
+        | 11 | 12 | 69 -> derivative <- true
         | 13 -> discard <- true
         | _ -> ()
         p <- p + 4*max 1 (bits 24 127 token)
@@ -214,8 +215,10 @@ let private lower bytes =
                         (builtin id).Id
                     | 9 when ps && t = Scalar U32 && s.Index = 0 && s.Name.Equals("SV_IsFrontFace",StringComparison.OrdinalIgnoreCase) ->
                         // DXBC booleans are all-ones masks, unlike an IR Bool.
+                        // D3D clip-space Y is flipped into device space while pipelines keep FrontFace.CCW,
+                        // so Builtin.FrontFacing is inverted relative to D3D SV_IsFrontFace.
                         let front = value Bool (fun v -> Instr.LoadBuiltin(v,Scalar Bool,Builtin.FrontFacing))
-                        (select front (uint 0xffffffffu) (uint 0u)).Id
+                        (select front (uint 0u) (uint 0xffffffffu)).Id
                     | _ -> reject "unsupported system input"
                 for j,i in List.indexed channels do
                     if mask &&& (1 <<< i) <> 0 then

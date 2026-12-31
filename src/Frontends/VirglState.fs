@@ -381,6 +381,8 @@ type Operation =
     /// attachment is present exactly if at least one of its aspects is cleared.
     | Clear of GpuTextureView * Color4 voption * DepthTarget voption * float32 voption * uint32 voption
     | Draw of DrawCall
+    /// Full-RGBA color / MSAA resolve blit from src texture to dst texture.
+    | BlitResolve of src: GpuTexture * srcView: GpuTextureView * dst: GpuTexture * dstView: GpuTextureView * width: uint32 * height: uint32
 
 /// What a stream would execute.
 type Staged() =
@@ -422,7 +424,7 @@ type Staged() =
             if call.Fan || call.Index.IsSome then this.ExtraCommands <- this.ExtraCommands + 1
             if call.Scissor.IsSome || scissored then this.ExtraCommands <- this.ExtraCommands + 1
             scissored <- call.Scissor.IsSome
-        | Operation.Clear _ -> ()
+        | Operation.Clear _ | Operation.BlitResolve _ -> ()
         // Targets have at most 2^24 pixels and draws fewer than 2^21 triangles, and
         // Pixels is within its limit before each addition, so this cannot wrap.
         this.Pixels <- this.Pixels + uint64 layers * uint64 target.Width * uint64 target.Height
@@ -967,6 +969,36 @@ let private clear (staged: Staged) (state: State) (p: Packet) =
     let clearStencil: uint32 voption = if clearsStencil then ValueSome p[7] else ValueNone
     staged.Add(resource, 1u, Operation.Clear(view, clearColor, target, clearDepth, clearStencil))
 
+/// VIRGL_CCMD_BLIT (cmd 16, 21 words): full-RGBA color / MSAA resolve blit.
+let private decodeBlit resources (staged: Staged) (p: Packet) =
+    p.Exactly 21
+    let s0 = p[0]
+    let mask = s0 &&& 0xFFu
+    let scissorEnable = (s0 &&& (1u <<< 10)) <> 0u
+    check (mask = 0xFu) "Only full RGBA color blits are supported"
+    check (not scissorEnable) "Scissored blits are not supported"
+    let dstRes = find resources p[3]
+    let srcRes = find resources p[12]
+    check (not (isDepthStencilFormat dstRes.Format) && not (isDepthStencilFormat srcRes.Format))
+        "Depth-stencil blits are not supported"
+    check (not (obj.ReferenceEquals(srcRes.Attachments, dstRes.Attachments))) "Self-blit is not supported"
+    check (p[4] = 0u && p[13] = 0u) "Blit mip levels are not supported"
+    check (p[5] = dstRes.Format && p[14] = srcRes.Format) "Blit format reinterpretation is not supported"
+    check (isOpaque srcRes.Format = isOpaque dstRes.Format || not (isOpaque dstRes.Format))
+        "Blit from alpha to opaque format is not supported"
+    check (p[6] = 0u && p[7] = 0u && p[8] = 0u && p[11] = 1u &&
+           p[15] = 0u && p[16] = 0u && p[17] = 0u && p[20] = 1u)
+        "Sub-region and layered blits are not supported"
+    let dstW, dstH = p[9], p[10]
+    let srcW, srcH = p[18], p[19]
+    check (dstW > 0u && dstH > 0u && dstW = srcW && dstH = srcH) "Scaled or empty blits are not supported"
+    check (dstW <= dstRes.Width && dstH <= dstRes.Height && srcW <= srcRes.Width && srcH <= srcRes.Height)
+        "Blit box exceeds resource"
+    match srcRes.Storage, dstRes.Storage with
+    | Storage.Target(srcTex, srcView), Storage.Target(dstTex, dstView) ->
+        staged.Add(dstRes, 1u, Operation.BlitResolve(srcTex, srcView, dstTex, dstView, dstW, dstH))
+    | _ -> reject "Blit requires texture resources"
+
 let private vertexBytes format =
     match format with
     | VertexFormat.Unorm8x4 -> 4UL
@@ -1263,6 +1295,9 @@ let private step resources (staged: Staged) (state: State) command kind (p: Pack
     | 12u -> setConstantBuffer state p
     | 13u -> setStencilRef state p
     | 15u -> setScissor state p
+    | 16u ->
+        decodeBlit resources staged p
+        state
     | 18u -> bindSamplerStates state p
     | 31u -> bindShader state p
     | 38u ->

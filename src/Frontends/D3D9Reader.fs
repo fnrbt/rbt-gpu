@@ -317,7 +317,9 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
                         registers[struct(d.File,0,i)] <- e.Un(UnOp.Floor,e.Extract(position.Id,i))
                 else
                     let front = e.Value(Bool,fun v -> Instr.LoadBuiltin(v,Scalar Bool,Builtin.FrontFacing))
-                    let face = e.Select(front,e.Float(1f),e.Float(-1f))
+                    // D3D clip-space Y is flipped into device space while pipelines keep FrontFace.CCW
+                    // with swapped cull modes, so Builtin.FrontFacing is inverted relative to D3D vFace.
+                    let face = e.Select(front,e.Float(-1f),e.Float(1f))
                     for i in 0..3 do registers[struct(d.File,1,i)] <- face
             | _ -> reject "invalid register in declaration"
     let define opcode =
@@ -741,10 +743,16 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             else
                 results.Add { Index=slot; Ty=float4; Name=(if pixel then "COLOR" + string slot else varyingName slot) }
                 e.Add(Instr.StoreOutput(slot,v.Id))
-    // vs_2_0 has no register for the fog depth: it is oPos.z, before division by
-    // w. vs_3_0 declares it instead, and the loop above has stored it.
+    // vs_2_0 has no register for the fog depth: store post-divide clip depth
+    // oPos.z / oPos.w (Z-fog, in [0, 1]) rather than raw pre-divide oPos.z,
+    // guarding w = 0 against division by zero. vs_3_0 declares o11.x instead.
     if fogDepth && not sm3 then
-        let v = e.Compose [get Reg.RastOut 0 2;e.Float 0f;e.Float 0f;e.Float 1f]
+        let z,w = get Reg.RastOut 0 2,get Reg.RastOut 0 3
+        let zero = e.Float 0f
+        let wZero = e.Eq(w,zero)
+        let safeW = e.Select(wZero,e.Float 1f,w)
+        let depth = e.Select(wZero,z,e.Bin(BinOp.Div,z,safeW))
+        let v = e.Compose [depth;zero;zero;e.Float 1f]
         results.Add { Index=fogDepthSlot; Ty=float4; Name=varyingName fogDepthSlot }
         e.Add(Instr.StoreOutput(fogDepthSlot,v.Id))
 

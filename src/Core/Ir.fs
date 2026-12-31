@@ -896,6 +896,20 @@ module Interp =
         | Scalar I32 -> binOpI32 op (asI32 a) (asI32 b)
         | Scalar U32 -> binOpU32 op (asU32 a) (asU32 b)
         | Scalar F32 -> binOpF32 op (asF32 a) (asF32 b)
+        | Scalar Bool ->
+            match a with
+            | VI32 x -> binOpI32 op x (asI32 b)
+            | VU32 x -> binOpU32 op x (asU32 b)
+            | VF32 x -> binOpF32 op x (asF32 b)
+            | VBool x ->
+                let y = asBool b
+                match op with
+                | BinOp.And -> VBool (x && y)
+                | BinOp.Or  -> VBool (x || y)
+                | BinOp.Xor -> VBool (x <> y)
+                | BinOp.Eq  -> VBool (x = y)
+                | BinOp.Ne  -> VBool (x <> y)
+                | _ -> failwithf "binOpBool: %A unsupported" op
         | _ -> failwithf "bin: ty %A unsupported" ty
 
     let private builtinVal (env: Env) (b: Builtin) : Value =

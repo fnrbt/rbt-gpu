@@ -82,8 +82,8 @@ let lowerAlu (e:Emitter) pixel major (source:unit -> Source) (dest:unit -> Dest)
     let log2 x =
         let x = abs x
         guarded Single.MinValue x (e.Un(UnOp.Log2,x))
-    // The finite log2(0) also gives pow(0,0) = 1.
-    let power x y = e.Un(UnOp.Exp2,e.Mul(y,log2 x))
+    // Guard y = 0 explicitly so pow(0, 0) = 1 without multiplying 0 by -FLT_MAX or -Inf.
+    let power x y = e.Select(e.Eq(y,fp 0f),fp 1f,e.Un(UnOp.Exp2,e.Mul(y,log2 x)))
     let dot width a b =
         let mutable sum = e.Mul(read a 0,read b 0)
         for i in 1..width-1 do sum <- e.Add(sum,e.Mul(read a i,read b i))
@@ -175,10 +175,12 @@ let lowerAlu (e:Emitter) pixel major (source:unit -> Source) (dest:unit -> Dest)
                 let positive = e.Select(e.Lt(fp 0f,x),fp 1f,fp 0f)
                 e.Select(e.Lt(x,fp 0f),fp -1f,positive))
         | 35 -> map abs
-        | 36 -> // nrm: w is scaled by the same xyz length
+        | 36 -> // nrm: w is scaled by the same xyz length; zero-length vectors yield 0 instead of 0 * FLT_MAX / NaN.
             let a = source()
-            let scale = rsqrt (dot 3 a a)
-            each (fun i -> e.Mul(read a i,scale))
+            let len2 = dot 3 a a
+            let zero = e.Eq(len2,fp 0f)
+            let scale = e.Select(zero,fp 0f,e.Un(UnOp.Rsqrt,len2))
+            each (fun i -> e.Select(zero,fp 0f,e.Mul(read a i,scale)))
         | 37 -> // sincos
             check (d.Mask &&& 12 = 0) "sincos can only write x and y"
             let a = source()

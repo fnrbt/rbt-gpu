@@ -142,6 +142,9 @@ let private checkDescriptors (profile: Profile) (staged: Staged) (hasFans: bool)
             match call.Index with
             | ValueSome(struct (binding, _, _)) -> buffers.Add binding.Buffer |> ignore
             | ValueNone -> ()
+        | Operation.BlitResolve(_, srcView, _, dstView, _, _) ->
+            views.Add srcView |> ignore
+            views.Add dstView |> ignore
     // All constants are packed into one buffer, and all fans share one index buffer.
     let bufferCount =
         buffers.Count + (if staged.Constants.Count > 0 then 1 else 0) + (if hasFans then 1 else 0)
@@ -693,7 +696,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
                         int64 least + int64 bias >= 0L && int64 greatest + int64 bias <= int64 highest
                     check (indicesAllowed binding call.Count allowed) "Indexed draw exceeds a vertex buffer"
                 | ValueNone -> ()
-            | Operation.Clear _ -> ()
+            | Operation.Clear _ | Operation.BlitResolve _ -> ()
 
     // --- execution ---
 
@@ -761,6 +764,9 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             match operations[at] with
             | Operation.Clear(view, color, depth, clearDepth, clearStencil) ->
                 (beginPass encoder view color (depthAttachment depth clearDepth clearStencil)).End()
+                at <- at + 1
+            | Operation.BlitResolve(srcTex, _, dstTex, _, width, height) ->
+                encoder.CopyTextureToTexture(srcTex, dstTex, width, height)
                 at <- at + 1
             | Operation.Draw first ->
                 prepareSamples encoder operations at first

@@ -141,9 +141,14 @@ module Pipe =
     let BlendInvConstColor    = 0x17u
 
     // PIPE_TEX_WRAP_*
-    let WrapRepeat       = 0u
-    let WrapClampToEdge  = 2u
-    let WrapMirrorRepeat = 4u
+    let WrapRepeat              = 0u
+    let WrapClamp               = 1u
+    let WrapClampToEdge         = 2u
+    let WrapClampToBorder       = 3u
+    let WrapMirrorRepeat        = 4u
+    let WrapMirrorClamp         = 5u
+    let WrapMirrorClampToEdge   = 6u
+    let WrapMirrorClampToBorder = 7u
 
     // PIPE_TEX_FILTER_* / PIPE_TEX_MIPFILTER_*
     let FilterNearest    = 0u
@@ -361,12 +366,18 @@ type VirglCommandBuffer() =
         for _ in 1 .. Pipe.MaxColorBufs - 1 do buf.Add 0u
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_RASTERIZER (size = 9)
-    member this.CreateRasterizer(handle: uint32, frontCcw: bool, cullMode: CullMode, scissorEnable: bool, clipHalfZ: bool) =
+    member this.CreateRasterizer(handle: uint32, frontCcw: bool, cullMode: CullMode, scissorEnable: bool, clipHalfZ: bool,
+                                 ?bottomEdgeRule: bool, ?offsetUnits: float32, ?offsetScale: float32, ?offsetClamp: float32) =
         let cullBits =
             match cullMode with
             | CullMode.None  -> Pipe.FaceNone
             | CullMode.Front -> Pipe.FaceFront
             | CullMode.Back  -> Pipe.FaceBack
+        let bottomEdge = defaultArg bottomEdgeRule false
+        let units = defaultArg offsetUnits 0.0f
+        let scale = defaultArg offsetScale 0.0f
+        let clamp = defaultArg offsetClamp 0.0f
+        let offsetTri = units <> 0.0f || scale <> 0.0f
         let s0 =
             (1u <<< 1) // depth_clip
             ||| (if clipHalfZ then 1u <<< 2 else 0u)
@@ -376,18 +387,19 @@ type VirglCommandBuffer() =
             ||| (Pipe.PolygonFill <<< 12)
             ||| (if scissorEnable then 1u <<< 14 else 0u)
             ||| (if frontCcw then 1u <<< 15 else 0u)
+            ||| (if offsetTri then 1u <<< 20 else 0u) // offset_tri
             ||| (1u <<< 29) // half_pixel_center
-            ||| (1u <<< 30) // bottom_edge_rule
+            ||| (if bottomEdge then 1u <<< 30 else 0u) // bottom_edge_rule
         this.Cmd0(ContextCmd.CreateObject, ObjectType.Rasterizer, 9)
         buf.Add handle
         buf.Add s0
-        buf.Add(f32Bits 1.0f) // point_size
-        buf.Add 0u            // sprite_coord_enable
-        buf.Add 0u            // S3
-        buf.Add(f32Bits 1.0f) // line_width
-        buf.Add 0u            // offset_units
-        buf.Add 0u            // offset_scale
-        buf.Add 0u            // offset_clamp
+        buf.Add(f32Bits 1.0f)  // point_size
+        buf.Add 0u             // sprite_coord_enable
+        buf.Add 0u             // S3
+        buf.Add(f32Bits 1.0f)  // line_width
+        buf.Add(f32Bits units) // offset_units
+        buf.Add(f32Bits scale) // offset_scale
+        buf.Add(f32Bits clamp) // offset_clamp
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_DSA (size = 5). With `stencil`, both
     /// sides are enabled even if equal, as their references are set separately.
@@ -463,7 +475,8 @@ type VirglCommandBuffer() =
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SAMPLER_STATE (size = 9)
     member this.CreateSamplerState(handle: uint32, wrapS: uint32, wrapT: uint32, wrapR: uint32,
                                    minFilter: uint32, magFilter: uint32, mipFilter: uint32,
-                                   maxAnisotropy: uint32, compareOpt: CompareFunction option) =
+                                   maxAnisotropy: uint32, compareOpt: CompareFunction option,
+                                   ?lodBias: float32, ?minLod: float32, ?maxLod: float32, ?borderColor: Color4) =
         let cmpMode, cmpFunc =
             match compareOpt with
             | Option.None -> 0u, 0u
@@ -478,13 +491,17 @@ type VirglCommandBuffer() =
             ||| ((cmpMode &&& 0x1u) <<< 15)
             ||| ((cmpFunc &&& 0x7u) <<< 16)
             ||| ((min 31u maxAnisotropy) <<< 20)
+        let bias = defaultArg lodBias 0.0f
+        let lo = defaultArg minLod 0.0f
+        let hi = defaultArg maxLod 1000.0f
+        let bc = defaultArg borderColor { R = 0.0f; G = 0.0f; B = 0.0f; A = 0.0f }
         this.Cmd0(ContextCmd.CreateObject, ObjectType.SamplerState, 9)
         buf.Add handle
         buf.Add s0
-        buf.Add 0u // lod_bias
-        buf.Add 0u // min_lod
-        buf.Add(f32Bits 1000.0f) // max_lod
-        buf.Add 0u; buf.Add 0u; buf.Add 0u; buf.Add 0u // border_color
+        buf.Add(f32Bits bias) // lod_bias
+        buf.Add(f32Bits lo)   // min_lod
+        buf.Add(f32Bits hi)   // max_lod
+        buf.Add(f32Bits bc.R); buf.Add(f32Bits bc.G); buf.Add(f32Bits bc.B); buf.Add(f32Bits bc.A) // border_color
 
     /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_SURFACE (size = 5)
     member this.CreateSurface(handle: uint32, resHandle: uint32, virglFormat: uint32,
@@ -873,6 +890,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         let usedBuiltins = HashSet<Builtin>()
         let mutable usesPosOut = false
         let mutable usesDepthOut = false
+        let mutable usesShared = false
         let usedSamplers = SortedSet<int * int>()
         // Texture bindings sampled as cubes; validation keeps them out of 2D operations.
         let cubeTextures = HashSet<int>()
@@ -882,6 +900,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 | Instr.LoadBuiltin(_, _, b) -> usedBuiltins.Add b |> ignore
                 | Instr.StoreBuiltin(Builtin.Position, _) -> usesPosOut <- true
                 | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesDepthOut <- true
+                | Instr.LoadShared _ | Instr.StoreShared _ | Instr.AtomicShared _ -> usesShared <- true
                 | Instr.SampleTexture(_, _, tb, _)
                 | Instr.SampleTextureLod(_, _, tb, _, _)
                 | Instr.TexelFetch(_, _, tb, _, _)
@@ -937,8 +956,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
 
         let faceIn =
             if usedBuiltins.Contains Builtin.FrontFacing then
-                decls.Add("DCL IN[" + string nextIn + "], FACE, CONSTANT")
-                nextIn
+                let s = nextIn
+                nextIn <- nextIn + 1
+                decls.Add("DCL IN[" + string s + "], FACE, CONSTANT")
+                s
             else -1
 
         // System values
@@ -1023,6 +1044,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 bufMap.[bf.Binding] <- slot
                 decls.Add("DCL BUFFER[" + string slot + "]")
 
+        // Workgroup shared memory (compute)
+        if usesShared || k.SharedBytes > 0 then
+            decls.Add("DCL MEMORY[0], SHARED")
+
         // Textures & samplers (dense remapping)
         let texMap = Dictionary<int * int, int>()
         for pair in usedSamplers do
@@ -1060,7 +1085,9 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 immCache.[key] <- name
                 name
 
-        let immF (f: float32) = getImm ImmF32 [ fmtF32 f ]
+        let immF (f: float32) =
+            if Single.IsFinite f then getImm ImmF32 [ fmtF32 f ]
+            else getImm ImmU32 [ string (BitConverter.SingleToUInt32Bits f) ]
         let immI (i: int32) = getImm ImmI32 [ string i ]
         let immU (u: uint32) = getImm ImmU32 [ string u ]
 
@@ -1160,14 +1187,19 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 | CVec cs ->
                     let dst = allocTemp ()
                     let sty = tyScalar t
+                    let nonFiniteFloat =
+                        sty = F32 && cs |> List.exists (function CF32 f -> not (Single.IsFinite f) | _ -> false)
                     let parts =
                         cs |> List.map (function
+                            | CF32 f when nonFiniteFloat -> string (BitConverter.SingleToUInt32Bits f)
                             | CF32 f -> fmtF32 f
                             | CI32 i -> string i
                             | CU32 u -> string u
                             | CBool b -> if b then "4294967295" else "0"
                             | CVec _ -> "0")
-                    let kind = match sty with F32 -> ImmF32 | I32 -> ImmI32 | U32 | Bool -> ImmU32
+                    let kind =
+                        if nonFiniteFloat then ImmU32
+                        else match sty with F32 -> ImmF32 | I32 -> ImmI32 | U32 | Bool -> ImmU32
                     emit ("MOV " + dst + ", " + (getImm kind parts))
                     setVal v dst t
 
@@ -1503,14 +1535,49 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     emit (dp + " " + sq + ".x, " + diff + ", " + diff)
                     emit ("SQRT " + dst + ".x, " + sq + ".xxxx")
                 | BinOp.Atan2 ->
-                    // Approximation via atan(y/x) quadrant adjust (safe in TGSI without libm).
+                    // Full 4-quadrant atan2(y, x) via minimax odd polynomial on [0, 1] (max err < 4e-8).
+                    let ax = allocTemp ()
+                    let ay = allocTemp ()
+                    let mn = allocTemp ()
+                    let mx = allocTemp ()
+                    let isZero = allocTemp ()
+                    let safeMx = allocTemp ()
+                    let u = allocTemp ()
+                    let u2 = allocTemp ()
+                    let p = allocTemp ()
+                    let alt = allocTemp ()
+                    let swap = allocTemp ()
                     let q = allocTemp ()
-                    emit ("DIV " + q + ".x, " + ar + ".xxxx, " + br + ".xxxx")
-                    let q2 = allocTemp ()
-                    emit ("MUL " + q2 + ".x, " + q + ".xxxx, " + q + ".xxxx")
-                    let den = allocTemp ()
-                    emit ("ADD " + den + ".x, " + q2 + ".xxxx, " + (immF 1.0f) + ".xxxx")
-                    emit ("DIV " + dst + ".x, " + q + ".xxxx, " + den + ".xxxx")
+                    let piMinusQ = allocTemp ()
+                    let negX = allocTemp ()
+                    let r = allocTemp ()
+                    let negR = allocTemp ()
+                    let negY = allocTemp ()
+                    emit ("MOV " + ay + wm + ", |" + aSrc + "|")
+                    emit ("MOV " + ax + wm + ", |" + bSrc + "|")
+                    emit ("MIN " + mn + wm + ", " + ax + ", " + ay)
+                    emit ("MAX " + mx + wm + ", " + ax + ", " + ay)
+                    emit ("FSEQ " + isZero + wm + ", " + mx + ", " + (immF 0.0f))
+                    emit ("UCMP " + safeMx + wm + ", " + isZero + ", " + (immF 1.0f) + ", " + mx)
+                    emit ("DIV " + u + wm + ", " + mn + ", " + safeMx)
+                    emit ("MUL " + u2 + wm + ", " + u + ", " + u)
+                    emit ("MAD " + p + wm + ", " + u2 + ", " + (immF -0.0040540580f) + ", " + (immF 0.0218612288f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.0559098861f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.0964200441f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.1390853351f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.1994653599f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.3332985605f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.9999993329f))
+                    emit ("MUL " + p + wm + ", " + u + ", " + p)
+                    emit ("ADD " + alt + wm + ", " + (immF 1.57079637f) + ", -" + p)
+                    emit ("FSLT " + swap + wm + ", " + ax + ", " + ay)
+                    emit ("UCMP " + q + wm + ", " + swap + ", " + alt + ", " + p)
+                    emit ("ADD " + piMinusQ + wm + ", " + (immF 3.14159274f) + ", -" + q)
+                    emit ("FSLT " + negX + wm + ", " + bSrc + ", " + (immF 0.0f))
+                    emit ("UCMP " + r + wm + ", " + negX + ", " + piMinusQ + ", " + q)
+                    emit ("MOV " + negR + wm + ", -" + r)
+                    emit ("FSLT " + negY + wm + ", " + aSrc + ", " + (immF 0.0f))
+                    emit ("UCMP " + dst + wm + ", " + negY + ", " + negR + ", " + r)
                 setVal v dst t
                 match t, constInt.TryGetValue aV, constInt.TryGetValue bV with
                 | Scalar (I32 | U32), (true, a), (true, b) ->
@@ -1572,21 +1639,91 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     for c in 0 .. tyWidth t - 1 do
                         emit ("LG2 " + dst + "." + (compChar c) + ", " + xr + "." + (splat c))
                 | UnOp.Asin ->
-                    let s = allocTemp ()
+                    // Abramowitz & Stegun 4.4.46 minimax polynomial for acos(|x|) on [0, 1] (max err < 2.2e-8).
+                    let ax = allocTemp ()
+                    let p = allocTemp ()
+                    let omx = allocTemp ()
+                    let sq = allocTemp ()
                     let r = allocTemp ()
-                    emit ("MAD " + s + ".x, -" + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
-                    emit ("SQRT " + r + ".x, " + s + ".xxxx")
-                    emit ("DIV " + dst + ".x, " + xr + ".xxxx, " + r + ".xxxx")
+                    let pos = allocTemp ()
+                    let negPos = allocTemp ()
+                    let neg = allocTemp ()
+                    emit ("MOV " + ax + wm + ", |" + xr + "|")
+                    emit ("MIN " + ax + wm + ", " + ax + ", " + (immF 1.0f))
+                    emit ("MAD " + p + wm + ", " + ax + ", " + (immF -0.0012624911f) + ", " + (immF 0.0066700901f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.0170881256f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 0.0308918810f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.0501743046f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 0.0889789874f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.2145988016f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 1.5707963050f))
+                    emit ("ADD " + omx + wm + ", " + (immF 1.0f) + ", -" + ax)
+                    emit ("MAX " + omx + wm + ", " + omx + ", " + (immF 0.0f))
+                    for c in 0 .. tyWidth t - 1 do
+                        emit ("SQRT " + sq + "." + (compChar c) + ", " + omx + "." + (splat c))
+                    emit ("MUL " + r + wm + ", " + sq + ", " + p)
+                    emit ("ADD " + pos + wm + ", " + (immF 1.57079637f) + ", -" + r)
+                    emit ("MOV " + negPos + wm + ", -" + pos)
+                    emit ("FSLT " + neg + wm + ", " + xr + ", " + (immF 0.0f))
+                    emit ("UCMP " + dst + wm + ", " + neg + ", " + negPos + ", " + pos)
                 | UnOp.Acos ->
-                    let s = allocTemp ()
+                    // Abramowitz & Stegun 4.4.46 minimax polynomial for acos(x) on [-1, 1] (max err < 2.2e-8).
+                    let ax = allocTemp ()
+                    let p = allocTemp ()
+                    let omx = allocTemp ()
+                    let sq = allocTemp ()
                     let r = allocTemp ()
-                    emit ("MAD " + s + ".x, -" + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
-                    emit ("SQRT " + r + ".x, " + s + ".xxxx")
-                    emit ("ADD " + dst + ".x, " + (immF 1.5707964f) + ".xxxx, -" + r + ".xxxx")
+                    let piMinusR = allocTemp ()
+                    let neg = allocTemp ()
+                    emit ("MOV " + ax + wm + ", |" + xr + "|")
+                    emit ("MIN " + ax + wm + ", " + ax + ", " + (immF 1.0f))
+                    emit ("MAD " + p + wm + ", " + ax + ", " + (immF -0.0012624911f) + ", " + (immF 0.0066700901f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.0170881256f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 0.0308918810f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.0501743046f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 0.0889789874f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF -0.2145988016f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + ax + ", " + (immF 1.5707963050f))
+                    emit ("ADD " + omx + wm + ", " + (immF 1.0f) + ", -" + ax)
+                    emit ("MAX " + omx + wm + ", " + omx + ", " + (immF 0.0f))
+                    for c in 0 .. tyWidth t - 1 do
+                        emit ("SQRT " + sq + "." + (compChar c) + ", " + omx + "." + (splat c))
+                    emit ("MUL " + r + wm + ", " + sq + ", " + p)
+                    emit ("ADD " + piMinusR + wm + ", " + (immF 3.14159274f) + ", -" + r)
+                    emit ("FSLT " + neg + wm + ", " + xr + ", " + (immF 0.0f))
+                    emit ("UCMP " + dst + wm + ", " + neg + ", " + piMinusR + ", " + r)
                 | UnOp.Atan ->
-                    let s = allocTemp ()
-                    emit ("MAD " + s + ".x, " + xr + ".xxxx, " + xr + ".xxxx, " + (immF 1.0f) + ".xxxx")
-                    emit ("DIV " + dst + ".x, " + xr + ".xxxx, " + s + ".xxxx")
+                    // Range reduction to [0, 1] + minimax odd polynomial (max err < 4e-8).
+                    let ax = allocTemp ()
+                    let mn = allocTemp ()
+                    let mx = allocTemp ()
+                    let u = allocTemp ()
+                    let u2 = allocTemp ()
+                    let p = allocTemp ()
+                    let alt = allocTemp ()
+                    let gt1 = allocTemp ()
+                    let res = allocTemp ()
+                    let negRes = allocTemp ()
+                    let neg = allocTemp ()
+                    emit ("MOV " + ax + wm + ", |" + xr + "|")
+                    emit ("MIN " + mn + wm + ", " + ax + ", " + (immF 1.0f))
+                    emit ("MAX " + mx + wm + ", " + ax + ", " + (immF 1.0f))
+                    emit ("DIV " + u + wm + ", " + mn + ", " + mx)
+                    emit ("MUL " + u2 + wm + ", " + u + ", " + u)
+                    emit ("MAD " + p + wm + ", " + u2 + ", " + (immF -0.0040540580f) + ", " + (immF 0.0218612288f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.0559098861f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.0964200441f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.1390853351f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.1994653599f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF -0.3332985605f))
+                    emit ("MAD " + p + wm + ", " + p + ", " + u2 + ", " + (immF 0.9999993329f))
+                    emit ("MUL " + p + wm + ", " + u + ", " + p)
+                    emit ("ADD " + alt + wm + ", " + (immF 1.57079637f) + ", -" + p)
+                    emit ("FSLT " + gt1 + wm + ", " + (immF 1.0f) + ", " + ax)
+                    emit ("UCMP " + res + wm + ", " + gt1 + ", " + alt + ", " + p)
+                    emit ("MOV " + negRes + wm + ", -" + res)
+                    emit ("FSLT " + neg + wm + ", " + xr + ", " + (immF 0.0f))
+                    emit ("UCMP " + dst + wm + ", " + neg + ", " + negRes + ", " + res)
                 | UnOp.FToI -> emit ("F2I " + dst + wm + ", " + xr)
                 | UnOp.FToU -> emit ("F2U " + dst + wm + ", " + xr)
                 | UnOp.IToF -> emit ("I2F " + dst + wm + ", " + xr)
