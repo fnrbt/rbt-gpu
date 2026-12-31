@@ -14,7 +14,10 @@ open Gpu.Virgl
 open Rbt.Gpu.Device
 open Rbt.Gpu.Virgl
 open Rbt.Gpu.VirglGpu1
+open Rbt.Gpu.Venus
 open Rbt.Gpu.Render
+open Rbt.Gpu.Vulkan
+open Gpu.VenusProtocol
 
 type private Cmd = Protocol.Command
 
@@ -470,8 +473,242 @@ let private testCrysis1400DrawBenchmark () : Result<unit, string> =
         Error (sprintf "expected >= 4x allocation reduction, got before=%.0f vs after=%.0f B/draw" beforeBytes afterBytes)
     else Ok ()
 
+// =============================================================================
+// Phase 2 — Direct SPIR-V / Venus (virtio-gpu Vulkan) Transport & Replay Tests
+// =============================================================================
+
+let private buildComputeSaxpyKernel () : Kernel =
+    let b = Builder()
+    let gid = b.Fresh() in b.Emit(Instr.LoadBuiltin(gid, Scalar I32, Builtin.GlobalInvocationIdX))
+    let four = b.Fresh() in b.Emit(Instr.Const(four, Scalar I32, CI32 4))
+    let off = b.Fresh() in b.Emit(Instr.Bin(off, Scalar I32, BinOp.Mul, gid, four))
+    let x = b.Fresh() in b.Emit(Instr.LoadBuffer(x, Scalar F32, 0, off))
+    let y = b.Fresh() in b.Emit(Instr.LoadBuffer(y, Scalar F32, 1, off))
+    let alpha = b.Fresh() in b.Emit(Instr.Const(alpha, Scalar F32, CF32 2.5f))
+    let prod = b.Fresh() in b.Emit(Instr.Bin(prod, Scalar F32, BinOp.Mul, alpha, x))
+    let sum = b.Fresh() in b.Emit(Instr.Bin(sum, Scalar F32, BinOp.Add, prod, y))
+    b.Emit(Instr.StoreBuffer(2, off, sum))
+    b.Emit(Instr.Return)
+    {
+        Name = "venus_saxpy"; Stage = Stage.Compute(64, 1, 1)
+        Inputs = []; Outputs = []; Uniforms = []
+        Buffers = [
+            { Binding = 0; ElementTy = Scalar F32; Name = "x" }
+            { Binding = 1; ElementTy = Scalar F32; Name = "y" }
+            { Binding = 2; ElementTy = Scalar F32; Name = "out" }
+        ]
+        Textures = []; SharedBytes = 0; Body = b.Take(); NextId = b.NextId
+    }
+
+/// Phase 2A: Verify VenusShmRing lock-free wrap-around, VenusEncoder/VenusDecoder
+/// structural validation, direct SPIR-V magic embedding, and corrupt packet rejection.
+let private testVenusRingProtocolAndSpirVValidation () : Result<unit, string> =
+    let ring = VenusShmRing(4096)
+    let enc = VenusEncoder(ring)
+    // Exercise wrap-around by writing & draining across multiple ring revolutions
+    let k = buildComputeSaxpyKernel ()
+    let spv = Gpu.SpirV.emit k |> unwrap "SpirV.emit"
+    for iter = 0 to 19 do
+        enc.CreateInstance(uint64 (iter + 1), 1u <<< 22)
+        enc.CreateShaderModule(10UL, uint64 (100 + iter), 32u, spv)
+        enc.QueueSubmit(20UL, [| uint64 (200 + iter) |], uint64 (300 + iter))
+        let drained = ring.DrainPending()
+        match VenusDecoder.decodeStream drained with
+        | Error e -> failwithf "iter %d decode failed: %s" iter e
+        | Ok pkts ->
+            if pkts.Length <> 3 then failwithf "expected 3 packets, got %d" pkts.Length
+            if pkts.[1].CmdType <> VkCmd.CreateShaderModule then failwith "expected CreateShaderModule"
+            let extracted = VenusDecoder.extractShaderSpirV drained pkts.[1]
+            if extracted <> spv then failwith "extracted SPIR-V binary did not match bit-exact"
+    if ring.TotalBytesWritten <= int64 ring.Capacity then
+        Error "expected ring to wrap around past capacity"
+    else
+        // Verify fail-closed validation rejects corrupted SPIR-V magic inside vkCreateShaderModule
+        let badRing = VenusShmRing(4096)
+        let badEnc = VenusEncoder(badRing)
+        badEnc.CreateShaderModule(1UL, 2UL, 32u, spv)
+        let wire = badRing.DrainPending()
+        // Corrupt SPIR-V magic word (at offset 12 + 24 = 36)
+        Gpu.RbtCompat.writeU32LE wire 36 0xDEADBEEFu
+        match VenusDecoder.decodeStream wire with
+        | Ok _ -> Error "expected VenusDecoder to reject corrupt SPIR-V magic"
+        | Error _ -> Ok ()
+
+/// Run a compute SAXPY + 3D indexed graphics pass on any IGpuDevice and return (computeF32s, graphicsPixels).
+let private runComputeAndGraphicsWorkload (dev: IGpuDevice) : float32[] * byte[] =
+    // --- 1. Compute SAXPY: out[i] = 2.5f * x[i] + y[i] ---
+    let n = 64
+    let byteLen = uint64 (n * 4)
+    let xArr = Array.init n (fun i -> float32 (i + 1))
+    let yArr = Array.init n (fun i -> float32 (i * 3 - 5))
+    let xBytes = Array.zeroCreate<byte> (int byteLen)
+    let yBytes = Array.zeroCreate<byte> (int byteLen)
+    Buffer.BlockCopy(xArr, 0, xBytes, 0, xBytes.Length)
+    Buffer.BlockCopy(yArr, 0, yBytes, 0, yBytes.Length)
+    let bx = dev.CreateBuffer { Size = byteLen; Usage = BufferUsage.Storage ||| BufferUsage.CopyDst; Label = "x" }
+    let by = dev.CreateBuffer { Size = byteLen; Usage = BufferUsage.Storage ||| BufferUsage.CopyDst; Label = "y" }
+    let bo = dev.CreateBuffer { Size = byteLen; Usage = BufferUsage.Storage ||| BufferUsage.CopySrc; Label = "o" }
+    dev.WriteBuffer(bx, 0UL, xBytes)
+    dev.WriteBuffer(by, 0UL, yBytes)
+    let csm = dev.CreateShaderModule { Source = IrKernel (buildComputeSaxpyKernel ()); Label = "cs" } |> unwrap "cs"
+    let cbgl = dev.CreateBindGroupLayout {
+        Label = "cbgl"
+        Entries = [|
+            { Binding = 0u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+            { Binding = 1u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+            { Binding = 2u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer false }
+        |]
+    }
+    let cbg = dev.CreateBindGroup {
+        Label = "cbg"; Layout = cbgl
+        Entries = [|
+            { Binding = 0u; Resource = BufferBinding(bx, 0UL, byteLen) }
+            { Binding = 1u; Resource = BufferBinding(by, 0UL, byteLen) }
+            { Binding = 2u; Resource = BufferBinding(bo, 0UL, byteLen) }
+        |]
+    }
+    let cpipe = dev.CreateComputePipeline { BindGroupLayouts = [| cbgl |]; Shader = csm; EntryPoint = "main"; Label = "cp" } |> unwrap "cp"
+
+    // --- 2. Graphics 3D Indexed Triangle with UBO tint ---
+    let vs, fs = buildBenchShaders ()
+    let verts = [|
+         0.0f; -0.8f; 0.0f; 1.0f;   1.0f; 0.25f; 0.0f; 1.0f;
+        -0.8f;  0.8f; 0.0f; 1.0f;   0.0f; 1.0f;  0.25f; 1.0f;
+         0.8f;  0.8f; 0.0f; 1.0f;   0.25f; 0.0f; 1.0f; 1.0f
+    |]
+    let vBytes = Array.zeroCreate<byte> (verts.Length * 4)
+    Buffer.BlockCopy(verts, 0, vBytes, 0, vBytes.Length)
+    let iBytes = [| 0uy; 0uy; 1uy; 0uy; 2uy; 0uy |]
+    let uboBytes = Array.zeroCreate<byte> 16
+    Gpu.RbtCompat.writeF32LE uboBytes 0 0.8f
+    Gpu.RbtCompat.writeF32LE uboBytes 4 0.9f
+    Gpu.RbtCompat.writeF32LE uboBytes 8 1.0f
+    Gpu.RbtCompat.writeF32LE uboBytes 12 1.0f
+    let vb = dev.CreateBuffer { Size = uint64 vBytes.Length; Usage = BufferUsage.Vertex ||| BufferUsage.CopyDst; Label = "vb" }
+    let ib = dev.CreateBuffer { Size = uint64 iBytes.Length; Usage = BufferUsage.Index ||| BufferUsage.CopyDst; Label = "ib" }
+    let ub = dev.CreateBuffer { Size = 16UL; Usage = BufferUsage.Uniform ||| BufferUsage.CopyDst; Label = "ub" }
+    let rb = dev.CreateBuffer { Size = uint64 (16 * 16 * 4); Usage = BufferUsage.CopyDst ||| BufferUsage.CopySrc; Label = "rb" }
+    dev.WriteBuffer(vb, 0UL, vBytes)
+    dev.WriteBuffer(ib, 0UL, iBytes)
+    dev.WriteBuffer(ub, 0UL, uboBytes)
+    let tex = dev.CreateTexture {
+        Width = 16u; Height = 16u; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+        Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm
+        Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc; Label = "rt"
+    }
+    let view = dev.CreateTextureView(tex, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u })
+    let vsm = dev.CreateShaderModule { Source = IrKernel vs; Label = "vs" } |> unwrap "vs"
+    let fsm = dev.CreateShaderModule { Source = IrKernel fs; Label = "fs" } |> unwrap "fs"
+    let gbgl = dev.CreateBindGroupLayout {
+        Label = "gbgl"
+        Entries = [| { Binding = 0u; Visibility = ShaderStage.Vertex; Type = BindingType.UniformBuffer } |]
+    }
+    let gbg = dev.CreateBindGroup {
+        Label = "gbg"; Layout = gbgl
+        Entries = [| { Binding = 0u; Resource = BufferBinding(ub, 0UL, 16UL) } |]
+    }
+    let gpipe =
+        dev.CreateRenderPipeline {
+            Label = "gp"; BindGroupLayouts = [| gbgl |]
+            VertexShader = vsm; VertexEntryPoint = "main"
+            VertexBuffers = [|
+                { ArrayStride = 32UL; StepMode = VertexStepMode.Vertex
+                  Attributes = [|
+                      { Format = VertexFormat.Float32x4; Offset = 0UL; ShaderLocation = 0u }
+                      { Format = VertexFormat.Float32x4; Offset = 16UL; ShaderLocation = 1u }
+                  |] }
+            |]
+            FragmentShader = Some fsm; FragmentEntryPoint = "main"
+            Targets = [| { Format = TextureFormat.RGBA8Unorm; Blend = Option.None; WriteMask = ColorWriteMask.All } |]
+            Primitive = { Topology = PrimitiveTopology.TriangleList; FrontFace = FrontFace.CCW; CullMode = CullMode.None }
+            DepthStencil = Option.None
+        } |> unwrap "gp"
+
+    // Encode BOTH compute dispatch + 3D graphics render pass + readback copy into ONE command buffer -> 1 async submit!
+    let enc = dev.CreateCommandEncoder()
+    let cpass = enc.BeginComputePass "saxpy"
+    cpass.SetPipeline cpipe
+    cpass.SetBindGroup(0u, cbg)
+    cpass.DispatchWorkgroups(1u, 1u, 1u)
+    cpass.End()
+
+    let rpass = enc.BeginRenderPass {
+        ColorAttachments = [|
+            { View = view; LoadOp = LoadOp.Clear; StoreOp = StoreOp.Store
+              ClearValue = { R = 0.1f; G = 0.2f; B = 0.3f; A = 1.0f } }
+        |]
+        DepthStencilAttachment = Option.None; Label = "tri"
+    }
+    rpass.SetPipeline gpipe
+    rpass.SetBindGroup(0u, gbg)
+    rpass.SetVertexBuffer(0u, vb, 0UL)
+    rpass.SetIndexBuffer(ib, IndexFormat.Uint16, 0UL)
+    rpass.SetViewport(0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f)
+    rpass.SetScissorRect(0u, 0u, 16u, 16u)
+    rpass.DrawIndexed(3u, 1u, 0u, 0, 0u)
+    rpass.End()
+    enc.CopyTextureToBuffer(tex, 0u, 0u, 16u, 16u, rb, 0UL, 16u * 4u)
+    let fence = dev.Submit [| enc.Finish() |]
+    if not (dev.WaitFence(fence, 5_000_000_000UL)) then failwith "WaitFence timed out"
+
+    let cOutBytes = Array.zeroCreate<byte> (int byteLen)
+    dev.ReadBuffer(bo, 0UL, cOutBytes)
+    let cOut = Array.zeroCreate<float32> n
+    Buffer.BlockCopy(cOutBytes, 0, cOut, 0, cOutBytes.Length)
+    let px = Array.zeroCreate<byte> (16 * 16 * 4)
+    dev.ReadBuffer(rb, 0UL, px)
+    cOut, px
+
+/// Phase 2B: Live Intel Arrow Lake Vulkan replay of a Venus-encoded graphics + compute frame,
+/// verifying bit-exact parity against direct Intel Arrow Lake Vulkan execution!
+let private testVenusLiveIntelVulkanReplay () : Result<unit, string> =
+    match VulkanDevice.create () with
+    | Error e -> Error ("Intel Vulkan init failed: " + e)
+    | Ok vkDirect ->
+        use vkDirect = vkDirect
+        let directCompute, directPixels = runComputeAndGraphicsWorkload vkDirect
+        match VulkanDevice.create () with
+        | Error e -> Error ("Intel Vulkan replay init failed: " + e)
+        | Ok vkBacking ->
+            use vkBacking = vkBacking
+            let replay = VenusReplayTransport(vkBacking, Gpu.SpirVReader.decode)
+            use venusDev = new VenusDevice(replay)
+            let venusCompute, venusPixels = runComputeAndGraphicsWorkload (venusDev :> IGpuDevice)
+
+            let mutable maxDiff = 0.0f
+            for i = 0 to directCompute.Length - 1 do
+                let d = abs (directCompute.[i] - venusCompute.[i])
+                if d > maxDiff then maxDiff <- d
+            let mutable pxDiffs = 0
+            let mutable nonBgPixels = 0
+            for i = 0 to directPixels.Length - 1 do
+                if directPixels.[i] <> venusPixels.[i] then pxDiffs <- pxDiffs + 1
+            for i = 0 to 16 * 16 - 1 do
+                let r = venusPixels.[i * 4]
+                let g = venusPixels.[i * 4 + 1]
+                let b = venusPixels.[i * 4 + 2]
+                // Background clear is roughly (26, 51, 77)
+                if r > 40uy || g > 80uy || b > 100uy then nonBgPixels <- nonBgPixels + 1
+
+            printfn "    [Phase 2 Venus -> Intel ARL Vulkan (%s)]" vkBacking.DeviceName
+            printfn "      ring_packets=%d ring_bytes=%d spirv_modules=%d submits=%d doorbells=%d"
+                replay.ValidatedPackets venusDev.TotalRingBytes replay.ValidatedSpirVModules venusDev.SubmitsCount replay.DoorbellsRung
+            printfn "      compute_max_diff=%g graphics_px_diffs=%d/1024 tri_pixels=%d/256"
+                maxDiff pxDiffs nonBgPixels
+
+            if maxDiff <> 0.0f then Error (sprintf "compute mismatch: maxDiff=%g" maxDiff)
+            elif pxDiffs <> 0 then Error (sprintf "graphics pixel mismatch: %d/1024 bytes differ" pxDiffs)
+            elif nonBgPixels < 20 then Error (sprintf "expected rendered triangle pixels >= 20, got %d" nonBgPixels)
+            elif venusDev.SubmitsCount <> 1 || replay.DoorbellsRung <> 1 then
+                Error (sprintf "expected 1 async submit & 1 doorbell, got submits=%d doorbells=%d" venusDev.SubmitsCount replay.DoorbellsRung)
+            elif replay.ValidatedSpirVModules <> 3 then
+                Error (sprintf "expected 3 direct SPIR-V modules (CS+VS+FS), got %d" replay.ValidatedSpirVModules)
+            else Ok ()
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "perf_phase1_fused_parity_and_fail_closed", testFusedParityAndFailClosed
     "perf_phase1_virgl_ubo_ring_zero_alloc", testVirglUboRingZeroAlloc
     "perf_phase1_crysis_1400_draw_benchmark", testCrysis1400DrawBenchmark
+    "perf_phase2_venus_ring_protocol_and_spirv_validation", testVenusRingProtocolAndSpirVValidation
+    "perf_phase2_venus_live_intel_vulkan_replay", testVenusLiveIntelVulkanReplay
 ]

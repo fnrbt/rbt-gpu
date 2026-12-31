@@ -22,6 +22,8 @@
     <Compile Include="NvidiaPush.fs" />
     <Compile Include="NvidiaSassBackend.fs" />
     <Compile Include="SpirV.fs" />
+    <Compile Include="VenusProtocol.fs" />
+    <Compile Include="VenusDevice.fs" />
     <Compile Include="Mobile.fs" />
     <Compile Include="Virgl.fs" />
     <Compile Include="VirglDevice.fs" />
