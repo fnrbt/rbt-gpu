@@ -119,6 +119,10 @@ type Instr =
     | DsWriteB32 of addr:int * data:int * offset:int
     /// DS ds_read_b32 (op=0x36). vdst = LDS[addr+offset], per lane.
     | DsReadB32 of vdst:int * addr:int * offset:int
+    /// DS ds_swizzle_b32 (op=0x3D). Cross-lane subgroup/wavefront swizzle via LDS crossbar.
+    | DsSwizzleB32 of vdst:int * vsrc:int * offset:int
+    /// RDNA3 VOP3P-MAI v_wmma_f32_16x16x16_f16 (enc=0x33, op=0x40). 16x16x16 FP16->FP32 matrix core.
+    | VWmmaF32_16x16x16_F16 of vdst:int * src0:int * src1:int * src2:int
     /// VOPC v_cmp_eq_u32 e32 (op=0xCA). VCC.lane = (src0 == vsrc1) per lane.
     | VCmpEqU32 of src0:Operand * vsrc1:int
     /// SOP2 s_add_i32 (op=0x02). sdst = ssrc0 + ssrc1; SCC = carry-out.
@@ -302,6 +306,18 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
             | 4 -> 16
             | _ -> failwithf "SMEM op 0x%x not s_load_dword*" op
         Instr.SLoadDword(nDwords, sdata, sbase, offset, glc), 2
+    elif top6 = 0x33 then
+        // RDNA3 VOP3P-MAI: enc[31:26]=0x33 (0b110011), op[22:16], vdst[7:0].
+        // Word 1: src0[8:0], src1[17:9], src2[26:18] (VGPRs encoded as 256+v).
+        let vdst = bits w0 7 0
+        let op   = bits w0 22 16
+        let w1   = next ()
+        let s0   = bits w1 8 0 - 256
+        let s1   = bits w1 17 9 - 256
+        let s2   = bits w1 26 18 - 256
+        match op with
+        | 0x40 -> Instr.VWmmaF32_16x16x16_F16(vdst, s0, s1, s2), 2
+        | _    -> failwithf "VOP3P op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x34 then
         // VOP3a (gfx8): vdst[7:0], abs[10:8], clamp[15], op[25:16], enc[31:26]=0x34
         //               word 1: src0[8:0], src1[17:9], src2[26:18], omod[28:27], neg[31:29]
@@ -337,6 +353,7 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
         match op with
         | 0x0D -> Instr.DsWriteB32(addr, data0, offset), 2
         | 0x36 -> Instr.DsReadB32(vdst, addr, offset), 2
+        | 0x3D -> Instr.DsSwizzleB32(vdst, addr, offset), 2
         | _    -> failwithf "DS op 0x%x at +0x%x not implemented" op (i*4)
     elif top6 = 0x37 then
         // FLAT (gfx8). Word 0: op[24:18], glc=16, slc=17. Word 1: addr[7:0], data[15:8], vdst[31:24].
@@ -525,6 +542,11 @@ let printInstrFor target (i: Instr) : string =
     | Instr.DsReadB32(vd, a, off) ->
         let suf = if off = 0 then "" else sprintf " offset:%d" off
         sprintf "ds_read_b32 v%d, v%d%s" vd a suf
+    | Instr.DsSwizzleB32(vd, vs, off) ->
+        sprintf "ds_swizzle_b32 v%d, v%d offset:0x%x" vd vs off
+    | Instr.VWmmaF32_16x16x16_F16(vd, s0, s1, s2) ->
+        sprintf "v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]"
+            vd (vd + 7) s0 (s0 + 7) s1 (s1 + 7) s2 (s2 + 7)
     | Instr.VCmpEqU32(s0, v1)     -> sprintf "v_cmp_eq_u32_e32 vcc, %s, v%d" (opStr s0) v1
     | Instr.SAddI32(d, s0, s1)    -> sprintf "s_add_i32 %s, %s, %s" (sgpr32Str d) (opStr s0) (opStr s1)
     | Instr.SMovkI32(d, s)        -> sprintf "s_movk_i32 %s, 0x%x" (sgpr32Str d) (int s &&& 0xFFFF)
@@ -715,6 +737,18 @@ let private encodeInstrFor target (instr: Instr) : uint32 list =
                  ||| (0x36u <<< 17)
                  ||| (uint32 (off &&& 0xFFFF))
         let w1 = (uint32 (vdst &&& 0xFF) <<< 24) ||| uint32 (addr &&& 0xFF)
+        [w0; w1]
+    | Instr.DsSwizzleB32(vdst, vsrc, off) ->
+        let w0 = (0x36u <<< 26)
+                 ||| (0x3Du <<< 17)
+                 ||| (uint32 (off &&& 0xFFFF))
+        let w1 = (uint32 (vdst &&& 0xFF) <<< 24) ||| uint32 (vsrc &&& 0xFF)
+        [w0; w1]
+    | Instr.VWmmaF32_16x16x16_F16(vdst, s0, s1, s2) ->
+        let w0 = (0x33u <<< 26) ||| (0x40u <<< 16) ||| uint32 (vdst &&& 0xFF)
+        let w1 = uint32 (256 + (s0 &&& 0xFF))
+                 ||| (uint32 (256 + (s1 &&& 0xFF)) <<< 9)
+                 ||| (uint32 (256 + (s2 &&& 0xFF)) <<< 18)
         [w0; w1]
     | Instr.VCmpEqU32(s0, v1)            -> mkVopc 0xCAu s0 v1
     | Instr.SLshlB32(d, s0, s1)

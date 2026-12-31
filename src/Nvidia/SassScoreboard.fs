@@ -175,6 +175,15 @@ let footprint (arch: SmArch) (inst: SassInst) : Footprint =
         rGpr ra
         wGpr rd
         fixedLat <- info.CvtLatency
+    | Hmma (rd, ra, rb, rc, _, _, shapeK, _) ->
+        let aRegs = if shapeK >= 16 then 4 else 2
+        let bRegs = if shapeK >= 16 then 2 else 1
+        rGprSpan ra aRegs
+        rGprSpan rb bRegs
+        rGprSpan rc 4
+        wGprSpan rd 4
+        isVarLat <- true
+        hasAsyncSrc <- true
     | Ldg (rd, ra, _, width, is64, _, _) ->
         rGprSpan ra (if is64 then 2 else 1)
         wGprSpan rd (MemWidth.regCount width)

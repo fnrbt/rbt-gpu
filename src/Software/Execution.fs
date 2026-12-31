@@ -107,10 +107,69 @@ let private un op t tx (x:Vector4) =
     match op with
     | UnOp.Length -> scalar (sqrt (dot (width tx) x x))
     | UnOp.Normalize -> Vector4.Divide(x, sqrt (dot (width tx) x x))
+    | UnOp.UnpackHalf2x16 ->
+        let u = bits x.X
+        let lo = f16BitsToF32 (uint16 (u &&& 0xFFFFu))
+        let hi = f16BitsToF32 (uint16 (u >>> 16))
+        Vector4(lo, hi, 0f, 0f)
+    | UnOp.PackHalf2x16 ->
+        let lo = uint32 (f32ToF16Bits x.X)
+        let hi = uint32 (f32ToF16Bits x.Y)
+        scalar (word (lo ||| (hi <<< 16)))
+    | UnOp.UnpackBfloat2x16 ->
+        let u = bits x.X
+        let lo = bf16BitsToF32 (uint16 (u &&& 0xFFFFu))
+        let hi = bf16BitsToF32 (uint16 (u >>> 16))
+        Vector4(lo, hi, 0f, 0f)
+    | UnOp.UnpackInt8x4 ->
+        let u = bits x.X
+        let s8 (b: uint32) =
+            let v = int (b &&& 0xFFu)
+            float32 (if v >= 128 then v - 256 else v)
+        Vector4(s8 u, s8 (u >>> 8), s8 (u >>> 16), s8 (u >>> 24))
     | _ ->
         let mutable v = Vector4.Zero
         for i = 0 to width t-1 do v[i] <- unary (kind tx) op x[i]
         v
+
+let private evalLaneMma (prec: MmaPrecision) (ta: Ty) (a: Vector4) (b: Vector4) (c: Vector4) : Vector4 =
+    let n = width ta
+    match prec with
+    | MmaPrecision.F32 ->
+        let mutable acc = c.X
+        for i = 0 to n - 1 do acc <- acc + a[i] * b[i]
+        scalar acc
+    | MmaPrecision.F16F32 ->
+        let mutable acc = c.X
+        for i = 0 to n - 1 do
+            let ua, ub = bits a[i], bits b[i]
+            let a0 = f16BitsToF32 (uint16 (ua &&& 0xFFFFu))
+            let a1 = f16BitsToF32 (uint16 (ua >>> 16))
+            let b0 = f16BitsToF32 (uint16 (ub &&& 0xFFFFu))
+            let b1 = f16BitsToF32 (uint16 (ub >>> 16))
+            acc <- acc + a0 * b0 + a1 * b1
+        scalar acc
+    | MmaPrecision.Bf16F32 ->
+        let mutable acc = c.X
+        for i = 0 to n - 1 do
+            let ua, ub = bits a[i], bits b[i]
+            let a0 = bf16BitsToF32 (uint16 (ua &&& 0xFFFFu))
+            let a1 = bf16BitsToF32 (uint16 (ua >>> 16))
+            let b0 = bf16BitsToF32 (uint16 (ub &&& 0xFFFFu))
+            let b1 = bf16BitsToF32 (uint16 (ub >>> 16))
+            acc <- acc + a0 * b0 + a1 * b1
+        scalar acc
+    | MmaPrecision.Int8I32 ->
+        let mutable acc = integer c.X
+        let s8 (u: uint32) = let v = int (u &&& 0xFFu) in if v >= 128 then v - 256 else v
+        for i = 0 to n - 1 do
+            let ua, ub = bits a[i], bits b[i]
+            acc <- acc
+                + s8 ua * s8 ub
+                + s8 (ua >>> 8) * s8 (ub >>> 8)
+                + s8 (ua >>> 16) * s8 (ub >>> 16)
+                + s8 (ua >>> 24) * s8 (ub >>> 24)
+        scalar (word (uint32 acc))
 
 let private atomic (mem:Slice) offset t op operand helper =
     require ((offset ||| mem.Start) &&& 3 = 0) "Misaligned atomic access"
@@ -155,12 +214,18 @@ type Lane(shader:Shader) =
             let struct(a,bg,c) = l.Group
             let struct(nx,ny,nz) = l.Groups
             let sx,sy,sz = match stage with Compute size -> size | _ -> invalidOp "Expected compute shader"
+            let wgSize = sx * sy * sz
+            let sgSize = min 32 wgSize
+            let lid = (z * sy + y) * sx + x
             let v =
                 match b with
                 | Builtin.WorkitemIdX -> x | Builtin.WorkitemIdY -> y | Builtin.WorkitemIdZ -> z
                 | Builtin.WorkgroupIdX -> a | Builtin.WorkgroupIdY -> bg | Builtin.WorkgroupIdZ -> c
                 | Builtin.GlobalInvocationIdX -> a*sx+x | Builtin.GlobalInvocationIdY -> bg*sy+y | Builtin.GlobalInvocationIdZ -> c*sz+z
                 | Builtin.NumWorkgroupsX -> nx | Builtin.NumWorkgroupsY -> ny | Builtin.NumWorkgroupsZ -> nz
+                | Builtin.SubgroupId -> lid / sgSize
+                | Builtin.SubgroupLocalInvocationId -> lid % sgSize
+                | Builtin.SubgroupSize -> sgSize
                 | _ -> invalidOp "Unexpected builtin"
             scalar (word (uint32 v))
 
@@ -187,7 +252,7 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
     let mutable pause = false
     while pc < p.Code.Length && not pause do
         lane.Steps <- lane.Steps+1
-        require (lane.Steps <= 10000000) "Shader invocation exceeded instruction budget"
+        require (lane.Steps <= 50000000) "Shader invocation exceeded instruction budget"
         let mutable next = pc+1
         match p.Code[pc] with
         | Instr.Const(v,_,_) -> r[v] <- p.Constants[v]
@@ -252,7 +317,11 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
         | Instr.SampleTextureWithSampler(v,_,b,s,c) when not p.Quad ->
             let layer = if width p.Types[c] >= 3 then int (round r[c].Z) else 0
             r[v] <- sample (textureLayer bindings b layer) (sampler bindings s) r[c] 0f
-        | Instr.SampleTexture _ | Instr.SampleTextureWithSampler _ | Instr.Dfdx _ | Instr.Dfdy _ | Instr.Barrier ->
+        | Instr.MatrixMulAcc(v,_,prec,shape,a,b,c) when shape.M = 1 && shape.N = 1 ->
+            r[v] <- evalLaneMma prec p.Types[a] r[a] r[b] r[c]
+        | Instr.SampleTexture _ | Instr.SampleTextureWithSampler _ | Instr.Dfdx _ | Instr.Dfdy _ | Instr.Barrier
+        | Instr.SubgroupShuffle _ | Instr.SubgroupAdd _ | Instr.SubgroupMax _ | Instr.SubgroupBroadcast _
+        | Instr.MatrixMulAcc _ ->
             pause <- true
             next <- pc
         | Instr.Loop _ -> ()
@@ -280,22 +349,149 @@ let run p bindings shared (lanes:Lane[]) =
         for l in lanes do require (l.PC = pc) "Divergent workgroup barrier or fragment derivative"
         if pc = p.Code.Length then running <- false
         else
-            for i = 0 to lanes.Length-1 do
-                let l = lanes[i]
-                match p.Code[pc] with
-                | Instr.Barrier -> ()
-                | Instr.Dfdx(v,_,x) -> l.Reg[v] <- derivative lanes i 1 x
-                | Instr.Dfdy(v,_,x) -> l.Reg[v] <- derivative lanes i 2 x
-                | (Instr.SampleTexture(v,_,b,c) | Instr.SampleTextureWithSampler(v,_,b,_,c)) as ins ->
-                    let layer = if width p.Types[c] >= 3 then int (round l.Reg[c].Z) else 0
-                    let t = textureLayer bindings b layer
-                    let s = sampler bindings (match ins with Instr.SampleTextureWithSampler(_,_,_,sb,_) -> sb | _ -> b)
-                    let scale = Vector4(float32 t.Width,float32 t.Height,0f,0f)
-                    let dx,dy = Vector4.Multiply(derivative lanes i 1 c, scale), Vector4.Multiply(derivative lanes i 2 c, scale)
-                    let rho = max (dx.LengthSquared()) (dy.LengthSquared())
-                    l.Reg[v] <- sample t s l.Reg[c] (rho-1f)
-                | _ -> invalidOp "Unexpected synchronization point"
-                l.PC <- pc+1
+            let sgSize = min 32 lanes.Length
+            match p.Code[pc] with
+            | Instr.SubgroupShuffle(v, _, mode, x, laneArg) ->
+                let snapshot = Array.init lanes.Length (fun k -> lanes[k].Reg[x])
+                for i = 0 to lanes.Length - 1 do
+                    let sgStart = (i / sgSize) * sgSize
+                    let sgCount = min sgSize (lanes.Length - sgStart)
+                    let local = i - sgStart
+                    let arg = integer lanes[i].Reg[laneArg].X
+                    let src =
+                        match mode with
+                        | ShuffleMode.Idx  -> arg
+                        | ShuffleMode.Xor  -> local ^^^ arg
+                        | ShuffleMode.Down -> local + arg
+                        | ShuffleMode.Up   -> local - arg
+                    lanes[i].Reg[v] <- if src >= 0 && src < sgCount then snapshot[sgStart + src] else snapshot[i]
+                    lanes[i].PC <- pc + 1
+            | Instr.SubgroupBroadcast(v, _, x, laneArg) ->
+                let snapshot = Array.init lanes.Length (fun k -> lanes[k].Reg[x])
+                for i = 0 to lanes.Length - 1 do
+                    let sgStart = (i / sgSize) * sgSize
+                    let sgCount = min sgSize (lanes.Length - sgStart)
+                    let src = integer lanes[i].Reg[laneArg].X
+                    let clamped = if src >= 0 && src < sgCount then src else 0
+                    lanes[i].Reg[v] <- snapshot[sgStart + clamped]
+                    lanes[i].PC <- pc + 1
+            | Instr.SubgroupAdd(v, t, x) ->
+                let nComp = width t
+                let st = kind t
+                let mutable sgStart = 0
+                while sgStart < lanes.Length do
+                    let sgEnd = min lanes.Length (sgStart + sgSize)
+                    let mutable acc = Vector4.Zero
+                    for c = 0 to nComp - 1 do
+                        if st = F32 then
+                            let mutable s = 0f
+                            for k = sgStart to sgEnd - 1 do s <- s + lanes[k].Reg[x].[c]
+                            acc[c] <- s
+                        else
+                            let mutable s = 0u
+                            for k = sgStart to sgEnd - 1 do s <- s + bits lanes[k].Reg[x].[c]
+                            acc[c] <- word s
+                    for k = sgStart to sgEnd - 1 do
+                        lanes[k].Reg[v] <- acc
+                        lanes[k].PC <- pc + 1
+                    sgStart <- sgEnd
+            | Instr.SubgroupMax(v, t, x) ->
+                let nComp = width t
+                let st = kind t
+                let mutable sgStart = 0
+                while sgStart < lanes.Length do
+                    let sgEnd = min lanes.Length (sgStart + sgSize)
+                    let mutable acc = Vector4.Zero
+                    for c = 0 to nComp - 1 do
+                        if st = F32 then
+                            let mutable m = lanes[sgStart].Reg[x].[c]
+                            for k = sgStart + 1 to sgEnd - 1 do m <- singleMaxNumber m lanes[k].Reg[x].[c]
+                            acc[c] <- m
+                        elif st = I32 then
+                            let mutable m = integer lanes[sgStart].Reg[x].[c]
+                            for k = sgStart + 1 to sgEnd - 1 do m <- max m (integer lanes[k].Reg[x].[c])
+                            acc[c] <- word (uint32 m)
+                        else
+                            let mutable m = bits lanes[sgStart].Reg[x].[c]
+                            for k = sgStart + 1 to sgEnd - 1 do m <- max m (bits lanes[k].Reg[x].[c])
+                            acc[c] <- word m
+                    for k = sgStart to sgEnd - 1 do
+                        lanes[k].Reg[v] <- acc
+                        lanes[k].PC <- pc + 1
+                    sgStart <- sgEnd
+            | Instr.MatrixMulAcc(v, _, prec, shape, a, b, c) ->
+                // Cooperative warp-level tile MMA (default 16x8x16 exact NVIDIA HMMA.16816.F32 layout).
+                let decodeHalf (u: uint32) =
+                    match prec with
+                    | MmaPrecision.Bf16F32 -> bf16BitsToF32 (uint16 (u &&& 0xFFFFu)), bf16BitsToF32 (uint16 (u >>> 16))
+                    | _ -> f16BitsToF32 (uint16 (u &&& 0xFFFFu)), f16BitsToF32 (uint16 (u >>> 16))
+                let mutable sgStart = 0
+                while sgStart < lanes.Length do
+                    let sgEnd = min lanes.Length (sgStart + 32)
+                    let sgCount = sgEnd - sgStart
+                    if shape.M = 16 && shape.N = 8 && shape.K = 16 && sgCount = 32 then
+                        let matA = Array.zeroCreate<float32> (16 * 16)
+                        let matB = Array.zeroCreate<float32> (16 * 8)
+                        for laneIdx = 0 to 31 do
+                            let g = laneIdx / 4
+                            let t = laneIdx % 4
+                            let ra = lanes[sgStart + laneIdx].Reg[a]
+                            let rb = lanes[sgStart + laneIdx].Reg[b]
+                            let a00, a01 = decodeHalf (bits ra.X)
+                            let a10, a11 = decodeHalf (bits ra.Y)
+                            let a20, a21 = decodeHalf (bits ra.Z)
+                            let a30, a31 = decodeHalf (bits ra.W)
+                            matA[g * 16 + t * 2] <- a00
+                            matA[g * 16 + t * 2 + 1] <- a01
+                            matA[(g + 8) * 16 + t * 2] <- a10
+                            matA[(g + 8) * 16 + t * 2 + 1] <- a11
+                            matA[g * 16 + t * 2 + 8] <- a20
+                            matA[g * 16 + t * 2 + 9] <- a21
+                            matA[(g + 8) * 16 + t * 2 + 8] <- a30
+                            matA[(g + 8) * 16 + t * 2 + 9] <- a31
+                            let b00, b01 = decodeHalf (bits rb.X)
+                            let b10, b11 = decodeHalf (bits rb.Y)
+                            matB[(t * 2) * 8 + g] <- b00
+                            matB[(t * 2 + 1) * 8 + g] <- b01
+                            matB[(t * 2 + 8) * 8 + g] <- b10
+                            matB[(t * 2 + 9) * 8 + g] <- b11
+                        for laneIdx = 0 to 31 do
+                            let g = laneIdx / 4
+                            let t = laneIdx % 4
+                            let rc = lanes[sgStart + laneIdx].Reg[c]
+                            let dotRC row col =
+                                let mutable acc = 0f
+                                for kk = 0 to 15 do acc <- acc + matA[row * 16 + kk] * matB[kk * 8 + col]
+                                acc
+                            let d0 = rc.X + dotRC g (t * 2)
+                            let d1 = rc.Y + dotRC g (t * 2 + 1)
+                            let d2 = rc.Z + dotRC (g + 8) (t * 2)
+                            let d3 = rc.W + dotRC (g + 8) (t * 2 + 1)
+                            lanes[sgStart + laneIdx].Reg[v] <- Vector4(d0, d1, d2, d3)
+                            lanes[sgStart + laneIdx].PC <- pc + 1
+                    else
+                        for laneIdx = 0 to sgCount - 1 do
+                            let l = lanes[sgStart + laneIdx]
+                            l.Reg[v] <- evalLaneMma prec p.Types[a] l.Reg[a] l.Reg[b] l.Reg[c]
+                            l.PC <- pc + 1
+                    sgStart <- sgEnd
+            | _ ->
+                for i = 0 to lanes.Length-1 do
+                    let l = lanes[i]
+                    match p.Code[pc] with
+                    | Instr.Barrier -> ()
+                    | Instr.Dfdx(v,_,x) -> l.Reg[v] <- derivative lanes i 1 x
+                    | Instr.Dfdy(v,_,x) -> l.Reg[v] <- derivative lanes i 2 x
+                    | (Instr.SampleTexture(v,_,b,c) | Instr.SampleTextureWithSampler(v,_,b,_,c)) as ins ->
+                        let layer = if width p.Types[c] >= 3 then int (round l.Reg[c].Z) else 0
+                        let t = textureLayer bindings b layer
+                        let s = sampler bindings (match ins with Instr.SampleTextureWithSampler(_,_,_,sb,_) -> sb | _ -> b)
+                        let scale = Vector4(float32 t.Width,float32 t.Height,0f,0f)
+                        let dx,dy = Vector4.Multiply(derivative lanes i 1 c, scale), Vector4.Multiply(derivative lanes i 2 c, scale)
+                        let rho = max (dx.LengthSquared()) (dy.LengthSquared())
+                        l.Reg[v] <- sample t s l.Reg[c] (rho-1f)
+                    | _ -> invalidOp "Unexpected synchronization point"
+                    l.PC <- pc+1
 
 let dispatch (p:Shader) bindings nx ny nz =
     let x,y,z = match p.Kernel.Stage with Compute size -> size | _ -> invalidOp "Not a compute pipeline"

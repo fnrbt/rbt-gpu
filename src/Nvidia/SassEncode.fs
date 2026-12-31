@@ -52,6 +52,7 @@ module Opcode =
     let [<Literal>] Frnd      = 0x307u
     let [<Literal>] Mufu      = 0x308u
     let [<Literal>] Shfl      = 0x389u
+    let [<Literal>] Hmma      = 0x723u // SM80/SM86/SM89/SM120 Tensor Core HMMA.16816.F32
 
     // Memory & Constant
     let [<Literal>] LdgSm75   = 0x381u
@@ -244,6 +245,21 @@ let encode (arch: SmArch) (inst: SassInst) : SassWord =
     | Frnd (rd, ra, rnd) ->
         lo <- lo ||| uint64 Opcode.Frnd ||| field rd 0xFFUL 16 ||| field ra 0xFFUL 24
         hi <- hi ||| field (int rnd) 0x3UL 19
+
+    | Hmma (rd, ra, rb, rc, shapeM, shapeN, shapeK, isBf16) ->
+        let shapeCode =
+            if shapeM = 16 && shapeN = 8 && shapeK = 16 then 2
+            elif shapeM = 16 && shapeN = 8 && shapeK = 8 then 1
+            else 0
+        lo <- lo
+            ||| uint64 Opcode.Hmma
+            ||| field rd 0xFFUL 16
+            ||| field ra 0xFFUL 24
+            ||| field rb 0xFFUL 32
+        hi <- hi
+            ||| field rc 0xFFUL 0
+            ||| field shapeCode 0x7UL 8
+            ||| bit isBf16 12
 
     | Ldg (rd, ra, immOff, width, is64Addr, scope, cacheHint) ->
         let op = if isAmperePlus arch then Opcode.LdgSm80 else Opcode.LdgSm75

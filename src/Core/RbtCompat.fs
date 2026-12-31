@@ -122,6 +122,75 @@ let int32BitsToSingle (bits: int32) : float32 =
 let uint32BitsToSingle (bits: uint32) : float32 =
     int32BitsToSingle (int32 bits)
 
+/// Exact IEEE-754 binary16 (FP16) bits -> binary32 float32.
+let f16BitsToF32 (h: uint16) : float32 =
+    let sign = uint32 (h >>> 15) <<< 31
+    let exp = int ((h >>> 10) &&& 0x1Fus)
+    let frac = uint32 (h &&& 0x3FFus)
+    let u =
+        if exp = 0 then
+            if frac = 0u then sign
+            else
+                let mutable f = frac
+                let mutable e = 127 - 14
+                while (f &&& 0x400u) = 0u do
+                    f <- f <<< 1
+                    e <- e - 1
+                sign ||| (uint32 e <<< 23) ||| ((f &&& 0x3FFu) <<< 13)
+        elif exp = 31 then
+            if frac = 0u then sign ||| 0x7F800000u
+            else sign ||| 0x7FC00000u ||| (frac <<< 13)
+        else
+            sign ||| (uint32 (exp - 15 + 127) <<< 23) ||| (frac <<< 13)
+    uint32BitsToSingle u
+
+/// Exact binary32 float32 -> IEEE-754 binary16 (FP16) bits (round-to-nearest-even).
+let f32ToF16Bits (x: float32) : uint16 =
+    let u = singleToUInt32Bits x
+    let sign = uint16 ((u >>> 16) &&& 0x8000u)
+    let exp = int ((u >>> 23) &&& 0xFFu)
+    let frac = u &&& 0x7FFFFFu
+    if exp = 0xFF then
+        if frac = 0u then sign ||| 0x7C00us
+        else sign ||| 0x7E00us ||| uint16 (frac >>> 13)
+    else
+        let e16 = exp - 127 + 15
+        if e16 >= 31 then
+            sign ||| 0x7C00us
+        elif e16 <= 0 then
+            if e16 < -10 then sign
+            else
+                let mant = 0x800000u ||| frac
+                let shift = 14 - e16
+                let q = mant >>> shift
+                let rem = mant &&& ((1u <<< shift) - 1u)
+                let half = 1u <<< (shift - 1)
+                let rounded = if rem > half || (rem = half && (q &&& 1u) <> 0u) then q + 1u else q
+                sign ||| uint16 rounded
+        else
+            let q = frac >>> 13
+            let rem = frac &&& 0x1FFFu
+            let rounded = if rem > 0x1000u || (rem = 0x1000u && (q &&& 1u) <> 0u) then q + 1u else q
+            if rounded >= 0x400u then
+                if e16 + 1 >= 31 then sign ||| 0x7C00us
+                else sign ||| (uint16 (e16 + 1) <<< 10)
+            else
+                sign ||| (uint16 e16 <<< 10) ||| uint16 rounded
+
+/// Exact bfloat16 (BF16) bits -> binary32 float32.
+let bf16BitsToF32 (b: uint16) : float32 =
+    uint32BitsToSingle (uint32 b <<< 16)
+
+/// Exact binary32 float32 -> bfloat16 (BF16) bits (round-to-nearest-even).
+let f32ToBf16Bits (x: float32) : uint16 =
+    let u = singleToUInt32Bits x
+    if ((u >>> 23) &&& 0xFFu) = 0xFFu && (u &&& 0x7FFFFFu) <> 0u then
+        uint16 ((u >>> 16) ||| 0x40u) // preserve NaN
+    else
+        let lsb = (u >>> 16) &&& 1u
+        let rounding = 0x7FFFu + lsb
+        uint16 ((u + rounding) >>> 16)
+
 let readF32LE (b: byte[]) (off: int) : float32 =
     int32BitsToSingle (readI32LE b off)
 

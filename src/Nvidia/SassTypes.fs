@@ -263,6 +263,8 @@ type SassOp =
     | I2f   of rd: int * ra: int * srcSigned: bool * rnd: RoundMode
     | F2i   of rd: int * ra: int * dstSigned: bool * rnd: RoundMode
     | Frnd  of rd: int * ra: int * rnd: RoundMode
+    // Tensor Core Matrix Multiply-Accumulate (HMMA.16816.F32 / BF16, SM75..SM120)
+    | Hmma  of rd: int * ra: int * rb: int * rc: int * shapeM: int * shapeN: int * shapeK: int * isBf16: bool
     // Memory & Constant
     | Ldg   of rd: int * ra: int * immOff: int * width: MemWidth * is64Addr: bool * scope: MemScope * cacheHint: int
     | Stg   of ra: int * rb: int * immOff: int * width: MemWidth * is64Addr: bool * scope: MemScope * cacheHint: int
@@ -370,3 +372,29 @@ module FloatBits =
 #else
         System.BitConverter.UInt32BitsToSingle u
 #endif
+
+    /// Exact IEEE-754 binary16 (FP16) bits -> float32 (freestanding).
+    let f16ToF32 (h: uint16) : float32 =
+        let sign = uint32 (h >>> 15) <<< 31
+        let exp = int ((h >>> 10) &&& 0x1Fus)
+        let frac = uint32 (h &&& 0x3FFus)
+        let u =
+            if exp = 0 then
+                if frac = 0u then sign
+                else
+                    let mutable f = frac
+                    let mutable e = 127 - 14
+                    while (f &&& 0x400u) = 0u do
+                        f <- f <<< 1
+                        e <- e - 1
+                    sign ||| (uint32 e <<< 23) ||| ((f &&& 0x3FFu) <<< 13)
+            elif exp = 31 then
+                if frac = 0u then sign ||| 0x7F800000u
+                else sign ||| 0x7FC00000u ||| (frac <<< 13)
+            else
+                sign ||| (uint32 (exp - 15 + 127) <<< 23) ||| (frac <<< 13)
+        u32ToF32 u
+
+    /// Exact bfloat16 (BF16) bits -> float32 (freestanding).
+    let bf16ToF32 (b: uint16) : float32 =
+        u32ToF32 (uint32 b <<< 16)

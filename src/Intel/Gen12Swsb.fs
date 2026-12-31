@@ -64,6 +64,16 @@ let footprint (inst: Inst) : int list * int list =
         add reads inst.Src0 mlen
         add reads inst.Src1 exMlen
         add writes inst.Dst rlen
+    | Format.Dpas ->
+        let rcnt = max 1 inst.DpasRCount
+        let sdep = max 1 inst.DpasSDepth
+        let add (set: HashSet<int>) (o: Operand) n =
+            if o.File = File.Grf then
+                for r in o.Nr .. min 127 (o.Nr + n - 1) do set.Add r |> ignore
+        add reads inst.Src0 rcnt
+        add reads inst.Src1 sdep
+        add reads inst.Src2 (max 1 ((rcnt + 1) / 2))
+        add writes inst.Dst rcnt
     | Format.OneSrc | Format.TwoSrc | Format.ThreeSrc ->
         let three = (fmt = Format.ThreeSrc)
         for k in 0 .. numSources inst - 1 do

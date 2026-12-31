@@ -381,7 +381,12 @@ and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 
         | Gpu.Ir.Instr.LoadShared(_, t, _)
         | Gpu.Ir.Instr.AtomicBuffer(_, t, _, _, _, _)
         | Gpu.Ir.Instr.AtomicShared(_, t, _, _, _)
-        | Gpu.Ir.Instr.LoadImage(_, t, _, _) -> typeBytes t
+        | Gpu.Ir.Instr.LoadImage(_, t, _, _)
+        | Gpu.Ir.Instr.SubgroupShuffle(_, t, _, _, _)
+        | Gpu.Ir.Instr.SubgroupAdd(_, t, _)
+        | Gpu.Ir.Instr.SubgroupMax(_, t, _)
+        | Gpu.Ir.Instr.SubgroupBroadcast(_, t, _, _)
+        | Gpu.Ir.Instr.MatrixMulAcc(_, t, _, _, _, _, _) -> typeBytes t
         | _ -> 0UL
     128UL + operands
 

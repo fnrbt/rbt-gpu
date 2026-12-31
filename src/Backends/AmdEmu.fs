@@ -456,6 +456,56 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 w.Vgpr.[lane, vdst] <- Gpu.RbtCompat.readU32LE w.Lds addr
         w.Pc <- w.Pc + 1; true
 
+    | Instr.DsSwizzleB32(vdst, vsrc, off) ->
+        let snap = Array.init waveSize (fun l -> w.Vgpr.[l, vsrc])
+        let bitMode = (off &&& 0x8000) <> 0
+        for lane in 0 .. waveSize - 1 do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let groupBase = lane &&& (~~~31)
+                let local = lane &&& 31
+                let srcLocal =
+                    if bitMode then
+                        let andM = off &&& 0x1F
+                        let orM  = (off >>> 5) &&& 0x1F
+                        let xorM = (off >>> 10) &&& 0x1F
+                        ((local &&& andM) ||| orM) ^^^ xorM
+                    else
+                        // QDMode: permute within 4-lane quads
+                        let q = local &&& 3
+                        let sel = (off >>> (q * 2)) &&& 3
+                        (local &&& (~~~3)) ||| sel
+                w.Vgpr.[lane, vdst] <- snap.[groupBase + srcLocal]
+        w.Pc <- w.Pc + 1; true
+
+    | Instr.VWmmaF32_16x16x16_F16(vdst, s0, s1, s2) ->
+        // Exact RDNA3 Wave32 16x16x16 FP16->FP32 WMMA across lanes 0..31:
+        // A[16,16] row-major: lane l%16 holds row l%16, 8x uint32 = 16x fp16 (s0..s0+7)
+        // B[16,16] col-major: lane l%16 holds col l%16, 8x uint32 = 16x fp16 (s1..s1+7)
+        // C/D[16,16] f32: lane l holds col = l%16, rows (l/16) + 2*k for k=0..7 in v[vdst+k]
+        let matA = Array.zeroCreate<float32> (16 * 16)
+        let matB = Array.zeroCreate<float32> (16 * 16)
+        for m = 0 to 15 do
+            for k = 0 to 7 do
+                let ua = w.Vgpr.[m, s0 + k]
+                matA.[m * 16 + k * 2]     <- Gpu.RbtCompat.f16BitsToF32 (uint16 (ua &&& 0xFFFFu))
+                matA.[m * 16 + k * 2 + 1] <- Gpu.RbtCompat.f16BitsToF32 (uint16 (ua >>> 16))
+        for n = 0 to 15 do
+            for k = 0 to 7 do
+                let ub = w.Vgpr.[n, s1 + k]
+                matB.[(k * 2) * 16 + n]     <- Gpu.RbtCompat.f16BitsToF32 (uint16 (ub &&& 0xFFFFu))
+                matB.[(k * 2 + 1) * 16 + n] <- Gpu.RbtCompat.f16BitsToF32 (uint16 (ub >>> 16))
+        for lane = 0 to min 31 (waveSize - 1) do
+            if (w.Exec >>> lane) &&& 1uL = 1uL then
+                let col = lane &&& 15
+                let half = lane >>> 4
+                for r = 0 to 7 do
+                    let row = r * 2 + half
+                    let mutable acc = Gpu.RbtCompat.uint32BitsToSingle w.Vgpr.[lane, s2 + r]
+                    for kk = 0 to 15 do
+                        acc <- acc + matA.[row * 16 + kk] * matB.[kk * 16 + col]
+                    w.Vgpr.[lane, vdst + r] <- Gpu.RbtCompat.singleToUInt32Bits acc
+        w.Pc <- w.Pc + 1; true
+
     | Instr.SCBranchExecz simm16 ->
         if w.Exec = 0uL
         then w.Pc <- branchTarget p w.Pc simm16

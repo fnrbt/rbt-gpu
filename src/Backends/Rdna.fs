@@ -363,6 +363,15 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
         | Builtin.GlobalInvocationIdY -> globalId "y" sy
         | Builtin.GlobalInvocationIdZ -> globalId "z" sz
         | Builtin.NumWorkgroupsX -> "%nx" | Builtin.NumWorkgroupsY -> "%ny" | Builtin.NumWorkgroupsZ -> "%nz"
+        | Builtin.SubgroupSize -> "32"
+        | Builtin.SubgroupLocalInvocationId ->
+            intrinsic "amdgcn.mbcnt.lo" "i32" "i32, i32" "i32 -1, i32 0"
+        | Builtin.SubgroupId ->
+            let yz = emit ("mul i32 " + item "z" + ", " + string sy)
+            let row = emit ("add i32 " + yz + ", " + item "y")
+            let st = emit ("mul i32 " + row + ", " + string sx)
+            let flat = emit ("add i32 " + st + ", " + item "x")
+            emit ("lshr i32 " + flat + ", 5")
         | _ -> reject ("unsupported compute builtin " + Print.builtin b)
     let addresses = args |> Array.mapi (fun i arg -> arg, "%arg" + string i) |> dict
     let pointer arg off lane =
@@ -426,7 +435,34 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
                         values.Add(v, (result, arrayMap2 (binary operand op) xs ys))
                 | Instr.Un(v, ty, op, a) ->
                     let t, xs = get a
-                    define v ty (Array.map (unary t (fst (shape ty)) op) xs)
+                    match op with
+                    | UnOp.UnpackHalf2x16 ->
+                        let v2h = emit ("bitcast i32 " + xs.[0] + " to <2 x half>")
+                        let v2f = emit ("fpext <2 x half> " + v2h + " to <2 x float>")
+                        let f0 = emit ("extractelement <2 x float> " + v2f + ", i32 0")
+                        let f1 = emit ("extractelement <2 x float> " + v2f + ", i32 1")
+                        define v ty [| f0; f1 |]
+                    | UnOp.PackHalf2x16 ->
+                        let h0 = emit ("fptrunc float " + xs.[0] + " to half")
+                        let h1 = emit ("fptrunc float " + xs.[1] + " to half")
+                        let v0 = emit ("insertelement <2 x half> undef, half " + h0 + ", i32 0")
+                        let v1 = emit ("insertelement <2 x half> " + v0 + ", half " + h1 + ", i32 1")
+                        let u = emit ("bitcast <2 x half> " + v1 + " to i32")
+                        define v ty [| u |]
+                    | UnOp.UnpackBfloat2x16 ->
+                        let lo = emit ("shl i32 " + xs.[0] + ", 16")
+                        let hi = emit ("and i32 " + xs.[0] + ", -65536")
+                        let f0 = emit ("bitcast i32 " + lo + " to float")
+                        let f1 = emit ("bitcast i32 " + hi + " to float")
+                        define v ty [| f0; f1 |]
+                    | UnOp.UnpackInt8x4 ->
+                        let extractF shL =
+                            let s1 = emit ("shl i32 " + xs.[0] + ", " + string shL)
+                            let s2 = emit ("ashr i32 " + s1 + ", 24")
+                            emit ("sitofp i32 " + s2 + " to float")
+                        define v ty [| extractF 24; extractF 16; extractF 8; extractF 0 |]
+                    | _ ->
+                        define v ty (Array.map (unary t (fst (shape ty)) op) xs)
                 | Instr.Compose(v, ty, ids) ->
                     let t, _ = shape ty
                     define v ty (ids |> List.toArray |> Array.collect (fun id ->
@@ -498,6 +534,116 @@ let private lower (k: Kernel) (sx, sy, sz) (args: Argument[]) =
                     line ("br label %" + (string (target)))
                     ended <- true
                 | Instr.Return -> line "ret void"; ended <- true
+                | Instr.SubgroupShuffle(v, ty, mode, x, laneArg) ->
+                    let t, xs = get x
+                    let _, lStr = one laneArg
+                    let toI32 (s: string) = if t = F32 then emit ("bitcast float " + s + " to i32") else s
+                    let fromI32 (s: string) = if t = F32 then emit ("bitcast i32 " + s + " to float") else s
+                    let shufOne (vStr: string) =
+                        let vi = toI32 vStr
+                        let resI =
+                            match mode with
+                            | ShuffleMode.Xor ->
+                                let myLane = builtin Builtin.SubgroupLocalInvocationId
+                                let srcLane = emit ("xor i32 " + myLane + ", " + lStr)
+                                let byteIdx = emit ("shl i32 " + srcLane + ", 2")
+                                intrinsic "amdgcn.ds.bpermute" "i32" "i32, i32" ("i32 " + byteIdx + ", i32 " + vi)
+                            | ShuffleMode.Idx ->
+                                let byteIdx = emit ("shl i32 " + lStr + ", 2")
+                                intrinsic "amdgcn.ds.bpermute" "i32" "i32, i32" ("i32 " + byteIdx + ", i32 " + vi)
+                            | ShuffleMode.Down ->
+                                let myLane = builtin Builtin.SubgroupLocalInvocationId
+                                let srcLane = emit ("add i32 " + myLane + ", " + lStr)
+                                let byteIdx = emit ("shl i32 " + srcLane + ", 2")
+                                intrinsic "amdgcn.ds.bpermute" "i32" "i32, i32" ("i32 " + byteIdx + ", i32 " + vi)
+                            | ShuffleMode.Up ->
+                                let myLane = builtin Builtin.SubgroupLocalInvocationId
+                                let srcLane = emit ("sub i32 " + myLane + ", " + lStr)
+                                let byteIdx = emit ("shl i32 " + srcLane + ", 2")
+                                intrinsic "amdgcn.ds.bpermute" "i32" "i32, i32" ("i32 " + byteIdx + ", i32 " + vi)
+                        fromI32 resI
+                    define v ty (Array.map shufOne xs)
+                | Instr.SubgroupBroadcast(v, ty, x, laneArg) ->
+                    let t, xs = get x
+                    let _, lStr = one laneArg
+                    let toI32 (s: string) = if t = F32 then emit ("bitcast float " + s + " to i32") else s
+                    let fromI32 (s: string) = if t = F32 then emit ("bitcast i32 " + s + " to float") else s
+                    define v ty (Array.map (fun s ->
+                        let r = intrinsic "amdgcn.readlane" "i32" "i32, i32" ("i32 " + toI32 s + ", i32 " + lStr)
+                        fromI32 r) xs)
+                | Instr.SubgroupAdd(v, ty, x) ->
+                    let t, xs = get x
+                    let toI32 (s: string) = if t = F32 then emit ("bitcast float " + s + " to i32") else s
+                    let fromI32 (s: string) = if t = F32 then emit ("bitcast i32 " + s + " to float") else s
+                    let reduceOne (init: string) =
+                        let mutable acc = init
+                        for xorM in [| 16; 8; 4; 2; 1 |] do
+                            let swzCtrl = 0x8000 ||| (xorM <<< 10) ||| 0x1F
+                            let peerI = intrinsic "amdgcn.ds.swizzle" "i32" "i32, i32" ("i32 " + toI32 acc + ", i32 " + string swzCtrl)
+                            let peer = fromI32 peerI
+                            acc <- binary t BinOp.Add acc peer
+                        acc
+                    define v ty (Array.map reduceOne xs)
+                | Instr.SubgroupMax(v, ty, x) ->
+                    let t, xs = get x
+                    let toI32 (s: string) = if t = F32 then emit ("bitcast float " + s + " to i32") else s
+                    let fromI32 (s: string) = if t = F32 then emit ("bitcast i32 " + s + " to float") else s
+                    let reduceOne (init: string) =
+                        let mutable acc = init
+                        for xorM in [| 16; 8; 4; 2; 1 |] do
+                            let swzCtrl = 0x8000 ||| (xorM <<< 10) ||| 0x1F
+                            let peerI = intrinsic "amdgcn.ds.swizzle" "i32" "i32, i32" ("i32 " + toI32 acc + ", i32 " + string swzCtrl)
+                            let peer = fromI32 peerI
+                            acc <- binary t BinOp.Max acc peer
+                        acc
+                    define v ty (Array.map reduceOne xs)
+                | Instr.MatrixMulAcc(v, ty, prec, mmaShape, a, bVal, c) ->
+                    let _, as' = get a
+                    let _, bs' = get bVal
+                    let _, cs' = get c
+                    if mmaShape.M = 16 && mmaShape.N = 16 && mmaShape.K = 16 && prec = MmaPrecision.F16F32 then
+                        // Emit RDNA3 WMMA intrinsic: @llvm.amdgcn.wmma.f32.16x16x16.f16
+                        let packVec16 (words: string[]) =
+                            let mutable vec = "undef"
+                            for i = 0 to min 7 (words.Length - 1) do
+                                let h2 = emit ("bitcast i32 " + words.[i] + " to <2 x half>")
+                                let h0 = emit ("extractelement <2 x half> " + h2 + ", i32 0")
+                                let h1 = emit ("extractelement <2 x half> " + h2 + ", i32 1")
+                                vec <- emit ("insertelement <16 x half> " + vec + ", half " + h0 + ", i32 " + string (i * 2))
+                                vec <- emit ("insertelement <16 x half> " + vec + ", half " + h1 + ", i32 " + string (i * 2 + 1))
+                            vec
+                        let packC8 (floats: string[]) =
+                            let mutable vec = "zeroinitializer"
+                            for i = 0 to min 7 (floats.Length - 1) do
+                                vec <- emit ("insertelement <8 x float> " + vec + ", float " + floats.[i] + ", i32 " + string i)
+                            vec
+                        let vA = packVec16 as'
+                        let vB = packVec16 bs'
+                        let vC = packC8 cs'
+                        let res8 = intrinsic "amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16" "<8 x float>" "<16 x half>, <16 x half>, <8 x float>" ("<16 x half> " + vA + ", <16 x half> " + vB + ", <8 x float> " + vC)
+                        let _, nOut = shape ty
+                        let out = Array.init nOut (fun i -> emit ("extractelement <8 x float> " + res8 + ", i32 " + string i))
+                        define v ty out
+                    else
+                        let mutable acc = cs'.[0]
+                        for i = 0 to as'.Length - 1 do
+                            match prec with
+                            | MmaPrecision.F32 ->
+                                let prod = binary F32 BinOp.Mul as'.[i] bs'.[i]
+                                acc <- binary F32 BinOp.Add acc prod
+                            | MmaPrecision.F16F32 ->
+                                let ha = emit ("fpext <2 x half> (bitcast i32 " + as'.[i] + " to <2 x half>) to <2 x float>")
+                                let hb = emit ("fpext <2 x half> (bitcast i32 " + bs'.[i] + " to <2 x half>) to <2 x float>")
+                                let a0 = emit ("extractelement <2 x float> " + ha + ", i32 0")
+                                let a1 = emit ("extractelement <2 x float> " + ha + ", i32 1")
+                                let b0 = emit ("extractelement <2 x float> " + hb + ", i32 0")
+                                let b1 = emit ("extractelement <2 x float> " + hb + ", i32 1")
+                                acc <- binary F32 BinOp.Add acc (binary F32 BinOp.Mul a0 b0)
+                                acc <- binary F32 BinOp.Add acc (binary F32 BinOp.Mul a1 b1)
+                            | _ ->
+                                let prod = binary F32 BinOp.Mul as'.[i] bs'.[i]
+                                acc <- binary F32 BinOp.Add acc prod
+                        define v ty (Array.create (snd (shape ty)) acc)
                 | _ -> reject "unsupported RDNA instruction"
         ended
     let threads = sx * sy * sz

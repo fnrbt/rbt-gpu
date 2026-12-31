@@ -66,6 +66,8 @@ let private writeUnOp (w: ByteWriter) (op: UnOp) =
         | UnOp.FToI -> 21uy | UnOp.FToU -> 22uy | UnOp.IToF -> 23uy | UnOp.UToF -> 24uy
         | UnOp.BitcastFToI -> 25uy | UnOp.BitcastIToF -> 26uy | UnOp.BitcastFToU -> 27uy | UnOp.BitcastUToF -> 28uy
         | UnOp.Length -> 29uy | UnOp.Normalize -> 30uy
+        | UnOp.UnpackHalf2x16 -> 31uy | UnOp.PackHalf2x16 -> 32uy
+        | UnOp.UnpackBfloat2x16 -> 33uy | UnOp.UnpackInt8x4 -> 34uy
     w.Write tag
 
 let private writeBuiltin (w: ByteWriter) (b: Builtin) =
@@ -78,12 +80,25 @@ let private writeBuiltin (w: ByteWriter) (b: Builtin) =
         | Builtin.VertexIndex -> 12uy | Builtin.InstanceIndex -> 13uy
         | Builtin.FragCoord -> 14uy | Builtin.FrontFacing -> 15uy
         | Builtin.Position -> 16uy | Builtin.FragDepth -> 17uy
+        | Builtin.SubgroupId -> 18uy | Builtin.SubgroupLocalInvocationId -> 19uy | Builtin.SubgroupSize -> 20uy
     w.Write tag
 
 let private writeAtomicOp (w: ByteWriter) (op: AtomicOp) =
     let tag =
         match op with
         | AAdd -> 0uy | AMin -> 1uy | AMax -> 2uy | AAnd -> 3uy | AOr -> 4uy | AXor -> 5uy | AXchg -> 6uy
+    w.Write tag
+
+let private writeShuffleMode (w: ByteWriter) (m: ShuffleMode) =
+    let tag =
+        match m with
+        | ShuffleMode.Idx -> 0uy | ShuffleMode.Xor -> 1uy | ShuffleMode.Down -> 2uy | ShuffleMode.Up -> 3uy
+    w.Write tag
+
+let private writeMmaPrecision (w: ByteWriter) (p: MmaPrecision) =
+    let tag =
+        match p with
+        | MmaPrecision.F16F32 -> 0uy | MmaPrecision.Bf16F32 -> 1uy | MmaPrecision.Int8I32 -> 2uy | MmaPrecision.F32 -> 3uy
     w.Write tag
 
 /// Where `encodeWithOffsets` wrote one float32 of an Instr.Const.
@@ -212,6 +227,18 @@ and private writeInstr (w: ByteWriter) (floats: ResizeArray<Float32Offset>) (ins
         if t <> Vec(F32, 4) then
             failwithf "IrBinary: invalid cube sample result type %s (expected Vec(F32, 4))" (Print.ty t)
         w.Write 40uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write dir
+    | Instr.SubgroupShuffle(v, t, mode, x, lane) ->
+        w.Write 41uy; w.Write v; writeTy w t; writeShuffleMode w mode; w.Write x; w.Write lane
+    | Instr.SubgroupAdd(v, t, x) ->
+        w.Write 42uy; w.Write v; writeTy w t; w.Write x
+    | Instr.SubgroupMax(v, t, x) ->
+        w.Write 43uy; w.Write v; writeTy w t; w.Write x
+    | Instr.SubgroupBroadcast(v, t, x, lane) ->
+        w.Write 44uy; w.Write v; writeTy w t; w.Write x; w.Write lane
+    | Instr.MatrixMulAcc(v, t, prec, shape, a, b, c) ->
+        w.Write 45uy; w.Write v; writeTy w t; writeMmaPrecision w prec
+        w.Write shape.M; w.Write shape.N; w.Write shape.K
+        w.Write a; w.Write b; w.Write c
 
 let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
     let w = ByteWriter()
@@ -346,6 +373,8 @@ let private readUnOp (r: Reader) : UnOp =
     | 21uy -> UnOp.FToI | 22uy -> UnOp.FToU | 23uy -> UnOp.IToF | 24uy -> UnOp.UToF
     | 25uy -> UnOp.BitcastFToI | 26uy -> UnOp.BitcastIToF | 27uy -> UnOp.BitcastFToU | 28uy -> UnOp.BitcastUToF
     | 29uy -> UnOp.Length | 30uy -> UnOp.Normalize
+    | 31uy -> UnOp.UnpackHalf2x16 | 32uy -> UnOp.PackHalf2x16
+    | 33uy -> UnOp.UnpackBfloat2x16 | 34uy -> UnOp.UnpackInt8x4
     | x -> bad (sprintf "unknown unop tag %d" x)
 
 let private readBuiltin (r: Reader) : Builtin =
@@ -357,12 +386,23 @@ let private readBuiltin (r: Reader) : Builtin =
     | 12uy -> Builtin.VertexIndex | 13uy -> Builtin.InstanceIndex
     | 14uy -> Builtin.FragCoord | 15uy -> Builtin.FrontFacing
     | 16uy -> Builtin.Position | 17uy -> Builtin.FragDepth
+    | 18uy -> Builtin.SubgroupId | 19uy -> Builtin.SubgroupLocalInvocationId | 20uy -> Builtin.SubgroupSize
     | x -> bad (sprintf "unknown builtin tag %d" x)
 
 let private readAtomicOp (r: Reader) : AtomicOp =
     match r.Byte() with
     | 0uy -> AAdd | 1uy -> AMin | 2uy -> AMax | 3uy -> AAnd | 4uy -> AOr | 5uy -> AXor | 6uy -> AXchg
     | x -> bad (sprintf "unknown atomic op tag %d" x)
+
+let private readShuffleMode (r: Reader) : ShuffleMode =
+    match r.Byte() with
+    | 0uy -> ShuffleMode.Idx | 1uy -> ShuffleMode.Xor | 2uy -> ShuffleMode.Down | 3uy -> ShuffleMode.Up
+    | x -> bad (sprintf "unknown shuffle mode tag %d" x)
+
+let private readMmaPrecision (r: Reader) : MmaPrecision =
+    match r.Byte() with
+    | 0uy -> MmaPrecision.F16F32 | 1uy -> MmaPrecision.Bf16F32 | 2uy -> MmaPrecision.Int8I32 | 3uy -> MmaPrecision.F32
+    | x -> bad (sprintf "unknown mma precision tag %d" x)
 
 let rec private readConst (depth: int) (r: Reader) : Const =
     if depth > MaxDepth then bad "const nesting exceeds max depth"
@@ -453,6 +493,23 @@ and private readInstr (depth: int) (totalInstrs: int ref) (r: Reader) : Instr =
     | 40uy ->
         let v = r.I32() in let t = readTy 0 r in let tb = r.I32() in let sb = r.I32()
         Instr.SampleCubeWithSampler(v, t, tb, sb, r.I32())
+    | 41uy ->
+        let v = r.I32() in let t = readTy 0 r in let mode = readShuffleMode r in let x = r.I32()
+        Instr.SubgroupShuffle(v, t, mode, x, r.I32())
+    | 42uy ->
+        let v = r.I32() in let t = readTy 0 r
+        Instr.SubgroupAdd(v, t, r.I32())
+    | 43uy ->
+        let v = r.I32() in let t = readTy 0 r
+        Instr.SubgroupMax(v, t, r.I32())
+    | 44uy ->
+        let v = r.I32() in let t = readTy 0 r in let x = r.I32()
+        Instr.SubgroupBroadcast(v, t, x, r.I32())
+    | 45uy ->
+        let v = r.I32() in let t = readTy 0 r in let prec = readMmaPrecision r
+        let m = r.I32() in let n = r.I32() in let k = r.I32()
+        let a = r.I32() in let b = r.I32() in let c = r.I32()
+        Instr.MatrixMulAcc(v, t, prec, { M = m; N = n; K = k }, a, b, c)
     | x -> bad (sprintf "unknown instruction tag %d" x)
 
 let decode (bytes: byte[]) : Result<Kernel, string> =

@@ -724,16 +724,21 @@ and private measureInstr (b: IrBudget) (depth: int) (instr: Gpu.Ir.Instr) : unit
     | Gpu.Ir.Instr.LoadInput(_, t, _)
     | Gpu.Ir.Instr.Dfdx(_, t, _)
     | Gpu.Ir.Instr.Dfdy(_, t, _)
-    | Gpu.Ir.Instr.LoadShared(_, t, _) -> measureTyped b t 9
+    | Gpu.Ir.Instr.LoadShared(_, t, _)
+    | Gpu.Ir.Instr.SubgroupAdd(_, t, _)
+    | Gpu.Ir.Instr.SubgroupMax(_, t, _) -> measureTyped b t 9
     | Gpu.Ir.Instr.Un(_, t, _, _) -> measureTyped b t 10
     | Gpu.Ir.Instr.Extract(_, t, _, _)
     | Gpu.Ir.Instr.LoadUniform(_, t, _, _)
     | Gpu.Ir.Instr.LoadBuffer(_, t, _, _)
     | Gpu.Ir.Instr.SampleTexture(_, t, _, _)
     | Gpu.Ir.Instr.TextureSize(_, t, _, _)
-    | Gpu.Ir.Instr.LoadImage(_, t, _, _) -> measureTyped b t 13
+    | Gpu.Ir.Instr.LoadImage(_, t, _, _)
+    | Gpu.Ir.Instr.SubgroupBroadcast(_, t, _, _) -> measureTyped b t 13
     | Gpu.Ir.Instr.Bin(_, t, _, _, _)
-    | Gpu.Ir.Instr.AtomicShared(_, t, _, _, _) -> measureTyped b t 14
+    | Gpu.Ir.Instr.AtomicShared(_, t, _, _, _)
+    | Gpu.Ir.Instr.SubgroupShuffle(_, t, _, _, _) -> measureTyped b t 14
+    | Gpu.Ir.Instr.MatrixMulAcc(_, t, _, _, _, _, _) -> measureTyped b t 30
     | Gpu.Ir.Instr.Insert(_, t, _, _, _)
     | Gpu.Ir.Instr.Select(_, t, _, _, _)
     | Gpu.Ir.Instr.LoadUniformOffset(_, t, _, _, _)

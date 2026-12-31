@@ -420,6 +420,63 @@ let private stepWarp (cfg: CtaLaunchConfig) (hooksOpt: GlobalMemHooks voption) (
             w.PC <- nextPC
             1
 
+        | Hmma (rd, ra, rb, rc, shapeM, shapeN, shapeK, isBf16) ->
+            // Exact 32-lane NVIDIA Tensor Core HMMA.16816.F32 (FP16 or BF16 inputs, FP32 accumulate)
+            let decode2 (u: uint32) =
+                if isBf16 then
+                    FloatBits.bf16ToF32 (uint16 (u &&& 0xFFFFu)), FloatBits.bf16ToF32 (uint16 (u >>> 16))
+                else
+                    FloatBits.f16ToF32 (uint16 (u &&& 0xFFFFu)), FloatBits.f16ToF32 (uint16 (u >>> 16))
+            if shapeM = 16 && shapeN = 8 && shapeK = 16 then
+                let matA = Array.zeroCreate<float32> (16 * 16)
+                let matB = Array.zeroCreate<float32> (16 * 8)
+                lane <- 0
+                while lane < 32 do
+                    let g = lane / 4
+                    let t = lane % 4
+                    let a00, a01 = decode2 (getReg w lane ra)
+                    let a10, a11 = decode2 (getReg w lane (ra + 1))
+                    let a20, a21 = decode2 (getReg w lane (ra + 2))
+                    let a30, a31 = decode2 (getReg w lane (ra + 3))
+                    matA.[g * 16 + t * 2] <- a00
+                    matA.[g * 16 + t * 2 + 1] <- a01
+                    matA.[(g + 8) * 16 + t * 2] <- a10
+                    matA.[(g + 8) * 16 + t * 2 + 1] <- a11
+                    matA.[g * 16 + t * 2 + 8] <- a20
+                    matA.[g * 16 + t * 2 + 9] <- a21
+                    matA.[(g + 8) * 16 + t * 2 + 8] <- a30
+                    matA.[(g + 8) * 16 + t * 2 + 9] <- a31
+                    let b00, b01 = decode2 (getReg w lane rb)
+                    let b10, b11 = decode2 (getReg w lane (rb + 1))
+                    matB.[(t * 2) * 8 + g] <- b00
+                    matB.[(t * 2 + 1) * 8 + g] <- b01
+                    matB.[(t * 2 + 8) * 8 + g] <- b10
+                    matB.[(t * 2 + 9) * 8 + g] <- b11
+                    lane <- lane + 1
+                lane <- 0
+                while lane < 32 do
+                    if (execMask &&& (1u <<< lane)) <> 0u then
+                        let g = lane / 4
+                        let t = lane % 4
+                        let dotRC row col =
+                            let mutable acc = 0.0f
+                            let mutable kk = 0
+                            while kk < 16 do
+                                acc <- acc + matA.[row * 16 + kk] * matB.[kk * 8 + col]
+                                kk <- kk + 1
+                            acc
+                        let d0 = u2f (getReg w lane rc) + dotRC g (t * 2)
+                        let d1 = u2f (getReg w lane (rc + 1)) + dotRC g (t * 2 + 1)
+                        let d2 = u2f (getReg w lane (rc + 2)) + dotRC (g + 8) (t * 2)
+                        let d3 = u2f (getReg w lane (rc + 3)) + dotRC (g + 8) (t * 2 + 1)
+                        setReg w lane rd (f2u d0)
+                        setReg w lane (rd + 1) (f2u d1)
+                        setReg w lane (rd + 2) (f2u d2)
+                        setReg w lane (rd + 3) (f2u d3)
+                    lane <- lane + 1
+            w.PC <- nextPC
+            1
+
         | _ ->
             // Per-lane data processing / memory instruction
             let mutable fault = -1

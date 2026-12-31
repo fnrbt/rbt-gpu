@@ -157,6 +157,12 @@ let compile (k:Kernel) =
                 | UnOp.IToF | UnOp.BitcastIToF -> conversion I32 F32
                 | UnOp.UToF | UnOp.BitcastUToF -> conversion U32 F32
                 | UnOp.Length -> require (kind types[x] = F32 && t = Scalar F32) "Invalid length"
+                | UnOp.UnpackHalf2x16 | UnOp.UnpackBfloat2x16 ->
+                    require (types[x] = Scalar U32 && t = Vec(F32, 2)) "Invalid half/bf16 unpack"
+                | UnOp.PackHalf2x16 ->
+                    require (types[x] = Vec(F32, 2) && t = Scalar U32) "Invalid half pack"
+                | UnOp.UnpackInt8x4 ->
+                    require (types[x] = Scalar U32 && t = Vec(F32, 4)) "Invalid int8x4 unpack"
                 | UnOp.Not -> conversion Bool Bool
                 | UnOp.BitNot -> require (kind t = I32 || kind t = U32) "Expected integer"; expect x t
                 | UnOp.Neg | UnOp.Abs | UnOp.Sign -> expect x t
@@ -221,6 +227,18 @@ let compile (k:Kernel) =
                 | Instr.TexelFetch(_,ty,_,_,l) -> define v ty; offset l
                 | _ -> ()
                 require (kind types[v] = F32 && width types[c] <= 3 && (kind types[c] = I32 || kind types[c] = U32)) "Invalid image access"
+            | Instr.SubgroupShuffle(v,t,_,x,lane) ->
+                require compute "SubgroupShuffle outside compute shader"
+                define v t; expect x t; offset lane
+            | Instr.SubgroupAdd(v,t,x) | Instr.SubgroupMax(v,t,x) ->
+                require compute "Subgroup reduction outside compute shader"
+                define v t; expect x t
+            | Instr.SubgroupBroadcast(v,t,x,lane) ->
+                require compute "SubgroupBroadcast outside compute shader"
+                define v t; expect x t; offset lane
+            | Instr.MatrixMulAcc(v,t,_,_,_,_,c) ->
+                require compute "MatrixMulAcc outside compute shader"
+                define v t; expect c t
         while scope.Count > outer do visible.Remove(scope.Pop()) |> ignore
     lower 0 (ResizeArray()) k.Body
     require (k.Stage <> Stage.Vertex || position) "Vertex shader does not write Position"

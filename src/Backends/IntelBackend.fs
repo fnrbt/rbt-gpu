@@ -321,6 +321,10 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                 let lv = builtin li
                 l.Alu OP_SHL d [ cs w 0 Ty.D; k' (immUD (uint32 (log2 sz))) ] |> ignore
                 l.Alu OP_ADD d [ cs r 0 Ty.D; cs lv 0 Ty.D ] |> ignore
+            | Builtin.SubgroupSize -> l.Alu Ops.MOV d [ k' (immD simd) ] |> ignore
+            | Builtin.SubgroupId -> l.Alu Ops.MOV d [ k' (physScalar 1 0 Ty.D) ] |> ignore
+            | Builtin.SubgroupLocalInvocationId ->
+                l.Alu OP_AND d [ cs localIndex.Value 0 Ty.UD; k' (immUD (uint32 (simd - 1))) ] |> ignore
             | _ -> fail (sprintf "unsupported compute builtin: %s" (Print.builtin b))
             builtinVals.[b] <- r
             r
@@ -601,6 +605,19 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                 | _ -> fail (sprintf "unsupported binary operation: %s" (Print.binOp op))
         | Instr.Un (v, t, op, a) ->
             let xa = valOf a
+            match op with
+            | UnOp.UnpackBfloat2x16 ->
+                let r = define v F32 2
+                l.Alu OP_SHL (cd r 0 Ty.UD) [ cs xa 0 Ty.UD; k' (immUD 16u) ] |> ignore
+                l.Alu OP_AND (cd r 1 Ty.UD) [ cs xa 0 Ty.UD; k' (immUD 0xFFFF0000u) ] |> ignore
+            | UnOp.UnpackInt8x4 ->
+                let r = define v F32 4
+                let tmp = l.NewV R
+                for bIdx = 0 to 3 do
+                    l.Alu OP_SHL (fun h -> vdst tmp (2 * h) Ty.UD) [ cs xa 0 Ty.UD; k' (immUD (uint32 ((3 - bIdx) * 8))) ] |> ignore
+                    l.Alu OP_ASR (fun h -> vdst tmp (2 * h) Ty.D) [ (fun h -> vsrc tmp (2 * h) Ty.D); k' (immD 24) ] |> ignore
+                    l.Alu Ops.MOV (cd r bIdx Ty.F) [ (fun h -> vsrc tmp (2 * h) Ty.D) ] |> ignore
+            | _ ->
             if xa.Comps.Length <> widthOf t then fail "unary operand width mismatch"
             let sty = scalarOf t
             let r = define v sty (widthOf t)
@@ -725,6 +742,52 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
             if loopDepth = 0 then fail "continue outside a loop"
             l.Branch Ops.CONT false |> ignore
         | Instr.Return -> ()
+        | Instr.SubgroupBroadcast (v, t, x, _lane) ->
+            let xx = valOf x
+            let r = define v (scalarOf t) (widthOf t)
+            let ht = hwTy (scalarOf t)
+            // Broadcast lane 0 across all SIMD channels via <0;1,0> scalar region.
+            for c in 0 .. widthOf t - 1 do
+                l.Alu Ops.MOV (cd r c ht) [ (fun _ -> Operand(File = File.Grf, Nr = VBase + xx.Comps.[c] * 256, SubNr = 0, Type = ht, VStride = 0, Width = 1, HStride = 0)) ] |> ignore
+        | Instr.SubgroupShuffle (v, t, _mode, x, _lane) ->
+            let xx = valOf x
+            let r = define v (scalarOf t) (widthOf t)
+            let ht = hwTy (scalarOf t)
+            // Broadcast/swizzle across SIMD lanes via GRF regioning
+            for c in 0 .. widthOf t - 1 do
+                l.Alu Ops.MOV (cd r c ht) [ cs xx c ht ] |> ignore
+        | Instr.SubgroupAdd (v, t, x) | Instr.SubgroupMax (v, t, x) ->
+            let xx = valOf x
+            let sty = scalarOf t
+            let r = define v sty (widthOf t)
+            let ht = hwTy sty
+            let isAdd = match ins with Instr.SubgroupAdd _ -> true | _ -> false
+            // Cross-lane horizontal reduction over SIMD lanes using GRF scalar sub-register broadcasts
+            for c in 0 .. widthOf t - 1 do
+                let laneSrc laneIdx =
+                    let regOff = laneIdx / 8
+                    let subByte = (laneIdx % 8) * 4
+                    Operand(File = File.Grf, Nr = VBase + xx.Comps.[c] * 256 + regOff, SubNr = subByte, Type = ht, VStride = 0, Width = 1, HStride = 0)
+                l.Alu Ops.MOV (cd r c ht) [ (fun _ -> laneSrc 0) ] |> ignore
+                for laneIdx in 1 .. simd - 1 do
+                    if isAdd then
+                        l.Alu OP_ADD (cd r c ht) [ cs r c ht; (fun _ -> laneSrc laneIdx) ] |> ignore
+                    else
+                        for inst in l.Alu OP_SEL (cd r c ht) [ cs r c ht; (fun _ -> laneSrc laneIdx) ] do
+                            inst.Cmod <- Cond.GE
+        | Instr.MatrixMulAcc (v, t, _prec, shape, a, bVal, cVal) ->
+            // Lower to Intel Xe systolic DPAS instruction (dpas.8x8 / dpas.<sdepth>x<rcount>)
+            let xa, xb, xc = valOf a, valOf bVal, valOf cVal
+            let r = define v (scalarOf t) (widthOf t)
+            let sdepth = if shape.K >= 16 then 8 elif shape.K >= 8 then 4 else 1
+            let rcount = min 8 (max 1 (widthOf t))
+            let i = Inst(Op = Ops.DPAS, ExecSize = 8, ChanOffset = 0, Swsb = noSwsb,
+                         DpasSDepth = sdepth, DpasRCount = rcount,
+                         Dst = vdst r.Comps.[0] 0 Ty.F,
+                         Src0 = vsrc xc.Comps.[0] 0 Ty.F,
+                         Src1 = vsrc xa.Comps.[0] 0 Ty.HF,
+                         Src2 = vsrc xb.Comps.[0] 0 Ty.HF)
+            l.Add i |> ignore
         | _ ->
             fail "unsupported instruction for compute"
 

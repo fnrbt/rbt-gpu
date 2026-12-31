@@ -139,6 +139,16 @@ let decode (arch: SmArch) (w: SassWord) : Result<SassInst, DecodeError> =
         let clampMask = getBits lo 42 0x1FFFUL
         let pd = getBits hi 32 0x7UL
         mk (Shfl (rd, pd, mode, ra, rb, clampMask))
+    | Opcode.Hmma ->
+        let rb = getBits lo 32 0xFFUL
+        let shapeCode = getBits hi 8 0x7UL
+        let isBf16 = getBit hi 12
+        let m, n, k =
+            match shapeCode with
+            | 2 -> 16, 8, 16
+            | 1 -> 16, 8, 8
+            | _ -> 8, 8, 4
+        mk (Hmma (rd, ra, rb, rc, m, n, k, isBf16))
     | Opcode.LdgSm75 ->
         if isAmperePlus arch then Error (TargetMismatchOpcode op12)
         else

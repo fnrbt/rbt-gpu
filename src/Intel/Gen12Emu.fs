@@ -1626,6 +1626,13 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             addRange reads inst.Src0 mlen
             addRange reads inst.Src1 exMlen
             addRange writes inst.Dst rlen
+        | Format.Dpas ->
+            let rcnt = max 1 inst.DpasRCount
+            let sdep = max 1 inst.DpasSDepth
+            addRange reads inst.Src0 rcnt
+            addRange reads inst.Src1 sdep
+            addRange reads inst.Src2 (max 1 ((rcnt + 1) / 2))
+            addRange writes inst.Dst rcnt
         | Format.OneSrc | Format.TwoSrc | Format.ThreeSrc ->
             let three = (fmt = Format.ThreeSrc)
             for k in 0 .. numSources inst - 1 do
@@ -1782,13 +1789,63 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     if inst.SyncFunc = 0xe then t.BarrierGen <- -1
                     elif inst.SyncFunc = 0xf then unsupported "sync.host"
                 elif op = Ops.WAIT then ()
-                elif op = Ops.DPAS then unsupported "dpas"
+                elif op = Ops.DPAS then g.ExecDpas inst
                 else g.ExecAlu inst
                 t.Ip <- ip + uint64 ci.Size
 #if !RBT
             if not (isNull grfHook) then grfHook.Invoke(t.Index, t.Grf)
 #endif
             true
+
+    member g.ExecDpas (inst: Inst) =
+        // Intel Xe systolic dot-product-accumulate: dpas.<sdepth>x<rcount> (execSize) dst:f src0:f src1:hf src2:hf
+        // Each SIMD lane c in 0..execSize-1 accumulates across sdepth*2 K-elements:
+        //   dst[r, c] = src0[r, c] + sum_{k=0..sdepth-1} (src1[k, c].lo * src2[r, k].lo + src1[k, c].hi * src2[r, k].hi)
+        let sdepth = max 1 inst.DpasSDepth
+        let rcount = max 1 inst.DpasRCount
+        let lanes = max 1 (min 8 inst.ExecSize)
+        let f16 (h: uint16) : float32 =
+            let sign = uint32 (h >>> 15) <<< 31
+            let exp = int ((h >>> 10) &&& 0x1Fus)
+            let frac = uint32 (h &&& 0x3FFus)
+            let u =
+                if exp = 0 then
+                    if frac = 0u then sign
+                    else
+                        let mutable f = frac
+                        let mutable e = 127 - 14
+                        while (f &&& 0x400u) = 0u do f <- f <<< 1; e <- e - 1
+                        sign ||| (uint32 e <<< 23) ||| ((f &&& 0x3FFu) <<< 13)
+                elif exp = 31 then
+                    if frac = 0u then sign ||| 0x7F800000u else sign ||| 0x7FC00000u ||| (frac <<< 13)
+                else
+                    sign ||| (uint32 (exp - 15 + 127) <<< 23) ||| (frac <<< 13)
+            int32BitsToSingle (int32 u)
+        let readGrfU32 (reg: int) (lane: int) =
+            readU32LE cur.Grf ((reg &&& 127) * 32 + lane * 4)
+        let writeGrfU32 (reg: int) (lane: int) (v: uint32) =
+            writeU32LE cur.Grf ((reg &&& 127) * 32 + lane * 4) v
+        let isNullSrc0 = inst.Src0.File = File.Arf && inst.Src0.Nr = Arf.Null
+        let results = Array.zeroCreate<uint32> (rcount * lanes)
+        for r = 0 to rcount - 1 do
+            for c = 0 to lanes - 1 do
+                let mutable acc =
+                    if isNullSrc0 then 0.0f
+                    else int32BitsToSingle (int32 (readGrfU32 (inst.Src0.Nr + r) c))
+                for k = 0 to sdepth - 1 do
+                    let aPair = readGrfU32 (inst.Src1.Nr + k) c
+                    let bWordOff = (inst.Src2.Nr * 32) + (r * sdepth + k) * 4
+                    let bPair = if bWordOff + 4 <= cur.Grf.Length then readU32LE cur.Grf bWordOff else 0u
+                    let a0 = f16 (uint16 (aPair &&& 0xFFFFu))
+                    let a1 = f16 (uint16 (aPair >>> 16))
+                    let b0 = f16 (uint16 (bPair &&& 0xFFFFu))
+                    let b1 = f16 (uint16 (bPair >>> 16))
+                    acc <- acc + a0 * b0 + a1 * b1
+                results.[r * lanes + c] <- uint32 (singleToInt32Bits acc)
+        if inst.Dst.File = File.Grf then
+            for r = 0 to rcount - 1 do
+                for c = 0 to lanes - 1 do
+                    writeGrfU32 (inst.Dst.Nr + r) c results.[r * lanes + c]
 
     member g.Run (maxSteps: int64) : EuResult =
         let mutable steps = 0L

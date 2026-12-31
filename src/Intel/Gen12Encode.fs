@@ -140,6 +140,24 @@ let encodeInst (i: Inst) : uint64 * uint64 =
             setb 44 i.Src0.Abs; setb 86 i.Src1.Abs; setb 84 i.Src2.Abs
         else
             set 95 92 (uint64 (i.BfnCtrl >>> 4)); set 87 84 (uint64 (i.BfnCtrl &&& 0xF))
+    | Format.Dpas ->
+        setb 33 i.AccWrControl
+        set 45 43 (uint64 (max 0 (i.DpasRCount - 1)))
+        let sdepthCode =
+            match i.DpasSDepth with
+            | 1 -> 0UL | 2 -> 1UL | 4 -> 2UL | _ -> 3UL
+        set 49 48 sdepthCode
+        setb 39 (Ty.isFloat i.Dst.Type)
+        set 38 36 (encodeTypeShort i.Dst.Type)
+        set 42 40 (encodeTypeShort i.Src0.Type)
+        set 90 88 (encodeTypeShort i.Src1.Type)
+        set 82 80 (encodeTypeShort i.Src2.Type)
+        set 87 86 (uint64 (i.DpasSrc1SubByte &&& 3))
+        set 85 84 (uint64 (i.DpasSrc2SubByte &&& 3))
+        direct 50 i.Dst false
+        direct 66 i.Src0 false
+        direct 98 i.Src1 false
+        direct 114 i.Src2 false
     | Format.Send ->
         setb 34 i.Eot
         set 95 92 (uint64 i.SendSfid)

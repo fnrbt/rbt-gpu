@@ -63,6 +63,11 @@ type UnOp =
     | FToI | FToU | IToF | UToF
     | BitcastFToI | BitcastIToF | BitcastFToU | BitcastUToF
     | Length | Normalize
+    // Keep new cases last: union tags follow declaration order.
+    | UnpackHalf2x16     // u32 (2x fp16) -> vec2<f32>
+    | PackHalf2x16       // vec2<f32> -> u32 (2x fp16)
+    | UnpackBfloat2x16   // u32 (2x bf16) -> vec2<f32>
+    | UnpackInt8x4       // u32 (4x signed int8) -> vec4<f32>
 
 /// Implicit per-invocation system inputs and outputs.
 [<RequireQualifiedAccess>]
@@ -85,6 +90,10 @@ type Builtin =
     | FrontFacing
     | Position
     | FragDepth
+    // Keep new cases last: union tags follow declaration order.
+    | SubgroupId
+    | SubgroupLocalInvocationId
+    | SubgroupSize
 
 type ValueId = int
 
@@ -98,6 +107,28 @@ type AtomicOp =
     | AOr
     | AXor
     | AXchg
+
+/// Subgroup / warp shuffle addressing mode.
+[<RequireQualifiedAccess>]
+type ShuffleMode =
+    | Idx
+    | Xor
+    | Down
+    | Up
+
+/// Precision mode for unified MatrixMulAcc (MMA / Tensor Core / WMMA / DPAS).
+[<RequireQualifiedAccess>]
+type MmaPrecision =
+    | F16F32
+    | Bf16F32
+    | Int8I32
+    | F32
+
+/// Tile dimensions (M x N x K) for MatrixMulAcc.
+/// (1, 1, k) is per-lane dot-accumulate; (16, 8, 16) is 32-lane warp HMMA;
+/// (16, 16, 16) is RDNA3 WMMA; (8, 8, 8) is Intel Xe DPAS.
+[<Struct>]
+type MmaShape = { M: int; N: int; K: int }
 
 type Const =
     | CF32 of float32
@@ -150,6 +181,11 @@ type Instr =
     // Keep new cases last: union tags follow declaration order.
     | MatrixTimesVector of ValueId * Ty * ValueId list * ValueId // (columns in order, weights) -> sum of column[i] * weights[i]
     | SampleCubeWithSampler of ValueId * Ty * texBinding: int * sampBinding: int * direction: ValueId
+    | SubgroupShuffle of ValueId * Ty * ShuffleMode * value: ValueId * laneOrDelta: ValueId
+    | SubgroupAdd of ValueId * Ty * value: ValueId
+    | SubgroupMax of ValueId * Ty * value: ValueId
+    | SubgroupBroadcast of ValueId * Ty * value: ValueId * lane: ValueId
+    | MatrixMulAcc of ValueId * Ty * MmaPrecision * MmaShape * a: ValueId * b: ValueId * c: ValueId
 
 and Block = { Instrs: Instr list }
 
@@ -282,6 +318,18 @@ module Print =
         | UnOp.BitcastFToI -> "bitcast.ftoi" | UnOp.BitcastIToF -> "bitcast.itof"
         | UnOp.BitcastFToU -> "bitcast.ftou" | UnOp.BitcastUToF -> "bitcast.utof"
         | UnOp.Length -> "length" | UnOp.Normalize -> "normalize"
+        | UnOp.UnpackHalf2x16 -> "unpack_half2x16" | UnOp.PackHalf2x16 -> "pack_half2x16"
+        | UnOp.UnpackBfloat2x16 -> "unpack_bf16x2" | UnOp.UnpackInt8x4 -> "unpack_i8x4"
+
+    let shuffleMode =
+        function
+        | ShuffleMode.Idx -> "idx" | ShuffleMode.Xor -> "xor"
+        | ShuffleMode.Down -> "down" | ShuffleMode.Up -> "up"
+
+    let mmaPrecision =
+        function
+        | MmaPrecision.F16F32 -> "f16_f32" | MmaPrecision.Bf16F32 -> "bf16_f32"
+        | MmaPrecision.Int8I32 -> "i8_i32" | MmaPrecision.F32 -> "f32"
 
     let builtin =
         function
@@ -303,6 +351,9 @@ module Print =
         | Builtin.FrontFacing -> "front_facing"
         | Builtin.Position -> "position"
         | Builtin.FragDepth -> "frag_depth"
+        | Builtin.SubgroupId -> "subgroup_id"
+        | Builtin.SubgroupLocalInvocationId -> "subgroup_local_id"
+        | Builtin.SubgroupSize -> "subgroup_size"
 
     let atomicOp =
         function
@@ -413,6 +464,16 @@ module Print =
             line (sprintf "%%%d : %s = matrix_times_vector [%s] %%%d" v (ty t) args weights)
         | Instr.SampleCubeWithSampler(v, t, tb, sb, direction) ->
             line (sprintf "%%%d : %s = sample_cube tex[%d] smp[%d] %%%d" v (ty t) tb sb direction)
+        | Instr.SubgroupShuffle(v, t, mode, x, lane) ->
+            line (sprintf "%%%d : %s = subgroup_shuffle.%s %%%d %%%d" v (ty t) (shuffleMode mode) x lane)
+        | Instr.SubgroupAdd(v, t, x) ->
+            line (sprintf "%%%d : %s = subgroup_add %%%d" v (ty t) x)
+        | Instr.SubgroupMax(v, t, x) ->
+            line (sprintf "%%%d : %s = subgroup_max %%%d" v (ty t) x)
+        | Instr.SubgroupBroadcast(v, t, x, lane) ->
+            line (sprintf "%%%d : %s = subgroup_broadcast %%%d %%%d" v (ty t) x lane)
+        | Instr.MatrixMulAcc(v, t, prec, shape, a, b, c) ->
+            line (sprintf "%%%d : %s = mma.%s<%dx%dx%d> %%%d, %%%d, %%%d" v (ty t) (mmaPrecision prec) shape.M shape.N shape.K a b c)
 
     let kernel (k: Kernel) : string =
         let sb = System.Text.StringBuilder()
@@ -538,7 +599,8 @@ module Validate =
             | Compute _, (Builtin.WorkitemIdX | Builtin.WorkitemIdY | Builtin.WorkitemIdZ
                         | Builtin.WorkgroupIdX | Builtin.WorkgroupIdY | Builtin.WorkgroupIdZ
                         | Builtin.GlobalInvocationIdX | Builtin.GlobalInvocationIdY | Builtin.GlobalInvocationIdZ
-                        | Builtin.NumWorkgroupsX | Builtin.NumWorkgroupsY | Builtin.NumWorkgroupsZ) -> ()
+                        | Builtin.NumWorkgroupsX | Builtin.NumWorkgroupsY | Builtin.NumWorkgroupsZ
+                        | Builtin.SubgroupId | Builtin.SubgroupLocalInvocationId | Builtin.SubgroupSize) -> ()
             | _, Builtin.Position -> fail "Position builtin is write-only (use StoreBuiltin)"
             | _, Builtin.FragDepth -> fail "FragDepth builtin is write-only (use StoreBuiltin)"
             | st, b -> fail (sprintf "builtin %s is not valid for stage %s" (Print.builtin b) (Print.stage st))
@@ -620,6 +682,23 @@ module Validate =
                     checkCube tb sb
                     checkOperandTy "cube direction" (Vec (F32, 3)) direction
                     define v t
+                | Instr.SubgroupShuffle(v, t, _, x, lane) ->
+                    match k.Stage with Compute _ -> () | _ -> fail "SubgroupShuffle is only valid in Compute stage"
+                    useVal x; useVal lane; define v t
+                | Instr.SubgroupAdd(v, t, x) ->
+                    match k.Stage with Compute _ -> () | _ -> fail "SubgroupAdd is only valid in Compute stage"
+                    useVal x; define v t
+                | Instr.SubgroupMax(v, t, x) ->
+                    match k.Stage with Compute _ -> () | _ -> fail "SubgroupMax is only valid in Compute stage"
+                    useVal x; define v t
+                | Instr.SubgroupBroadcast(v, t, x, lane) ->
+                    match k.Stage with Compute _ -> () | _ -> fail "SubgroupBroadcast is only valid in Compute stage"
+                    useVal x; useVal lane; define v t
+                | Instr.MatrixMulAcc(v, t, _, shape, a, b, c) ->
+                    match k.Stage with Compute _ -> () | _ -> fail "MatrixMulAcc is only valid in Compute stage"
+                    if shape.M <= 0 || shape.N <= 0 || shape.K <= 0 then
+                        fail (sprintf "invalid MatrixMulAcc shape %dx%dx%d" shape.M shape.N shape.K)
+                    useVal a; useVal b; useVal c; define v t
         and nested (loopDepth: int) (b: Block) =
             let outer = inScope.Count
             block loopDepth b
@@ -680,6 +759,11 @@ module Optimize =
         | Instr.MatrixTimesVector(v, t, columns, weights) ->
             Instr.MatrixTimesVector(v, t, List.map f columns, f weights)
         | Instr.SampleCubeWithSampler(v, t, tb, sb, direction) -> Instr.SampleCubeWithSampler(v, t, tb, sb, f direction)
+        | Instr.SubgroupShuffle(v, t, mode, x, lane) -> Instr.SubgroupShuffle(v, t, mode, f x, f lane)
+        | Instr.SubgroupAdd(v, t, x) -> Instr.SubgroupAdd(v, t, f x)
+        | Instr.SubgroupMax(v, t, x) -> Instr.SubgroupMax(v, t, f x)
+        | Instr.SubgroupBroadcast(v, t, x, lane) -> Instr.SubgroupBroadcast(v, t, f x, f lane)
+        | Instr.MatrixMulAcc(v, t, prec, shape, a, b, c) -> Instr.MatrixMulAcc(v, t, prec, shape, f a, f b, f c)
 
     let cse (k: Kernel) : Kernel =
         let canonical = System.Collections.Generic.Dictionary<string, ValueId>()
@@ -730,6 +814,11 @@ module Optimize =
             | Instr.SampleTextureWithSampler(v, _, _, _, _)
             | Instr.SampleTextureLodWithSampler(v, _, _, _, _, _)
             | Instr.SampleCubeWithSampler(v, _, _, _, _)
+            | Instr.SubgroupShuffle(v, _, _, _, _)
+            | Instr.SubgroupAdd(v, _, _)
+            | Instr.SubgroupMax(v, _, _)
+            | Instr.SubgroupBroadcast(v, _, _, _)
+            | Instr.MatrixMulAcc(v, _, _, _, _, _, _)
             | Instr.TexelFetch(v, _, _, _, _)
             | Instr.TextureSize(v, _, _, _)
             | Instr.Dfdx(v, _, _)

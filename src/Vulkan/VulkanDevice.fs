@@ -497,7 +497,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
         finally
             freePin hAtts; freePin hCRefs; freePin hDRef
 
-    static member Create(?venusOnly: bool) : Result<VulkanDevice, string> =
+    static member Create(?venusOnly: bool, ?vendorId: uint32) : Result<VulkanDevice, string> =
         try
             let appName = Marshal.StringToHGlobalAnsi("rbt-gpu")
             let engName = Marshal.StringToHGlobalAnsi("rbt-gpu-vulkan")
@@ -509,7 +509,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 app.applicationVersion <- 1u
                 app.pEngineName <- engName
                 app.engineVersion <- 1u
-                app.apiVersion <- (1u <<< 22) ||| (1u <<< 12) // VK_API_VERSION_1_1 (negative viewport height)
+                app.apiVersion <- (1u <<< 22) ||| (1u <<< 12) // VK_API_VERSION_1_1 (SPIR-V 1.3 subgroups + negative viewport)
 
                 let hApp = GCHandle.Alloc(app, GCHandleType.Pinned)
                 try
@@ -537,6 +537,18 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 freePin hDevs
 
             let forceSw = Environment.GetEnvironmentVariable("RBT_GPU_FORCE_SW") = "1"
+            let reqVendorOpt : uint32 option =
+                match vendorId with
+                | Some v -> Some v
+                | Option.None ->
+                    let envV = Environment.GetEnvironmentVariable("RBT_GPU_VENDOR_ID")
+                    if String.IsNullOrWhiteSpace envV then Option.None
+                    else
+                        let s = envV.Trim()
+                        if s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) then
+                            Some (Convert.ToUInt32(s.Substring(2), 16))
+                        else
+                            Some (Convert.ToUInt32(s, 10))
             let scoreDev (pd: nativeint) =
                 let buf = Array.zeroCreate<byte> 1024
                 let h = GCHandle.Alloc(buf, GCHandleType.Pinned)
@@ -544,6 +556,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                     vkGetPhysicalDeviceProperties(pd, h.AddrOfPinnedObject())
                 finally
                     h.Free()
+                let vend = BitConverter.ToUInt32(buf, 8)
                 let devType = BitConverter.ToUInt32(buf, 16)
                 let mutable nameEnd = 20
                 while nameEnd < 276 && buf.[nameEnd] <> 0uy do nameEnd <- nameEnd + 1
@@ -558,30 +571,39 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                         | t when t = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU -> 60
                         | t when t = VK_PHYSICAL_DEVICE_TYPE_CPU -> 40
                         | _ -> 10
-                pd, score, name
+                pd, score, name, vend
 
             let candidates =
-                if not (defaultArg venusOnly false) then devs
-                else
-                    // VkPhysicalDeviceProperties2 -> VkPhysicalDeviceDriverProperties.
-                    // Venus reports the renderer's vendor/device, not VirtIO PCI IDs.
-                    let bytes = Array.zeroCreate<byte> 1600
-                    let handle, props = pinArray bytes
-                    try
-                        let driver = props + 1024n
-                        Marshal.WriteInt32(props, 1000059001)
-                        Marshal.WriteIntPtr(props, 8, driver)
-                        Marshal.WriteInt32(driver, 1000196000)
-                        devs |> Array.filter (fun pd ->
-                            Marshal.WriteInt32(driver, 16, 0)
-                            vkGetPhysicalDeviceProperties2(pd, props)
-                            Marshal.ReadInt32(driver, 16) = 22) // VK_DRIVER_ID_MESA_VENUS
-                    finally freePin handle
+                let byVenus =
+                    if not (defaultArg venusOnly false) then devs
+                    else
+                        // VkPhysicalDeviceProperties2 -> VkPhysicalDeviceDriverProperties.
+                        // Venus reports the renderer's vendor/device, not VirtIO PCI IDs.
+                        let bytes = Array.zeroCreate<byte> 1600
+                        let handle, props = pinArray bytes
+                        try
+                            let driver = props + 1024n
+                            Marshal.WriteInt32(props, 1000059001)
+                            Marshal.WriteIntPtr(props, 8, driver)
+                            Marshal.WriteInt32(driver, 1000196000)
+                            devs |> Array.filter (fun pd ->
+                                Marshal.WriteInt32(driver, 16, 0)
+                                vkGetPhysicalDeviceProperties2(pd, props)
+                                Marshal.ReadInt32(driver, 16) = 22) // VK_DRIVER_ID_MESA_VENUS
+                        finally freePin handle
+                match reqVendorOpt with
+                | Option.None -> byVenus
+                | Some reqV ->
+                    byVenus |> Array.filter (fun pd ->
+                        let _, _, _, v = scoreDev pd
+                        v = reqV)
             if candidates.Length = 0 then
                 vkDestroyInstance(instance, 0n)
-                Error "Vulkan: no VirtIO Venus driver found"
+                match reqVendorOpt with
+                | Some v -> Error (sprintf "Vulkan: no physical device with vendorId 0x%04x found" v)
+                | Option.None -> Error "Vulkan: no VirtIO Venus driver found"
             else
-            let chosenPd, _, chosenName = candidates |> Array.map scoreDev |> Array.maxBy (fun (_, s, _) -> s)
+            let chosenPd, _, chosenName, _ = candidates |> Array.map scoreDev |> Array.maxBy (fun (_, s, _, _) -> s)
 
             // Select queue family with GRAPHICS | COMPUTE | TRANSFER
             let mutable qfCount = 0u
@@ -637,8 +659,8 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             checkVk "vkCreateCommandPool" (vkCreateCommandPool(dev, &cpci, 0n, &cmdPool))
 
             let poolSizes = [|
-                let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; s.descriptorCount <- 512u; s
-                let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; s.descriptorCount <- 512u; s
+                let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; s.descriptorCount <- 2048u; s
+                let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; s.descriptorCount <- 4096u; s
                 let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; s.descriptorCount <- 512u; s
                 let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; s.descriptorCount <- 512u; s
                 let mutable s = Unchecked.defaultof<VkDescriptorPoolSize> in s.``type`` <- VK_DESCRIPTOR_TYPE_SAMPLER; s.descriptorCount <- 512u; s
@@ -650,7 +672,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                 let mutable dpci = Unchecked.defaultof<VkDescriptorPoolCreateInfo>
                 dpci.sType <- VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
                 dpci.flags <- VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
-                dpci.maxSets <- 1024u
+                dpci.maxSets <- 4096u
                 dpci.poolSizeCount <- uint32 poolSizes.Length
                 dpci.pPoolSizes <- pPs
                 checkVk "vkCreateDescriptorPool" (vkCreateDescriptorPool(dev, &dpci, 0n, &descPool))
@@ -1462,6 +1484,21 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
                 member _.BeginComputePass(_label) =
                     let mutable boundLayout = 0UL
+                    let mutable dispatched = false
+                    let emitComputeBarrier () =
+                        let mutable mb = Unchecked.defaultof<VkMemoryBarrier>
+                        mb.sType <- VK_STRUCTURE_TYPE_MEMORY_BARRIER
+                        mb.srcAccessMask <- VK_ACCESS_SHADER_WRITE_BIT
+                        mb.dstAccessMask <- VK_ACCESS_SHADER_READ_BIT ||| VK_ACCESS_SHADER_WRITE_BIT ||| VK_ACCESS_TRANSFER_READ_BIT
+                        let h = GCHandle.Alloc(mb, GCHandleType.Pinned)
+                        try
+                            vkCmdPipelineBarrier(
+                                cmd,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT ||| VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0u, 1u, h.AddrOfPinnedObject(), 0u, 0n, 0u, 0n)
+                        finally
+                            h.Free()
                     { new IGpuComputePass with
                         member _.SetPipeline(p) =
                             let po = computePipes.[p.Id]
@@ -1476,8 +1513,11 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
                             let mutable ds = go.Handle
                             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, boundLayout, slot, 1u, &ds, 0u, 0n)
                         member _.DispatchWorkgroups(gx, gy, gz) =
+                            if dispatched then emitComputeBarrier ()
                             vkCmdDispatch(cmd, gx, gy, gz)
-                        member _.End() = () }
+                            dispatched <- true
+                        member _.End() =
+                            if dispatched then emitComputeBarrier () }
 
                 member _.PrepareSampledTexture(tex) =
                     transitionImage cmd textures.[tex.Id] VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -1657,6 +1697,10 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
 let create () : Result<IGpuDevice, string> =
     VulkanDevice.Create() |> Result.map (fun d -> d :> IGpuDevice)
+
+/// Explicitly open a Vulkan physical device matching the given PCI vendor ID (e.g. 0x8086u for Intel).
+let createForVendor (vendorId: uint32) : Result<IGpuDevice, string> =
+    VulkanDevice.Create(vendorId = vendorId) |> Result.map (fun d -> d :> IGpuDevice)
 
 /// Never substitute a native or CPU ICD for a missing Venus transport.
 let createVenus () : Result<IGpuDevice, string> =

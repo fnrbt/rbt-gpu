@@ -52,6 +52,7 @@ let VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40u
 let VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42u
 let VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO = 43u
 let VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45u
+let VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46u
 
 // Physical device types
 let VK_PHYSICAL_DEVICE_TYPE_OTHER = 0u
@@ -715,6 +716,13 @@ type VkRenderPassBeginInfo =
     val mutable renderArea: VkRect2D
     val mutable clearValueCount: uint32
     val mutable pClearValues: nativeint
+
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type VkMemoryBarrier =
+    val mutable sType: uint32
+    val mutable pNext: nativeint
+    val mutable srcAccessMask: uint32
+    val mutable dstAccessMask: uint32
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type VkImageMemoryBarrier =

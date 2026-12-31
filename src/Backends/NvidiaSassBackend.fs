@@ -107,6 +107,8 @@ type private VInstr =
     | VBarSync of barId: int
     | VMembar of scope: MemScope
     | VS2r   of dst: VOp * sreg: int
+    | VShfl  of dst: VOp * pd: int * mode: ShflMode * a: VOp * b: VOp * clampMask: int
+    | VHmma  of dst: VOp * a: VOp * b: VOp * c: VOp * shapeM: int * shapeN: int * shapeK: int * isBf16: bool
     | VExit  of guard: PredGuard
 
 let inline private vr (id: int) (c: int) = VReg (id, c)
@@ -197,6 +199,8 @@ let private vInstrDefUse (vi: VInstr) : int[] * int[] =
     | VAtomg (d, addr, data, _, _) -> addD d; addU addr; addU data
     | VAtoms (d, addr, data, _, _) -> addD d; addU addr; addU data
     | VS2r (d, _) -> addD d
+    | VShfl (d, _, _, a, b, _) -> addD d; addU a; addU b
+    | VHmma (d, a, b, c, _, _, _, _) -> addD d; addU a; addU b; addU c
 
     let dOut = Array.init dn (fun i -> ds.[i])
     let uOut = Array.init un (fun i -> us.[i])
@@ -427,6 +431,20 @@ let compileKernel (arch: SmArch) (rawKernel: Kernel) : Result<CompiledSassKernel
                             emit (VS2r (vr0 tCta, SReg.CtaIdZ))
                             emit (VS2r (vr0 tTid, SReg.TidZ))
                             emit (VImad (vr0 vid, vr0 tCta, vsCbuf 0 ConstAbi.OffNtidZ, vr0 tTid, false, false, false))
+                        | Builtin.SubgroupLocalInvocationId ->
+                            emit (VS2r (vr0 vid, SReg.LaneId))
+                        | Builtin.SubgroupSize ->
+                            emit (VMov (vr0 vid, vsImm 32u))
+                        | Builtin.SubgroupId ->
+                            let tX = allocVReg 1 1
+                            let tY = allocVReg 1 1
+                            let tZ = allocVReg 1 1
+                            emit (VS2r (vr0 tX, SReg.TidX))
+                            emit (VS2r (vr0 tY, SReg.TidY))
+                            emit (VS2r (vr0 tZ, SReg.TidZ))
+                            emit (VImad (vr0 tY, vr0 tY, vsImm (uint32 lx), vr0 tX, false, false, false))
+                            emit (VImad (vr0 tZ, vr0 tZ, vsImm (uint32 (lx * ly)), vr0 tY, false, false, false))
+                            emit (VShf (vr0 vid, vr0 tZ, vsImm 5u, rz, ShfDir.Right, ShfType.U32, true))
                         | _ -> emit (VMov (vr0 vid, vsImm 0u))
 
                     | Instr.AllocLocal (v, t) ->
@@ -581,6 +599,17 @@ let compileKernel (arch: SmArch) (rawKernel: Kernel) : Result<CompiledSassKernel
                         let vid = defineVal v t
                         let aVr = valVReg.[a]
                         let sa, n = tyShape valTy.[a]
+                        match op with
+                        | UnOp.UnpackBfloat2x16 ->
+                            emit (VShf (vr vid 0, rz, vsImm 16u, vr0 aVr, ShfDir.Left, ShfType.U32, true))
+                            emit (VLop3 (vr vid 1, vr0 aVr, vsImm 0xFFFF0000u, rz, 0xC0uy))
+                        | UnOp.UnpackInt8x4 ->
+                            for laneByte = 0 to 3 do
+                                let shL = uint32 ((3 - laneByte) * 8)
+                                emit (VShf (pr Scratch0, rz, vsImm shL, vr0 aVr, ShfDir.Left, ShfType.U32, true))
+                                emit (VShf (pr Scratch0, pr Scratch0, vsImm 24u, rz, ShfDir.Right, ShfType.S32, true))
+                                emit (VI2f (vr vid laneByte, pr Scratch0, true, RoundMode.Rn))
+                        | _ ->
                         let mutable j = 0
                         while j < n do
                             let d = vr vid j
@@ -768,6 +797,80 @@ let compileKernel (arch: SmArch) (rawKernel: Kernel) : Result<CompiledSassKernel
 
                     | Instr.Return ->
                         emit (VExit PredGuard.always)
+
+                    | Instr.SubgroupShuffle (v, t, mode, x, laneArg) ->
+                        let vid = defineVal v t
+                        let xVr = valVReg.[x]
+                        let lVr = valVReg.[laneArg]
+                        let _, n = tyShape t
+                        let sMode, clampMask =
+                            match mode with
+                            | ShuffleMode.Idx  -> ShflMode.Idx, 0x1F
+                            | ShuffleMode.Xor  -> ShflMode.Bfly, 0x1F
+                            | ShuffleMode.Down -> ShflMode.Down, 0x1F
+                            | ShuffleMode.Up   -> ShflMode.Up, 0x00
+                        let mutable j = 0
+                        while j < n do
+                            emit (VShfl (vr vid j, Reg.PT, sMode, vr xVr j, vr0 lVr, clampMask))
+                            j <- j + 1
+
+                    | Instr.SubgroupBroadcast (v, t, x, laneArg) ->
+                        let vid = defineVal v t
+                        let xVr = valVReg.[x]
+                        let lVr = valVReg.[laneArg]
+                        let _, n = tyShape t
+                        let mutable j = 0
+                        while j < n do
+                            emit (VShfl (vr vid j, Reg.PT, ShflMode.Idx, vr xVr j, vr0 lVr, 0x1F))
+                            j <- j + 1
+
+                    | Instr.SubgroupAdd (v, t, x) ->
+                        let vid = defineVal v t
+                        let xVr = valVReg.[x]
+                        let st, n = tyShape t
+                        let mutable j = 0
+                        while j < n do
+                            emit (VMov (vr vid j, vsReg (vr xVr j)))
+                            for delta in [| 16u; 8u; 4u; 2u; 1u |] do
+                                emit (VMov (pr Scratch0, vsImm delta))
+                                emit (VShfl (pr Scratch1, Reg.PT, ShflMode.Bfly, vr vid j, pr Scratch0, 0x1F))
+                                if st = F32 then
+                                    emit (VFadd (vr vid j, vr vid j, vsReg (pr Scratch1), false, false, false, false))
+                                else
+                                    emit (VIadd3 (vr vid j, vr vid j, vsReg (pr Scratch1), rz, false, false, false, Reg.PT, Reg.PT))
+                            j <- j + 1
+
+                    | Instr.SubgroupMax (v, t, x) ->
+                        let vid = defineVal v t
+                        let xVr = valVReg.[x]
+                        let st, n = tyShape t
+                        let mutable j = 0
+                        while j < n do
+                            emit (VMov (vr vid j, vsReg (vr xVr j)))
+                            for delta in [| 16u; 8u; 4u; 2u; 1u |] do
+                                emit (VMov (pr Scratch0, vsImm delta))
+                                emit (VShfl (pr Scratch1, Reg.PT, ShflMode.Bfly, vr vid j, pr Scratch0, 0x1F))
+                                if st = F32 then
+                                    emit (VFmnmx (vr vid j, vr vid j, vsReg (pr Scratch1), Reg.PT, false))
+                                else
+                                    emit (VIsetp (0, Reg.PT, CmpOp.Gt, (st = I32), BoolOp.And, vr vid j, vsReg (pr Scratch1), Reg.PT, false))
+                                    emit (VSel (vr vid j, vr vid j, vsReg (pr Scratch1), 0, false))
+                            j <- j + 1
+
+                    | Instr.MatrixMulAcc (v, t, prec, shape, a, bVal, c) ->
+                        let vid = defineVal v t
+                        let aVr = valVReg.[a]
+                        let bVr = valVReg.[bVal]
+                        let cVr = valVReg.[c]
+                        if shape.M = 16 && shape.N = 8 && shape.K = 16 then
+                            emit (VHmma (vr0 vid, vr0 aVr, vr0 bVr, vr0 cVr, 16, 8, 16, prec = MmaPrecision.Bf16F32))
+                        else
+                            let _, n = tyShape valTy.[a]
+                            emit (VMov (vr0 vid, vsReg (vr0 cVr)))
+                            let mutable j = 0
+                            while j < n do
+                                emit (VFfma (vr0 vid, vr aVr j, vsReg (vr bVr j), vr0 vid, false, false, false))
+                                j <- j + 1
 
                     | _ -> ()
 
@@ -966,6 +1069,8 @@ let compileKernel (arch: SmArch) (rawKernel: Kernel) : Result<CompiledSassKernel
                         | VBarSync bar -> SassInst.make (BarSync bar)
                         | VMembar sc -> SassInst.make (Membar sc)
                         | VS2r (d, sr) -> SassInst.make (S2r (physOf d, sr))
+                        | VShfl (d, pd, mode, a, b, cm) -> SassInst.make (Shfl (physOf d, pd, mode, physOf a, physOf b, cm))
+                        | VHmma (d, a, b, c, m, n, k, bf) -> SassInst.make (Hmma (physOf d, physOf a, physOf b, physOf c, m, n, k, bf))
                         | VExit g -> SassInst.makeGuarded g Exit
                     i <- i + 1
 

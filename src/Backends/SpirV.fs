@@ -115,6 +115,7 @@ let private OpBitwiseOr               = 197u
 let private OpBitwiseXor              = 198u
 let private OpBitwiseAnd              = 199u
 let private OpNot                     = 200u
+let private OpBitFieldSExtract        = 202u
 let private OpDPdx                    = 207u
 let private OpDPdy                    = 208u
 let private OpControlBarrier          = 224u
@@ -134,11 +135,25 @@ let private OpBranch                  = 249u
 let private OpBranchConditional       = 250u
 let private OpKill                    = 252u
 let private OpReturn                  = 253u
+// SPIR-V 1.3 GroupNonUniform subgroup collectives
+let private OpGroupNonUniformShuffle      = 345u
+let private OpGroupNonUniformShuffleXor   = 346u
+let private OpGroupNonUniformShuffleUp    = 347u
+let private OpGroupNonUniformShuffleDown  = 348u
+let private OpGroupNonUniformIAdd         = 349u
+let private OpGroupNonUniformFAdd         = 350u
+let private OpGroupNonUniformSMax         = 355u
+let private OpGroupNonUniformUMax         = 356u
+let private OpGroupNonUniformFMax         = 357u
 
 // --- SPIR-V enums -----------------------------------------------------------
 
 let private CapShader                 = 1u
 let private CapImageQuery             = 50u
+let private CapGroupNonUniform            = 61u
+let private CapGroupNonUniformArithmetic  = 64u
+let private CapGroupNonUniformShuffle     = 65u
+let private CapGroupNonUniformShuffleRel  = 66u
 
 let private MemLogical                = 0u
 let private MemGLSL450                = 1u
@@ -164,6 +179,9 @@ let private BuiltInNumWorkgroups      = 24u
 let private BuiltInWorkgroupId        = 26u
 let private BuiltInLocalInvocationId  = 27u
 let private BuiltInGlobalInvocationId = 28u
+let private BuiltInSubgroupSize       = 36u
+let private BuiltInSubgroupId         = 40u
+let private BuiltInSubgroupLocalId    = 41u
 let private BuiltInVertexIndex        = 42u
 let private BuiltInInstanceIndex      = 43u
 let private BuiltInFragDepth          = 22u
@@ -185,6 +203,8 @@ let private ImgOperandLod             = 2u
 
 let private ScopeDevice               = 1u
 let private ScopeWorkgroup            = 2u
+let private ScopeSubgroup             = 3u
+let private GroupOpReduce             = 0u
 let private MemSemRelaxed             = 0u
 let private MemSemAcqRelWorkgroup     = 0x108u // AcquireRelease (0x8) | WorkgroupMemory (0x100)
 
@@ -217,6 +237,8 @@ let private GLSL_FMax                 = 40u
 let private GLSL_UMax                 = 41u
 let private GLSL_SMax                 = 42u
 let private GLSL_Step                 = 48u
+let private GLSL_PackHalf2x16         = 58u
+let private GLSL_UnpackHalf2x16       = 62u
 let private GLSL_Length               = 66u
 let private GLSL_Distance             = 67u
 let private GLSL_Cross                = 68u
@@ -499,10 +521,11 @@ type private SpvBuilder() =
     member this.EndFunctionNoReturn() =
         write funcBody OpFunctionEnd [||]
 
-    member _.Build() : uint32[] =
+    member _.Build(?spvVersion: uint32) : uint32[] =
+        let ver = defaultArg spvVersion 0x00010000u
         let buf = List<uint32>()
         buf.Add(0x07230203u)    // magic
-        buf.Add(0x00010000u)    // SPIR-V 1.0
+        buf.Add(ver)            // SPIR-V 1.0 or 1.3
         buf.Add(0x00000017u)    // generator
         buf.Add(nextId)         // bound
         buf.Add(0u)             // schema
@@ -542,6 +565,11 @@ let private scanUses (root: Block) =
     let mutable usesTexSize = false
     let mutable usesPositionStore = false
     let mutable usesFragDepthStore = false
+    let mutable usesSubgroupBasic = false
+    let mutable usesSubgroupArith = false
+    let mutable usesSubgroupShuffle = false
+    let mutable usesSubgroupShuffleRel = false
+    let mutable usesCoopMma = false
     let isVec3 vid = match valTypes.TryGetValue vid with true, Vec(_, 3) -> true | _ -> false
     let rec walk (blk: Block) =
         for i in blk.Instrs do
@@ -554,9 +582,32 @@ let private scanUses (root: Block) =
             | Instr.AtomicShared(v, t, _, _, _) | Instr.Dfdx(v, t, _) | Instr.Dfdy(v, t, _)
             | Instr.MatrixTimesVector(v, t, _, _) ->
                 valTypes.[v] <- t
+            | Instr.SubgroupShuffle(v, t, mode, _, _) ->
+                valTypes.[v] <- t
+                usesSubgroupBasic <- true
+                match mode with
+                | ShuffleMode.Down | ShuffleMode.Up -> usesSubgroupShuffleRel <- true
+                | _ -> usesSubgroupShuffle <- true
+            | Instr.SubgroupAdd(v, t, _) | Instr.SubgroupMax(v, t, _) ->
+                valTypes.[v] <- t
+                usesSubgroupBasic <- true
+                usesSubgroupArith <- true
+            | Instr.SubgroupBroadcast(v, t, _, _) ->
+                valTypes.[v] <- t
+                usesSubgroupBasic <- true
+                usesSubgroupShuffle <- true
+            | Instr.MatrixMulAcc(v, t, _, shape, _, _, _) ->
+                valTypes.[v] <- t
+                if shape.M = 16 && shape.N = 8 && shape.K = 16 then
+                    usesCoopMma <- true
+                    usedBuiltins.Add Builtin.WorkitemIdX |> ignore
             | Instr.LoadBuiltin(v, t, btn) ->
                 valTypes.[v] <- t
                 usedBuiltins.Add btn |> ignore
+                match btn with
+                | Builtin.SubgroupId | Builtin.SubgroupLocalInvocationId | Builtin.SubgroupSize ->
+                    usesSubgroupBasic <- true
+                | _ -> ()
             | Instr.StoreBuiltin(Builtin.Position, _) -> usesPositionStore <- true
             | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesFragDepthStore <- true
             | Instr.TextureSize(v, t, tb, _) ->
@@ -583,7 +634,7 @@ let private scanUses (root: Block) =
             | Instr.Loop body -> walk body
             | _ -> ()
     walk root
-    usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPositionStore, usesFragDepthStore
+    usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPositionStore, usesFragDepthStore, usesSubgroupBasic, usesSubgroupArith, usesSubgroupShuffle, usesSubgroupShuffleRel, usesCoopMma
 
 let emit (k: Kernel) : Result<uint32[], string> =
     match Validate.kernel k with
@@ -591,10 +642,14 @@ let emit (k: Kernel) : Result<uint32[], string> =
     | Ok () ->
     try
         let b = SpvBuilder()
-        let usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPosStore, usesDepthStore = scanUses k.Body
+        let usedBuiltins, sepTexBindings, cubeTexBindings, arrayTexBindings, sepSampBindings, usesTexSize, usesPosStore, usesDepthStore, usesSgBasic, usesSgArith, usesSgShuffle, usesSgShuffleRel, usesCoopMma = scanUses k.Body
 
         b.Capability(CapShader)
         if usesTexSize then b.Capability(CapImageQuery)
+        if usesSgBasic then b.Capability(CapGroupNonUniform)
+        if usesSgArith then b.Capability(CapGroupNonUniformArithmetic)
+        if usesSgShuffle then b.Capability(CapGroupNonUniformShuffle)
+        if usesSgShuffleRel then b.Capability(CapGroupNonUniformShuffleRel)
         let glsl = b.ExtInstImport("GLSL.std.450")
         b.MemoryModel(MemLogical, MemGLSL450)
 
@@ -660,6 +715,12 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 ensureScalarBuiltin Builtin.FragCoord tV4F BuiltInFragCoord |> ignore
             | Builtin.FrontFacing ->
                 ensureScalarBuiltin Builtin.FrontFacing tBool BuiltInFrontFacing |> ignore
+            | Builtin.SubgroupSize ->
+                ensureScalarBuiltin Builtin.SubgroupSize tUint BuiltInSubgroupSize |> ignore
+            | Builtin.SubgroupId ->
+                ensureScalarBuiltin Builtin.SubgroupId tUint BuiltInSubgroupId |> ignore
+            | Builtin.SubgroupLocalInvocationId ->
+                ensureScalarBuiltin Builtin.SubgroupLocalInvocationId tUint BuiltInSubgroupLocalId |> ignore
             | _ -> ()
 
         // -- Builtins (outputs) --
@@ -773,6 +834,18 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 let words = uint32 ((k.SharedBytes + 3) / 4)
                 let arrTy = b.TypeArray(tUint, b.ConstU32(words))
                 Some (b.GlobalVar(b.TypePointer(SCWorkgroup, arrTy), SCWorkgroup))
+            else None
+
+        // Optional workgroup scratch for cooperative 16x8x16 MatrixMulAcc (works for any hardware subgroup width!)
+        let mmaScratchVars =
+            if usesCoopMma then
+                let lx, ly, lz = match k.Stage with Compute s -> s | _ -> (1, 1, 1)
+                let numWarps = max 1 ((lx * ly * lz + 31) / 32)
+                let arrA = b.TypeArray(tFloat, b.ConstU32(uint32 (numWarps * 256)))
+                let arrB = b.TypeArray(tFloat, b.ConstU32(uint32 (numWarps * 128)))
+                let vA = b.GlobalVar(b.TypePointer(SCWorkgroup, arrA), SCWorkgroup)
+                let vB = b.GlobalVar(b.TypePointer(SCWorkgroup, arrB), SCWorkgroup)
+                Some (vA, vB, lx, ly)
             else None
 
         // Pre-used constants
@@ -1048,6 +1121,23 @@ let emit (k: Kernel) : Result<uint32[], string> =
             | UnOp.UToF -> b.EmitRes(OpConvertUToF, spvRes, [| x |])
             | UnOp.BitcastFToI | UnOp.BitcastIToF | UnOp.BitcastFToU | UnOp.BitcastUToF ->
                 b.EmitRes(OpBitcast, spvRes, [| x |])
+            | UnOp.UnpackHalf2x16 ->
+                b.EmitRes(OpExtInst, tV2F, [| glsl; GLSL_UnpackHalf2x16; x |])
+            | UnOp.PackHalf2x16 ->
+                b.EmitRes(OpExtInst, tUint, [| glsl; GLSL_PackHalf2x16; x |])
+            | UnOp.UnpackBfloat2x16 ->
+                let loBits = b.EmitRes(OpShiftLeftLogical, tUint, [| x; b.ConstU32 16u |])
+                let hiBits = b.EmitRes(OpBitwiseAnd, tUint, [| x; b.ConstU32 0xFFFF0000u |])
+                let loF = b.EmitRes(OpBitcast, tFloat, [| loBits |])
+                let hiF = b.EmitRes(OpBitcast, tFloat, [| hiBits |])
+                b.EmitRes(OpCompositeConstruct, tV2F, [| loF; hiF |])
+            | UnOp.UnpackInt8x4 ->
+                let xI = b.EmitRes(OpBitcast, tInt, [| x |])
+                let k8 = b.ConstU32 8u
+                let extractF (off: uint32) =
+                    let s = b.EmitRes(OpBitFieldSExtract, tInt, [| xI; b.ConstU32 off; k8 |])
+                    b.EmitRes(OpConvertSToF, tFloat, [| s |])
+                b.EmitRes(OpCompositeConstruct, tV4F, [| extractF 0u; extractF 8u; extractF 16u; extractF 24u |])
 
         let emitAtomic (resTy: Ty) (op: AtomicOp) (ptr: uint32) (scope: uint32) (xId: uint32) : uint32 =
             let isSigned =
@@ -1104,6 +1194,11 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 b.EmitRes(OpLoad, tV4F, [| builtinVars.[Builtin.FragCoord] |])
             | Builtin.FrontFacing ->
                 b.EmitRes(OpLoad, tBool, [| builtinVars.[Builtin.FrontFacing] |])
+            | Builtin.SubgroupSize | Builtin.SubgroupId | Builtin.SubgroupLocalInvocationId ->
+                let u = b.EmitRes(OpLoad, tUint, [| builtinVars.[btn] |])
+                match resTy with
+                | Scalar I32 -> b.EmitRes(OpBitcast, tInt, [| u |])
+                | _ -> u
             | _ -> failwithf "SpirV: builtin %s cannot be loaded" (Print.builtin btn)
 
         let rec emitBlock (blk: Block) =
@@ -1247,24 +1342,41 @@ let emit (k: Kernel) : Result<uint32[], string> =
                     let sv = sharedVar.Value
                     let idxU = elemIndexFromByteOff off 4
                     let ptrTy = b.TypePointer(SCWorkgroup, tUint)
-                    let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; idxU |])
-                    let w = b.EmitRes(OpLoad, tUint, [| p |])
                     let res =
                         match t with
-                        | Scalar s -> castWordToScalar s w
-                        | _ -> failwithf "SpirV: LoadShared supports 32-bit scalars, got %s" (Print.ty t)
+                        | Scalar s ->
+                            let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; idxU |])
+                            let w = b.EmitRes(OpLoad, tUint, [| p |])
+                            castWordToScalar s w
+                        | Vec (s, n) ->
+                            let comps =
+                                Array.init n (fun i ->
+                                    let wi = if i = 0 then idxU else b.EmitRes(OpIAdd, tUint, [| idxU; b.ConstU32(uint32 i) |])
+                                    let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; wi |])
+                                    castWordToScalar s (b.EmitRes(OpLoad, tUint, [| p |])))
+                            b.EmitRes(OpCompositeConstruct, tySpv t, comps)
+                        | _ -> failwithf "SpirV: LoadShared unsupported type %s" (Print.ty t)
                     setV v res t
                 | Instr.StoreShared(off, x) ->
                     let sv = sharedVar.Value
                     let idxU = elemIndexFromByteOff off 4
                     let ptrTy = b.TypePointer(SCWorkgroup, tUint)
-                    let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; idxU |])
-                    let xu =
-                        match getT x with
-                        | Scalar U32 -> getV x
-                        | Scalar I32 | Scalar F32 -> b.EmitRes(OpBitcast, tUint, [| getV x |])
-                        | _ -> failwithf "SpirV: StoreShared supports 32-bit scalars, got %s" (Print.ty (getT x))
-                    b.Emit(OpStore, [| p; xu |])
+                    let toWord (st: ScalarTy) (id: uint32) =
+                        match st with
+                        | U32 -> id
+                        | I32 | F32 -> b.EmitRes(OpBitcast, tUint, [| id |])
+                        | Bool -> b.EmitRes(OpSelect, tUint, [| id; kU1; kU0 |])
+                    match getT x with
+                    | Scalar s ->
+                        let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; idxU |])
+                        b.Emit(OpStore, [| p; toWord s (getV x) |])
+                    | Vec (s, n) ->
+                        for i = 0 to n - 1 do
+                            let wi = if i = 0 then idxU else b.EmitRes(OpIAdd, tUint, [| idxU; b.ConstU32(uint32 i) |])
+                            let p = b.EmitRes(OpAccessChain, ptrTy, [| sv; wi |])
+                            let comp = b.EmitRes(OpCompositeExtract, scalarSpv s, [| getV x; uint32 i |])
+                            b.Emit(OpStore, [| p; toWord s comp |])
+                    | other -> failwithf "SpirV: StoreShared unsupported type %s" (Print.ty other)
                 | Instr.AtomicBuffer(v, t, op, binding, off, x) ->
                     let bufVar, elemTy = bufVars.[binding]
                     let idxU = elemIndexFromByteOff off (tyByteSize elemTy)
@@ -1343,6 +1455,156 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 | Instr.Return ->
                     b.Emit(OpReturn, [||])
                     terminated <- true
+                | Instr.SubgroupShuffle(v, t, mode, x, lane) ->
+                    let laneU =
+                        match getT lane with
+                        | Scalar U32 -> getV lane
+                        | Scalar I32 -> b.EmitRes(OpBitcast, tUint, [| getV lane |])
+                        | other -> failwithf "SpirV: subgroup shuffle lane must be i32/u32, got %s" (Print.ty other)
+                    let op =
+                        match mode with
+                        | ShuffleMode.Idx  -> OpGroupNonUniformShuffle
+                        | ShuffleMode.Xor  -> OpGroupNonUniformShuffleXor
+                        | ShuffleMode.Up   -> OpGroupNonUniformShuffleUp
+                        | ShuffleMode.Down -> OpGroupNonUniformShuffleDown
+                    setV v (b.EmitRes(op, tySpv t, [| b.ConstU32 ScopeSubgroup; getV x; laneU |])) t
+                | Instr.SubgroupBroadcast(v, t, x, lane) ->
+                    let laneU =
+                        match getT lane with
+                        | Scalar U32 -> getV lane
+                        | Scalar I32 -> b.EmitRes(OpBitcast, tUint, [| getV lane |])
+                        | other -> failwithf "SpirV: subgroup broadcast lane must be i32/u32, got %s" (Print.ty other)
+                    setV v (b.EmitRes(OpGroupNonUniformShuffle, tySpv t, [| b.ConstU32 ScopeSubgroup; getV x; laneU |])) t
+                | Instr.SubgroupAdd(v, t, x) ->
+                    let op =
+                        match t with
+                        | Scalar F32 | Vec(F32, _) -> OpGroupNonUniformFAdd
+                        | Scalar I32 | Scalar U32 | Vec(I32, _) | Vec(U32, _) -> OpGroupNonUniformIAdd
+                        | _ -> failwithf "SpirV: SubgroupAdd unsupported type %s" (Print.ty t)
+                    setV v (b.EmitRes(op, tySpv t, [| b.ConstU32 ScopeSubgroup; GroupOpReduce; getV x |])) t
+                | Instr.SubgroupMax(v, t, x) ->
+                    let op =
+                        match t with
+                        | Scalar F32 | Vec(F32, _) -> OpGroupNonUniformFMax
+                        | Scalar I32 | Vec(I32, _) -> OpGroupNonUniformSMax
+                        | Scalar U32 | Vec(U32, _) -> OpGroupNonUniformUMax
+                        | _ -> failwithf "SpirV: SubgroupMax unsupported type %s" (Print.ty t)
+                    setV v (b.EmitRes(op, tySpv t, [| b.ConstU32 ScopeSubgroup; GroupOpReduce; getV x |])) t
+                | Instr.MatrixMulAcc(v, t, prec, shape, a, bVal, c) ->
+                    let unpackPair (uId: uint32) =
+                        match prec with
+                        | MmaPrecision.Bf16F32 ->
+                            let loB = b.EmitRes(OpShiftLeftLogical, tUint, [| uId; b.ConstU32 16u |])
+                            let hiB = b.EmitRes(OpBitwiseAnd, tUint, [| uId; b.ConstU32 0xFFFF0000u |])
+                            b.EmitRes(OpBitcast, tFloat, [| loB |]), b.EmitRes(OpBitcast, tFloat, [| hiB |])
+                        | _ ->
+                            let p2 = b.EmitRes(OpExtInst, tV2F, [| glsl; GLSL_UnpackHalf2x16; uId |])
+                            b.EmitRes(OpCompositeExtract, tFloat, [| p2; 0u |]),
+                            b.EmitRes(OpCompositeExtract, tFloat, [| p2; 1u |])
+                    if shape.M = 16 && shape.N = 8 && shape.K = 16 then
+                        let vA, vB, lx, ly = mmaScratchVars.Value
+                        let ptrF = b.TypePointer(SCWorkgroup, tFloat)
+                        let lidX = emitLoadBuiltin (Scalar U32) Builtin.WorkitemIdX
+                        let lidY = emitLoadBuiltin (Scalar U32) Builtin.WorkitemIdY
+                        let lidZ = emitLoadBuiltin (Scalar U32) Builtin.WorkitemIdZ
+                        let rowPitch = b.ConstU32(uint32 lx)
+                        let planePitch = b.ConstU32(uint32 (lx * ly))
+                        let lid =
+                            let t1 = b.EmitRes(OpIMul, tUint, [| lidZ; planePitch |])
+                            let t2 = b.EmitRes(OpIMul, tUint, [| lidY; rowPitch |])
+                            let t3 = b.EmitRes(OpIAdd, tUint, [| t1; t2 |])
+                            b.EmitRes(OpIAdd, tUint, [| t3; lidX |])
+                        let warpId = b.EmitRes(OpShiftRightLogical, tUint, [| lid; b.ConstU32 5u |])
+                        let lane = b.EmitRes(OpBitwiseAnd, tUint, [| lid; b.ConstU32 31u |])
+                        let g = b.EmitRes(OpShiftRightLogical, tUint, [| lane; kU2 |])
+                        let th = b.EmitRes(OpBitwiseAnd, tUint, [| lane; kU3 |])
+                        let t2 = b.EmitRes(OpShiftLeftLogical, tUint, [| th; kU1 |])
+                        let baseA = b.EmitRes(OpIMul, tUint, [| warpId; b.ConstU32 256u |])
+                        let baseB = b.EmitRes(OpIMul, tUint, [| warpId; b.ConstU32 128u |])
+                        let storeA (row: uint32) (col: uint32) (valId: uint32) =
+                            let r16 = b.EmitRes(OpShiftLeftLogical, tUint, [| row; kU4 |])
+                            let idx = b.EmitRes(OpIAdd, tUint, [| baseA; b.EmitRes(OpIAdd, tUint, [| r16; col |]) |])
+                            let p = b.EmitRes(OpAccessChain, ptrF, [| vA; idx |])
+                            b.Emit(OpStore, [| p; valId |])
+                        let storeB (row: uint32) (col: uint32) (valId: uint32) =
+                            let r8 = b.EmitRes(OpShiftLeftLogical, tUint, [| row; kU3 |])
+                            let idx = b.EmitRes(OpIAdd, tUint, [| baseB; b.EmitRes(OpIAdd, tUint, [| r8; col |]) |])
+                            let p = b.EmitRes(OpAccessChain, ptrF, [| vB; idx |])
+                            b.Emit(OpStore, [| p; valId |])
+                        let g8 = b.EmitRes(OpIAdd, tUint, [| g; b.ConstU32 8u |])
+                        let t2p1 = b.EmitRes(OpIAdd, tUint, [| t2; kU1 |])
+                        let t2p8 = b.EmitRes(OpIAdd, tUint, [| t2; b.ConstU32 8u |])
+                        let t2p9 = b.EmitRes(OpIAdd, tUint, [| t2; b.ConstU32 9u |])
+                        let aV, bV = getV a, getV bVal
+                        let a00, a01 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| aV; 0u |]))
+                        let a10, a11 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| aV; 1u |]))
+                        let a20, a21 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| aV; 2u |]))
+                        let a30, a31 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| aV; 3u |]))
+                        storeA g t2 a00; storeA g t2p1 a01
+                        storeA g8 t2 a10; storeA g8 t2p1 a11
+                        storeA g t2p8 a20; storeA g t2p9 a21
+                        storeA g8 t2p8 a30; storeA g8 t2p9 a31
+                        let b00, b01 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| bV; 0u |]))
+                        let b10, b11 = unpackPair (b.EmitRes(OpCompositeExtract, tUint, [| bV; 1u |]))
+                        storeB t2 g b00; storeB t2p1 g b01
+                        storeB t2p8 g b10; storeB t2p9 g b11
+                        b.Emit(OpControlBarrier, [| b.ConstU32 ScopeWorkgroup; b.ConstU32 ScopeWorkgroup; b.ConstU32 MemSemAcqRelWorkgroup |])
+                        let dotElem (row: uint32) (col: uint32) (cInit: uint32) =
+                            let r16 = b.EmitRes(OpShiftLeftLogical, tUint, [| row; kU4 |])
+                            let rowBase = b.EmitRes(OpIAdd, tUint, [| baseA; r16 |])
+                            let colBase = b.EmitRes(OpIAdd, tUint, [| baseB; col |])
+                            let mutable acc = cInit
+                            for kk = 0 to 15 do
+                                let pA = b.EmitRes(OpAccessChain, ptrF, [| vA; b.EmitRes(OpIAdd, tUint, [| rowBase; b.ConstU32(uint32 kk) |]) |])
+                                let pB = b.EmitRes(OpAccessChain, ptrF, [| vB; b.EmitRes(OpIAdd, tUint, [| colBase; b.ConstU32(uint32 (kk * 8)) |]) |])
+                                let va = b.EmitRes(OpLoad, tFloat, [| pA |])
+                                let vb = b.EmitRes(OpLoad, tFloat, [| pB |])
+                                let pr = b.EmitRes(OpFMul, tFloat, [| va; vb |])
+                                acc <- b.EmitRes(OpFAdd, tFloat, [| acc; pr |])
+                            acc
+                        let cV = getV c
+                        let d0 = dotElem g t2 (b.EmitRes(OpCompositeExtract, tFloat, [| cV; 0u |]))
+                        let d1 = dotElem g t2p1 (b.EmitRes(OpCompositeExtract, tFloat, [| cV; 1u |]))
+                        let d2 = dotElem g8 t2 (b.EmitRes(OpCompositeExtract, tFloat, [| cV; 2u |]))
+                        let d3 = dotElem g8 t2p1 (b.EmitRes(OpCompositeExtract, tFloat, [| cV; 3u |]))
+                        b.Emit(OpControlBarrier, [| b.ConstU32 ScopeWorkgroup; b.ConstU32 ScopeWorkgroup; b.ConstU32 MemSemAcqRelWorkgroup |])
+                        setV v (b.EmitRes(OpCompositeConstruct, tV4F, [| d0; d1; d2; d3 |])) t
+                    else
+                        // Per-lane dot-accumulate MMA
+                        let ta = getT a
+                        let n = match ta with Vec(_, k) -> k | _ -> 1
+                        let compOf (vid: ValueId) (st: ScalarTy) (idx: int) =
+                            if n = 1 then getV vid
+                            else b.EmitRes(OpCompositeExtract, scalarSpv st, [| getV vid; uint32 idx |])
+                        match prec with
+                        | MmaPrecision.F32 ->
+                            let prod =
+                                if n = 1 then b.EmitRes(OpFMul, tFloat, [| getV a; getV bVal |])
+                                else b.EmitRes(OpDot, tFloat, [| getV a; getV bVal |])
+                            setV v (b.EmitRes(OpFAdd, tFloat, [| getV c; prod |])) t
+                        | MmaPrecision.F16F32 | MmaPrecision.Bf16F32 ->
+                            let mutable acc = getV c
+                            for idx = 0 to n - 1 do
+                                let ua = compOf a U32 idx
+                                let ub = compOf bVal U32 idx
+                                let a0, a1 = unpackPair ua
+                                let b0, b1 = unpackPair ub
+                                let p0 = b.EmitRes(OpFMul, tFloat, [| a0; b0 |])
+                                let p1 = b.EmitRes(OpFMul, tFloat, [| a1; b1 |])
+                                acc <- b.EmitRes(OpFAdd, tFloat, [| acc; b.EmitRes(OpFAdd, tFloat, [| p0; p1 |]) |])
+                            setV v acc t
+                        | MmaPrecision.Int8I32 ->
+                            let mutable acc = getV c
+                            let k8 = b.ConstU32 8u
+                            for idx = 0 to n - 1 do
+                                let ia = b.EmitRes(OpBitcast, tInt, [| compOf a U32 idx |])
+                                let ib = b.EmitRes(OpBitcast, tInt, [| compOf bVal U32 idx |])
+                                for sh in [| 0u; 8u; 16u; 24u |] do
+                                    let sa = b.EmitRes(OpBitFieldSExtract, tInt, [| ia; b.ConstU32 sh; k8 |])
+                                    let sb = b.EmitRes(OpBitFieldSExtract, tInt, [| ib; b.ConstU32 sh; k8 |])
+                                    let pr = b.EmitRes(OpIMul, tInt, [| sa; sb |])
+                                    acc <- b.EmitRes(OpIAdd, tInt, [| acc; pr |])
+                            setV v acc t
 
         emitBlock k.Body
         if terminated then
@@ -1364,6 +1626,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
             b.ExecutionMode(mainId, ExecModeOriginUpperLeft, [||])
         | Vertex -> ()
 
-        Ok (b.Build())
+        let spvVer = if usesSgBasic then 0x00010300u else 0x00010000u
+        Ok (b.Build(spvVer))
     with ex ->
         Error (sprintf "SpirV.emit: %s" ex.Message)
