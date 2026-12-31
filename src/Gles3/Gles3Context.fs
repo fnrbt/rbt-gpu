@@ -509,6 +509,9 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     let mutable pendingClearDepth = false
     let mutable pendingClearStencil = false
     let mutable disposed = false
+#if !RBT
+    let mutable presentRowScratch : byte[] = [||]
+#endif
 
     let getVao () =
         if boundVao = 0u then defaultVao
@@ -2014,6 +2017,43 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             Array.blit tmp 0 dst 0 (min tmp.Length dst.Length)
         | _ -> ()
 
+#if !RBT
+    /// Copy the default backbuffer into a top-down RGBA8 span (row 0 = top)
+    /// suitable for presenting to HTML <canvas>, shared memory, or window compositors.
+    /// Reads bottom-up pixels straight into `dst` and flips rows in-place using a 1-row scratch buffer.
+    member _.PresentRgbaTopDown(dst: System.Span<byte>) =
+        ensureClearExecuted ()
+        flushFences ()
+        let rowBytes = backW * 4
+        let total = rowBytes * backH
+        if dst.Length < total || backW <= 0 || backH <= 0 then () else
+        let rb = device.CreateBuffer { Size = uint64 total; Usage = BufferUsage.CopyDst; Label = "gl_present" }
+        let enc = device.CreateCommandEncoder()
+        enc.CopyTextureToBuffer(backColor, 0u, 0u, uint32 backW, uint32 backH, rb, 0UL, uint32 rowBytes)
+        let f = device.Submit [| enc.Finish() |]
+        device.WaitFence(f, UInt64.MaxValue) |> ignore
+        device.ReadBufferSpan(rb, 0UL, dst.Slice(0, total))
+        device.DestroyBuffer rb
+        if backH > 1 then
+            if presentRowScratch.Length < rowBytes then
+                presentRowScratch <- System.GC.AllocateUninitializedArray<byte> rowBytes
+            let rowTmp = System.Span<byte>(presentRowScratch, 0, rowBytes)
+            let mutable lo = 0
+            let mutable hi = backH - 1
+            while lo < hi do
+                let top = dst.Slice(lo * rowBytes, rowBytes)
+                let bot = dst.Slice(hi * rowBytes, rowBytes)
+                top.CopyTo(rowTmp)
+                bot.CopyTo(top)
+                rowTmp.CopyTo(bot)
+                lo <- lo + 1
+                hi <- hi - 1
+
+    /// Copy the default backbuffer into a top-down RGBA8 buffer (row 0 = top)
+    /// suitable for presenting to HTML <canvas> or window compositors.
+    member this.PresentRgbaTopDown(dst: byte[]) =
+        this.PresentRgbaTopDown(dst.AsSpan())
+#else
     /// Copy the default backbuffer into a top-down RGBA8 buffer (row 0 = top)
     /// suitable for presenting to HTML <canvas> or window compositors.
     member _.PresentRgbaTopDown(dst: byte[]) =
@@ -2032,6 +2072,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         if dst.Length >= total then
             for y in 0 .. backH - 1 do
                 Array.blit raw ((backH - 1 - y) * rowBytes) dst (y * rowBytes) rowBytes
+#endif
 
     interface IDisposable with
         member _.Dispose() =

@@ -664,6 +664,10 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                 finished <- true
                 { Id = add cmdBufs cmd })) :> IGpuCommandEncoder
 
+#if !RBT
+    let mutable readScratch : byte[] = [||]
+#endif
+
     interface IGpuDevice with
         member _.DeviceName = sprintf "%s (%s)" name transport.DeviceName
         member _.CreateBuffer d =
@@ -687,6 +691,17 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
             if data.Length > 0 then
                 wait ()
                 transport.ReadBo(memory.Bo,off,data)
+#if !RBT
+        member _.ReadBufferSpan(b,off,data) =
+            let memory = buffer b BufferUsage.None
+            range memory off (uint64 data.Length)
+            if data.Length > 0 then
+                wait ()
+                if readScratch.Length <> data.Length then
+                    readScratch <- System.GC.AllocateUninitializedArray<byte> data.Length
+                transport.ReadBo(memory.Bo,off,readScratch)
+                System.ReadOnlySpan<byte>(readScratch, 0, data.Length).CopyTo(data)
+#endif
         member _.CreateTexture d =
             graphics ()
             require (d.Dimension = D2 && d.DepthOrArrayLayers = 1u && d.MipLevelCount = 1u && d.Width > 0u && d.Height > 0u && uint64 d.Width*uint64 d.Height <= uint64 Int32.MaxValue/4UL) "Expected single-level 2D texture"

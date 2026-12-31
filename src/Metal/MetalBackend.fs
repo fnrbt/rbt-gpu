@@ -695,6 +695,12 @@ type MetalDevice private (device: nativeint, queue: nativeint, devName: string, 
             if dst.Length > 0 then
                 let obj = buffers.[buf.Id]
                 Marshal.Copy(obj.Contents + nativeint offset, dst, 0, dst.Length)
+#if !RBT
+        member _.ReadBufferSpan(buf: GpuBuffer, offset: uint64, dst: System.Span<byte>) =
+            if dst.Length > 0 then
+                let obj = buffers.[buf.Id]
+                System.ReadOnlySpan<byte>((obj.Contents + nativeint offset).ToPointer(), dst.Length).CopyTo(dst)
+#endif
 
         member _.CreateTexture(desc: TextureDescriptor) =
             let cube = desc.Dimension = TextureDimension.Cube

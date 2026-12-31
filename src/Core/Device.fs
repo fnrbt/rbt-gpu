@@ -380,6 +380,9 @@ type IGpuDevice =
     abstract DestroyBuffer : GpuBuffer -> unit
     abstract WriteBuffer : GpuBuffer * uint64 * byte[] -> unit
     abstract ReadBuffer : GpuBuffer * uint64 * byte[] -> unit
+#if !RBT
+    abstract ReadBufferSpan : GpuBuffer * uint64 * System.Span<byte> -> unit
+#endif
     abstract CreateTexture : TextureDescriptor -> GpuTexture
     abstract DestroyTexture : GpuTexture -> unit
     abstract WriteTexture : GpuTexture * byte[] * uint32 * uint32 * uint32 -> unit

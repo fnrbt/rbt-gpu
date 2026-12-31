@@ -1,5 +1,7 @@
 module Rbt.Gpu.Vulkan.VulkanDevice
 
+#nowarn "9"
+
 // Pure-F# Linux Vulkan 1.0 IGpuDevice implementation over libvulkan.so.1.
 // Automatically falls back to Lavapipe (VK_PHYSICAL_DEVICE_TYPE_CPU) when no
 // hardware GPU is present, or when RBT_GPU_FORCE_SW=1 is set.
@@ -889,6 +891,16 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
 
     // internal helpers kept on interface implementation only
 
+    member private _.readBufferSpan(buf: GpuBuffer, offset: uint64, dst: Span<byte>) =
+        if dst.Length > 0 then
+            let obj = buffers.[buf.Id]
+            let mutable ptr = 0n
+            checkVk "vkMapMemory(read)" (vkMapMemory(device, obj.Memory, offset, uint64 dst.Length, 0u, &ptr))
+            try
+                ReadOnlySpan<byte>(ptr.ToPointer(), dst.Length).CopyTo(dst)
+            finally
+                vkUnmapMemory(device, obj.Memory)
+
     interface IGpuDevice with
         member _.DeviceName = devName
 
@@ -914,12 +926,11 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             Marshal.Copy(data, 0, ptr, data.Length)
             vkUnmapMemory(device, obj.Memory)
 
-        member _.ReadBuffer(buf: GpuBuffer, offset: uint64, dst: byte[]) =
-            let obj = buffers.[buf.Id]
-            let mutable ptr = 0n
-            checkVk "vkMapMemory(read)" (vkMapMemory(device, obj.Memory, offset, uint64 dst.Length, 0u, &ptr))
-            Marshal.Copy(ptr, dst, 0, dst.Length)
-            vkUnmapMemory(device, obj.Memory)
+        member this.ReadBuffer(buf: GpuBuffer, offset: uint64, dst: byte[]) =
+            this.readBufferSpan(buf, offset, dst.AsSpan())
+
+        member this.ReadBufferSpan(buf: GpuBuffer, offset: uint64, dst: Span<byte>) =
+            this.readBufferSpan(buf, offset, dst)
 
         member _.CreateTexture(desc: TextureDescriptor) =
             let cube = desc.Dimension = TextureDimension.Cube

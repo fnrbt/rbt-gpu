@@ -587,6 +587,19 @@ type private Client(transport: ITransport) =
                 let bytes = readResult
                 readResult <- null
                 Array.blit bytes 0 data 0 data.Length
+#if !RBT
+        member _.ReadBufferSpan(b, offset, data) =
+            healthy ()
+            checkRange (acquire Kind.Buffer b.Id).Capacity offset (uint64 data.Length)
+            if data.Length > MaxGrantBytes then invalidOp "Read exceeds the render grant size limit"
+            if data.Length > 0 then
+                enqueue Unit (Command.ReadBuffer(b, offset, data.Length))
+                flush 0UL data.Length
+                drainAll ()
+                let bytes = readResult
+                readResult <- null
+                System.ReadOnlySpan<byte>(bytes, 0, data.Length).CopyTo(data)
+#endif
 
         member _.CreateTexture d =
             let snapshot : TextureDescriptor = { d with Label = text d.Label }

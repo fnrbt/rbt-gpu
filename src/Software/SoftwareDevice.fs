@@ -385,6 +385,13 @@ type private Device() =
             let src = buffer b BufferUsage.None
             range src.Length off (uint64 data.Length)
             Array.blit src (int off) data 0 data.Length
+#if !RBT
+        member _.ReadBufferSpan(b,off,data) =
+            let src = buffer b BufferUsage.None
+            range src.Length off (uint64 data.Length)
+            if data.Length > 0 then
+                System.ReadOnlySpan<byte>(src, int off, data.Length).CopyTo(data)
+#endif
         member _.CreateTexture d =
             check ()
             require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u) "Invalid texture usage"

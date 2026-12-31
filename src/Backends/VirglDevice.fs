@@ -420,6 +420,9 @@ type VirglDevice(transport: IVirglTransport) =
     let pendingCmds = VirglCommandBuffer()
     let mutable lastFence = 0UL
     let mutable disposed = false
+#if !RBT
+    let mutable readScratch : byte[] = [||]
+#endif
 
 #if RBT_GPU_QA
     // Depth-tested indexed draws per color texture, for QA builds only. Each recorded
@@ -1036,6 +1039,19 @@ type VirglDevice(transport: IVirglTransport) =
                 let n = uint32 dst.Length
                 transport.DownloadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, dst)
             | _ -> ()
+#if !RBT
+        member _.ReadBufferSpan(buf, offset, dst) =
+            match buffers.TryGetValue buf.Id with
+            | true, bo when dst.Length > 0 ->
+                if offset > bo.Size || uint64 dst.Length > bo.Size - offset then invalidArg "offset" "VirGL read out of bounds"
+                waitForSubmission ()
+                let n = dst.Length
+                if readScratch.Length <> n then
+                    readScratch <- System.GC.AllocateUninitializedArray<byte> n
+                transport.DownloadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, uint32 n, 1u, 1u, uint32 n, readScratch)
+                System.ReadOnlySpan<byte>(readScratch, 0, n).CopyTo(dst)
+            | _ -> ()
+#endif
 
         member _.CreateTexture(desc) =
             if desc.Dimension = TextureDimension.Cube && not (CubeRules.validTexture desc) then
