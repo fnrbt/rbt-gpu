@@ -262,7 +262,7 @@ let scanLayout (bytes: byte[]) (start: int) (len: int) : Layout[] =
     let mutable off = 0
     let mutable fin = false
     while not fin && off + 8 <= len do
-        let w0 = System.BitConverter.ToUInt64(bytes, start + off)
+        let w0 = Gpu.Intel.Compat.readU64LE bytes (start + off)
         let c = isCompact w0
         let n = if c then 8 else 16
         if off + n > len then fin <- true
@@ -287,10 +287,10 @@ let uncompactProgram (dev: DevInfo) (bytes: byte[]) (start: int) (len: int) (pro
     let res = Array.zeroCreate layouts.Length
     for i in 0 .. layouts.Length - 1 do
         let l = layouts.[i]
-        let w0 = System.BitConverter.ToUInt64(bytes, start + l.Offset)
+        let w0 = Gpu.Intel.Compat.readU64LE bytes (start + l.Offset)
         let (a, b) =
             if l.Compacted then uncompactInst dev w0
-            else (w0, System.BitConverter.ToUInt64(bytes, start + l.Offset + 8))
+            else (w0, Gpu.Intel.Compat.readU64LE bytes (start + l.Offset + 8))
         let mutable a = a
         let mutable b = b
         let op = Ops.hwToOp.[int (a &&& 0x7FUL)]

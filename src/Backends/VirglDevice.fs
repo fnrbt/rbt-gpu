@@ -154,6 +154,67 @@ and private ComputeOp =
     | CSetBindGroup of uint32 * uint64
     | CDispatch of uint32 * uint32 * uint32
 
+type private VirglRenderPass
+    (
+        ops: List<CmdOp>,
+        desc: RenderPassDescriptor,
+        requireStencilBacking: RenderPassDescriptor -> GpuRenderPipeline -> unit
+    ) =
+    let pops = List<PassOp>()
+    interface IGpuRenderPass with
+        member _.SetPipeline(p) =
+            requireStencilBacking desc p
+            pops.Add(PSetPipeline p.Id)
+        member _.SetBindGroup(s, bg) = pops.Add(PSetBindGroup(s, bg.Id))
+        member _.SetVertexBuffer(s, b, o) = pops.Add(PSetVertexBuffer(s, b.Id, o))
+        member _.SetIndexBuffer(b, f, o) = pops.Add(PSetIndexBuffer(b.Id, f, o))
+        member _.SetViewport(x, y, w, h, mn, mx) = pops.Add(PSetViewport(x, y, w, h, mn, mx))
+        member _.SetScissorRect(x, y, w, h) = pops.Add(PSetScissor(x, y, w, h))
+        member _.SetBlendConstant(c) = pops.Add(PSetBlendColor c)
+        member _.SetStencilReference(r) = pops.Add(PSetStencilRef(byte r, byte r))
+        member _.Draw(c, i, fv, fi) = pops.Add(PDraw(c, i, fv, fi))
+        member _.DrawIndexed(c, i, fi, bias, fInst) = pops.Add(PDrawIndexed(c, i, fi, bias, fInst))
+        member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops))
+    interface IStencilRenderPass with
+        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back))
+
+type private VirglComputePass(ops: List<CmdOp>) =
+    let cops = List<ComputeOp>()
+    interface IGpuComputePass with
+        member _.SetPipeline(p) = cops.Add(CSetPipeline p.Id)
+        member _.SetBindGroup(s, bg) = cops.Add(CSetBindGroup(s, bg.Id))
+        member _.DispatchWorkgroups(x, y, z) = cops.Add(CDispatch(x, y, z))
+        member _.End() = ops.Add(CmdComputePass(List.ofSeq cops))
+
+type private VirglCommandEncoder
+    (
+        rejectCubeAttachments: RenderPassDescriptor -> unit,
+        requireStencilBacking: RenderPassDescriptor -> GpuRenderPipeline -> unit,
+        rejectCubeCopy: GpuTexture -> unit,
+        finishFn: List<CmdOp> -> GpuCommandBuffer
+    ) =
+    let ops = List<CmdOp>()
+    interface IGpuCommandEncoder with
+        member _.BeginRenderPass(desc) =
+            rejectCubeAttachments desc
+            VirglRenderPass(ops, desc, requireStencilBacking) :> IGpuRenderPass
+        member _.BeginComputePass(_label) =
+            VirglComputePass(ops) :> IGpuComputePass
+        member _.PrepareSampledTexture(_tex) = ()
+        member _.CopyBufferToBuffer(src, sOff, dst, dOff, size) =
+            ops.Add(CmdCopyBufToBuf(src.Id, sOff, dst.Id, dOff, size))
+        member _.CopyBufferToTexture(src, sOff, stride, dst, x, y, w, h) =
+            rejectCubeCopy dst
+            ops.Add(CmdCopyBufToTex(src.Id, sOff, stride, dst.Id, x, y, w, h))
+        member _.CopyTextureToBuffer(src, x, y, w, h, dst, dOff, stride) =
+            rejectCubeCopy src
+            ops.Add(CmdCopyTexToBuf(src.Id, x, y, w, h, dst.Id, dOff, stride))
+        member _.CopyTextureToTexture(src, dst, w, h) =
+            rejectCubeCopy src
+            rejectCubeCopy dst
+            ops.Add(CmdCopyTexToTex(src.Id, dst.Id, w, h))
+        member _.Finish() = finishFn ops
+
 // --- Oversized submissions --------------------------------------------------
 
 /// Splits a render pass that exceeds a transport's command budget. Only for that
@@ -180,7 +241,7 @@ module internal DrawBudget =
         let objects = Dictionary<uint32, int>() // handle -> object type
         let creates = List<ArraySegment<uint32>>()
         // The latest packet for each (replay order, stage or object type, slot).
-        let state = SortedDictionary<struct (int * int * uint32), ArraySegment<uint32>>()
+        let state = Dictionary<struct (int * int * uint32), ArraySegment<uint32>>()
         let mutable index = ArraySegment<uint32>.Empty
         // Everything since the last draw, except index buffers.
         let pending = List<ArraySegment<uint32>>()
@@ -207,7 +268,7 @@ module internal DrawBudget =
 
             if cmd = ContextCmd.CreateObject then
                 require (p.ObjType <= ObjectType.Surface) "unsupported object type"
-                require (objects.TryAdd(at 1, p.ObjType)) "object handle created twice"
+                require (Gpu.RbtCompat.dictTryAdd objects (at 1) p.ObjType) "object handle created twice"
                 creates.Add packet
                 pending.Add packet
             elif cmd = ContextCmd.SetFramebufferState then
@@ -269,8 +330,13 @@ module internal DrawBudget =
                     parts.Count > 0 &&
                     parts.[parts.Count - 1].Count + size pending + newIndex.Count + packet.Count <= maxWords
                 let setup =
-                    if fits || parts.Count = 0 then pending :> seq<ArraySegment<uint32>>
-                    else Seq.append creates state.Values
+                    if fits || parts.Count = 0 then pending.ToArray()
+                    else
+                        let sortedState =
+                            let arr = ResizeArray<struct (int * int * uint32) * ArraySegment<uint32>>()
+                            for kv in state do arr.Add(kv.Key, kv.Value)
+                            arr.ToArray() |> Array.sortBy fst |> Array.map snd
+                        Array.append (creates.ToArray()) sortedState
                 let indexSetup = if fits || not indexed then newIndex else index
                 if not fits then
                     require (parts.Count < maxParts) "too many parts"
@@ -278,9 +344,10 @@ module internal DrawBudget =
                     parts.Add(List<uint32>())
                     boundIndex <- -1
                 let part = parts.[parts.Count - 1]
-                for segment in setup do part.AddRange segment
-                part.AddRange indexSetup
-                part.AddRange packet
+                for segment in setup do
+                    for wi = 0 to segment.Count - 1 do part.Add segment.Array.[segment.Offset + wi]
+                for wi = 0 to indexSetup.Count - 1 do part.Add indexSetup.Array.[indexSetup.Offset + wi]
+                for wi = 0 to packet.Count - 1 do part.Add packet.Array.[packet.Offset + wi]
                 if indexed then boundIndex <- index.Offset
                 pending.Clear()
             else fail ("unsupported command " + string cmd)
@@ -296,7 +363,12 @@ let mutable private lastHandleId = 0L
 /// one device can never mistake another's handle for its own. They are never
 /// reused, and are unrelated to the per-device VirGL resource and object IDs.
 let private allocId () : uint64 =
+#if RBT
+    lastHandleId <- lastHandleId + 1L
+    let id = lastHandleId
+#else
     let id = Threading.Interlocked.Increment(&lastHandleId)
+#endif
     if id <= 0L then invalidOp "VirGL handle space exhausted"
     uint64 id
 
@@ -820,7 +892,7 @@ type VirglDevice(transport: IVirglTransport) =
                 | Some cp ->
                     let (lx, ly, lz) = match cp.Cs.Tgsi.Stage with Stage.Compute s -> s | _ -> (1, 1, 1)
                     bindUniforms cb cp.Cs boundBgs
-                    let ssbos = SortedDictionary<int, uint32 * uint32 * uint32>()
+                    let ssbos = Dictionary<int, uint32 * uint32 * uint32>()
                     for kv in boundBgs do
                         let setIdx = int kv.Key
                         for ekv in kv.Value.Entries do
@@ -905,14 +977,14 @@ type VirglDevice(transport: IVirglTransport) =
                         let row = int (width * texel)
                         let packed = Array.zeroCreate<byte> (row * int height)
                         for i in 0 .. int height - 1 do
-                            Buffer.BlockCopy(data, int (offset + uint64 i * uint64 pitch), packed, i * row, row)
+                            Array.blit data (int (offset + uint64 i * uint64 pitch)) packed (i * row) row
                         transport.UploadResource(t.ResId, 0u, x, y, layer, width, height, 1u, uint32 row, packed)
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
 
         member _.CreateBuffer(desc) =
-            if desc.Size > uint64 System.Array.MaxLength then invalidArg "desc" "VirGL buffer exceeds addressable size"
+            if desc.Size > uint64 Gpu.RbtCompat.maxArrayLength then invalidArg "desc" "VirGL buffer exceeds addressable size"
             let id = allocId ()
             let resId = allocRes ()
             let size = max 16UL desc.Size
@@ -1175,51 +1247,14 @@ type VirglDevice(transport: IVirglTransport) =
             | _ -> ()
 
         member _.CreateCommandEncoder() =
-            let ops = List<CmdOp>()
-            { new IGpuCommandEncoder with
-                member _.BeginRenderPass(desc) =
-                    rejectCubeAttachments desc
-                    let pops = List<PassOp>()
-                    { new IGpuRenderPass with
-                        member _.SetPipeline(p) =
-                            requireStencilBacking desc p
-                            pops.Add(PSetPipeline p.Id)
-                        member _.SetBindGroup(s, bg) = pops.Add(PSetBindGroup(s, bg.Id))
-                        member _.SetVertexBuffer(s, b, o) = pops.Add(PSetVertexBuffer(s, b.Id, o))
-                        member _.SetIndexBuffer(b, f, o) = pops.Add(PSetIndexBuffer(b.Id, f, o))
-                        member _.SetViewport(x, y, w, h, mn, mx) = pops.Add(PSetViewport(x, y, w, h, mn, mx))
-                        member _.SetScissorRect(x, y, w, h) = pops.Add(PSetScissor(x, y, w, h))
-                        member _.SetBlendConstant(c) = pops.Add(PSetBlendColor c)
-                        member _.SetStencilReference(r) = pops.Add(PSetStencilRef(byte r, byte r))
-                        member _.Draw(c, i, fv, fi) = pops.Add(PDraw(c, i, fv, fi))
-                        member _.DrawIndexed(c, i, fi, bias, fInst) = pops.Add(PDrawIndexed(c, i, fi, bias, fInst))
-                        member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops))
-                      interface IStencilRenderPass with
-                        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back)) }
-                member _.BeginComputePass(_label) =
-                    let cops = List<ComputeOp>()
-                    { new IGpuComputePass with
-                        member _.SetPipeline(p) = cops.Add(CSetPipeline p.Id)
-                        member _.SetBindGroup(s, bg) = cops.Add(CSetBindGroup(s, bg.Id))
-                        member _.DispatchWorkgroups(x, y, z) = cops.Add(CDispatch(x, y, z))
-                        member _.End() = ops.Add(CmdComputePass(List.ofSeq cops)) }
-                member _.PrepareSampledTexture(_tex) = ()
-                member _.CopyBufferToBuffer(src, sOff, dst, dOff, size) =
-                    ops.Add(CmdCopyBufToBuf(src.Id, sOff, dst.Id, dOff, size))
-                member _.CopyBufferToTexture(src, sOff, stride, dst, x, y, w, h) =
-                    rejectCubeCopy dst
-                    ops.Add(CmdCopyBufToTex(src.Id, sOff, stride, dst.Id, x, y, w, h))
-                member _.CopyTextureToBuffer(src, x, y, w, h, dst, dOff, stride) =
-                    rejectCubeCopy src
-                    ops.Add(CmdCopyTexToBuf(src.Id, x, y, w, h, dst.Id, dOff, stride))
-                member _.CopyTextureToTexture(src, dst, w, h) =
-                    rejectCubeCopy src
-                    rejectCubeCopy dst
-                    ops.Add(CmdCopyTexToTex(src.Id, dst.Id, w, h))
-                member _.Finish() =
+            VirglCommandEncoder(
+                rejectCubeAttachments,
+                requireStencilBacking,
+                rejectCubeCopy,
+                (fun ops ->
                     let id = allocId ()
                     cmdBufs.[id] <- List.ofSeq ops
-                    { Id = id } }
+                    { Id = id })) :> IGpuCommandEncoder
 
         member _.Submit(cbs) =
             let cb = VirglCommandBuffer()
@@ -1428,7 +1463,7 @@ module VirglDevice =
              0.7f;  0.7f; 0.0f; 1.0f;   0.0f; 0.0f; 1.0f; 1.0f
         |]
         let vBytes = Array.zeroCreate<byte> (verts.Length * 4)
-        Buffer.BlockCopy(verts, 0, vBytes, 0, vBytes.Length)
+        Gpu.RbtCompat.copySinglesToBytes verts vBytes 0
         cb.ResourceInlineWrite(vboResId, 0u, 0u, uint32 vBytes.Length, 0u, 0u, 0u, 0u, uint32 vBytes.Length, 1u, 1u, vBytes)
         cb.CreateVertexElements(5u, [|
             (0u, 0u, 0u, Pipe.FmtR32G32B32A32Float)
@@ -1501,7 +1536,7 @@ module StencilProbe =
                 -1.0f;  3.0f; 0.5f; 1.0f;   1.0f; 1.0f; 1.0f; 1.0f
             |]
             let bytes = Array.zeroCreate<byte> (floats.Length * 4)
-            Buffer.BlockCopy(floats, 0, bytes, 0, bytes.Length)
+            Gpu.RbtCompat.copySinglesToBytes floats bytes 0
             buffer BufferUsage.Vertex bytes
         let vs = shader (passThroughVertex ())
         let fs = shader (passThroughFragment ())

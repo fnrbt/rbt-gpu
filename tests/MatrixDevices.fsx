@@ -1,7 +1,7 @@
 // dotnet fsi tests/MatrixDevices.fsx [--rdna]     (--rdna needs LLVM 21.1 with the AMDGPU target)
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs" "../src/Software/Raster.fs" "../src/Software/SoftwareDevice.fs"
-#load "../src/Intel/Gen12Types.fs" "../src/Intel/Gen12Tables.fs" "../src/Intel/Gen12Decode.fs"
+#load "../src/Intel/IntelCompat.fs" "../src/Intel/Gen12Types.fs" "../src/Intel/Gen12Tables.fs" "../src/Intel/Gen12Decode.fs"
 #load "../src/Intel/Gen9Encode.fs" "../src/Intel/Gen12Print.fs" "../src/Intel/Gen12Encode.fs" "../src/Intel/Gen12Swsb.fs"
 #load "../src/Intel/Gen12Math.fs" "../src/Intel/Gen12Emu.fs" "../src/Intel/LegacyEu.fs"
 #load "../src/Intel/Gen12Payload.fs" "../src/Intel/Gen12Package.fs" "../src/Backends/IntelBackend.fs"

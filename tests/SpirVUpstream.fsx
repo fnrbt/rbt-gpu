@@ -1,7 +1,7 @@
 // dotnet fsi tests/SpirVUpstream.fsx <directory containing cube.vert.inc and cube.frag.inc>
 // Runs the unmodified Khronos cube demo shaders through the SPIR-V reader, the IR codec and the
 // software executor. Expectations are derived from the GLSL (cube.vert, cube.frag), not from the IR.
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Frontends/SpirVReader.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs"
 

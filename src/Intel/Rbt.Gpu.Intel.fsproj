@@ -10,6 +10,7 @@
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="IntelCompat.fs" />
     <Compile Include="Gen12Types.fs" />
     <Compile Include="Gen12Tables.fs" />
     <Compile Include="Gen12Decode.fs" />

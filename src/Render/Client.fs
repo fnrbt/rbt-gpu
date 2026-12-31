@@ -15,7 +15,10 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Text
+open Gpu.RbtCompat
+#if !RBT
 open System.Threading
+#endif
 open Rbt.Gpu.Device
 open Rbt.Gpu.Render.Protocol
 
@@ -31,7 +34,12 @@ let private counterMask = fenceBit - 1UL
 let mutable private lastOrdinal = 0L
 
 let private nextOrdinal () =
+#if RBT
+    lastOrdinal <- lastOrdinal + 1L
+    let ordinal = lastOrdinal
+#else
     let ordinal = Interlocked.Increment(&lastOrdinal)
+#endif
     if ordinal > MaxOrdinal then invalidOp "Render device space exhausted"
     uint64 ordinal
 
@@ -58,14 +66,13 @@ let private byteBudget = int64 MaxCommandBytes - 256L // leaves room for the hea
 let private MaxTextBytes = 4096
 [<Literal>]
 let private MaxItems = 4096
-let private strictUtf8 = UTF8Encoding(false, true)
-
 let private textCost (s: string) : int64 =
     if isNull s then 0L
     else
         let bytes =
-            try strictUtf8.GetByteCount s
-            with :? EncoderFallbackException -> invalidOp "Label or entry point is not valid Unicode"
+            match utf8BytesStrict s with
+            | Ok bs -> bs.Length
+            | Error _ -> invalidOp "Label or entry point is not valid Unicode"
         if bytes > MaxTextBytes then invalidOp "Label or entry point is too long"
         int64 bytes
 let private arrayCost (items: 'a[]) : int64 =
@@ -106,6 +113,70 @@ type private Recording() =
     /// Identifies the current pass, so stale pass objects are recognized.
     member val Pass = 0 with get, set
 
+type private ClientRenderPass
+    (
+        setPipeline: GpuRenderPipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        setVertexBuffer: uint32 -> GpuBuffer -> uint64 -> unit,
+        setIndexBuffer: GpuBuffer -> IndexFormat -> uint64 -> unit,
+        setViewport: float32 -> float32 -> float32 -> float32 -> float32 -> float32 -> unit,
+        setScissorRect: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        setBlendConstant: Color4 -> unit,
+        setStencilReference: uint32 -> unit,
+        draw: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        drawIndexed: uint32 -> uint32 -> uint32 -> int32 -> uint32 -> unit,
+        endPass: unit -> unit,
+        setStencilReferences: byte -> byte -> unit
+    ) =
+    interface IGpuRenderPass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(index, group) = setBindGroup index group
+        member _.SetVertexBuffer(slot, b, offset) = setVertexBuffer slot b offset
+        member _.SetIndexBuffer(b, format, offset) = setIndexBuffer b format offset
+        member _.SetViewport(x, y, w, h, near, far) = setViewport x y w h near far
+        member _.SetScissorRect(x, y, w, h) = setScissorRect x y w h
+        member _.SetBlendConstant color = setBlendConstant color
+        member _.SetStencilReference value = setStencilReference value
+        member _.Draw(vertices, instances, firstVertex, firstInstance) = draw vertices instances firstVertex firstInstance
+        member _.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance) = drawIndexed indices instances firstIndex baseVertex firstInstance
+        member _.End() = endPass ()
+    interface IStencilRenderPass with
+        member _.SetStencilReferences(front, back) = setStencilReferences front back
+
+type private ClientComputePass
+    (
+        setPipeline: GpuComputePipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        dispatchWorkgroups: uint32 -> uint32 -> uint32 -> unit,
+        endPass: unit -> unit
+    ) =
+    interface IGpuComputePass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(index, group) = setBindGroup index group
+        member _.DispatchWorkgroups(x, y, z) = dispatchWorkgroups x y z
+        member _.End() = endPass ()
+
+type private ClientCommandEncoder
+    (
+        beginRenderPass: RenderPassDescriptor -> IGpuRenderPass,
+        beginComputePass: string -> IGpuComputePass,
+        prepareSampledTexture: GpuTexture -> unit,
+        copyBufferToBuffer: GpuBuffer -> uint64 -> GpuBuffer -> uint64 -> uint64 -> unit,
+        copyBufferToTexture: GpuBuffer -> uint64 -> uint32 -> GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        copyTextureToBuffer: GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> GpuBuffer -> uint64 -> uint32 -> unit,
+        copyTextureToTexture: GpuTexture -> GpuTexture -> uint32 -> uint32 -> unit,
+        finish: unit -> GpuCommandBuffer
+    ) =
+    interface IGpuCommandEncoder with
+        member _.BeginRenderPass d = beginRenderPass d
+        member _.BeginComputePass label = beginComputePass label
+        member _.PrepareSampledTexture t = prepareSampledTexture t
+        member _.CopyBufferToBuffer(src, srcOffset, dst, dstOffset, size) = copyBufferToBuffer src srcOffset dst dstOffset size
+        member _.CopyBufferToTexture(src, offset, bytesPerRow, dst, x, y, w, h) = copyBufferToTexture src offset bytesPerRow dst x y w h
+        member _.CopyTextureToBuffer(src, x, y, w, h, dst, offset, bytesPerRow) = copyTextureToBuffer src x y w h dst offset bytesPerRow
+        member _.CopyTextureToTexture(src, dst, w, h) = copyTextureToTexture src dst w h
+        member _.Finish() = finish ()
+
 type private Client(transport: ITransport) =
     let prefix = nextOrdinal () <<< (CounterBits + 1)
     let mutable lastId = 0UL
@@ -123,7 +194,7 @@ type private Client(transport: ITransport) =
     let grants = ResizeArray<byte[]>()
     let mutable grantBytes = 0L
 
-    let inFlight = Queue<InFlight>()
+    let inFlight = SimpleQueue<InFlight>()
     let mutable inFlightBytes = 0L
     let mutable readResult : byte[] = null
 
@@ -176,11 +247,11 @@ type private Client(transport: ITransport) =
 
     /// Consume completions in order until reached, within one total timeout.
     let drain (timeout: uint64) (reached: unit -> bool) : bool =
-        let start = Stopwatch.GetTimestamp()
+        let start = getTimestamp ()
         let remaining () =
             if timeout = Infinite then Infinite
             else
-                let elapsed = uint64 (Stopwatch.GetElapsedTime(start).Ticks) * 100UL
+                let elapsed = elapsedNs start
                 if elapsed >= timeout then 0UL else timeout - elapsed
         let mutable arriving = true
         while arriving && not (reached ()) do
@@ -209,9 +280,13 @@ type private Client(transport: ITransport) =
             let batch : Batch = { Serial = lastSerial; Commands = commands; Grants = grants.ToArray() }
             clearPending ()
             let pushBatch () =
+#if RBT
+                transport.Push batch
+#else
                 match transport with
                 | :? IOwnedTransport as owned -> owned.PushOwned batch
                 | _ -> transport.Push batch
+#endif
             let mutable accepted = false
             while not accepted do
                 match attempt "Render transport push failed" pushBatch with
@@ -345,7 +420,7 @@ type private Client(transport: ITransport) =
         let touch kind id : Resource =
             let resource = acquire kind id
             recording.Refs.Add id |> ignore
-            recording.Refs.UnionWith resource.Refs
+            for r in resource.Refs do recording.Refs.Add r |> ignore
             resource
         let track kind id = touch kind id |> ignore
         let buffer (b: GpuBuffer) offset size = checkRange (touch Kind.Buffer b.Id).Capacity offset size
@@ -370,60 +445,59 @@ type private Client(transport: ITransport) =
             track Kind.BindGroup group.Id
             record Unit (Command.SetBindGroup(index, group))
 
-        let renderPass pass =
-            { new IGpuRenderPass with
-                member _.SetPipeline p =
+        let renderPass pass : IGpuRenderPass =
+            ClientRenderPass(
+                (fun p ->
                     inside pass
                     track Kind.RenderPipeline p.Id
-                    record Unit (Command.SetRenderPipeline p)
-                member _.SetBindGroup(index, group) = setBindGroup pass index group
-                member _.SetVertexBuffer(slot, b, offset) =
+                    record Unit (Command.SetRenderPipeline p)),
+                (fun index group -> setBindGroup pass index group),
+                (fun slot b offset ->
                     inside pass
                     buffer b offset 0UL
-                    record Unit (Command.SetVertexBuffer(slot, b, offset))
-                member _.SetIndexBuffer(b, format, offset) =
+                    record Unit (Command.SetVertexBuffer(slot, b, offset))),
+                (fun b format offset ->
                     inside pass
                     buffer b offset 0UL
-                    record Unit (Command.SetIndexBuffer(b, format, offset))
-                member _.SetViewport(x, y, w, h, near, far) =
+                    record Unit (Command.SetIndexBuffer(b, format, offset))),
+                (fun x y w h near far ->
                     inside pass
-                    record Unit (Command.SetViewport(x, y, w, h, near, far))
-                member _.SetScissorRect(x, y, w, h) =
+                    record Unit (Command.SetViewport(x, y, w, h, near, far))),
+                (fun x y w h ->
                     inside pass
-                    record Unit (Command.SetScissorRect(x, y, w, h))
-                member _.SetBlendConstant color =
+                    record Unit (Command.SetScissorRect(x, y, w, h))),
+                (fun color ->
                     inside pass
-                    record Unit (Command.SetBlendConstant color)
-                member _.SetStencilReference value =
+                    record Unit (Command.SetBlendConstant color)),
+                (fun value ->
                     inside pass
-                    record Unit (Command.SetStencilReference value)
-                member _.Draw(vertices, instances, firstVertex, firstInstance) =
+                    record Unit (Command.SetStencilReference value)),
+                (fun vertices instances firstVertex firstInstance ->
                     inside pass
-                    record Unit (Command.Draw(vertices, instances, firstVertex, firstInstance))
-                member _.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance) =
+                    record Unit (Command.Draw(vertices, instances, firstVertex, firstInstance))),
+                (fun indices instances firstIndex baseVertex firstInstance ->
                     inside pass
-                    record Unit (Command.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance))
-                member _.End() = endPass pass Command.EndRenderPass
-              interface IStencilRenderPass with
-                member _.SetStencilReferences(front, back) =
+                    record Unit (Command.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance))),
+                (fun () -> endPass pass Command.EndRenderPass),
+                (fun front back ->
                     inside pass
-                    record Unit (Command.SetStencilReferences(front, back)) }
+                    record Unit (Command.SetStencilReferences(front, back)))) :> IGpuRenderPass
 
-        let computePass pass =
-            { new IGpuComputePass with
-                member _.SetPipeline p =
+        let computePass pass : IGpuComputePass =
+            ClientComputePass(
+                (fun p ->
                     inside pass
                     track Kind.ComputePipeline p.Id
-                    record Unit (Command.SetComputePipeline p)
-                member _.SetBindGroup(index, group) = setBindGroup pass index group
-                member _.DispatchWorkgroups(x, y, z) =
+                    record Unit (Command.SetComputePipeline p)),
+                (fun index group -> setBindGroup pass index group),
+                (fun x y z ->
                     inside pass
-                    record Unit (Command.DispatchWorkgroups(x, y, z))
-                member _.End() = endPass pass Command.EndComputePass }
+                    record Unit (Command.DispatchWorkgroups(x, y, z))),
+                (fun () -> endPass pass Command.EndComputePass)) :> IGpuComputePass
 
         record Unit Command.BeginEncoder
-        { new IGpuCommandEncoder with
-            member _.BeginRenderPass d =
+        ClientCommandEncoder(
+            (fun d ->
                 outside ()
                 let cost = Unit + textCost d.Label + arrayCost d.ColorAttachments
                 checkCost cost
@@ -435,44 +509,44 @@ type private Client(transport: ITransport) =
                     { ColorAttachments = Array.copy d.ColorAttachments
                       DepthStencilAttachment = d.DepthStencilAttachment
                       Label = text d.Label }
-                renderPass (beginPass cost (Command.BeginRenderPass snapshot))
-            member _.BeginComputePass label =
+                renderPass (beginPass cost (Command.BeginRenderPass snapshot))),
+            (fun label ->
                 outside ()
-                computePass (beginPass (Unit + textCost label) (Command.BeginComputePass(text label)))
-            member _.PrepareSampledTexture t =
+                computePass (beginPass (Unit + textCost label) (Command.BeginComputePass(text label)))),
+            (fun t ->
                 outside ()
                 track Kind.Texture t.Id
-                record Unit (Command.PrepareSampledTexture t)
-            member _.CopyBufferToBuffer(src, srcOffset, dst, dstOffset, size) =
+                record Unit (Command.PrepareSampledTexture t)),
+            (fun src srcOffset dst dstOffset size ->
                 outside ()
                 buffer src srcOffset size
                 buffer dst dstOffset size
                 if src.Id = dst.Id && srcOffset < dstOffset + size && dstOffset < srcOffset + size then
                     invalidOp "Overlapping buffer copy"
-                record Unit (Command.CopyBufferToBuffer(src, srcOffset, dst, dstOffset, size))
-            member _.CopyBufferToTexture(src, offset, bytesPerRow, dst, x, y, w, h) =
+                record Unit (Command.CopyBufferToBuffer(src, srcOffset, dst, dstOffset, size))),
+            (fun src offset bytesPerRow dst x y w h ->
                 outside ()
                 buffer src offset 0UL
                 track Kind.Texture dst.Id
-                record Unit (Command.CopyBufferToTexture(src, offset, bytesPerRow, dst, x, y, w, h))
-            member _.CopyTextureToBuffer(src, x, y, w, h, dst, offset, bytesPerRow) =
+                record Unit (Command.CopyBufferToTexture(src, offset, bytesPerRow, dst, x, y, w, h))),
+            (fun src x y w h dst offset bytesPerRow ->
                 outside ()
                 track Kind.Texture src.Id
                 buffer dst offset 0UL
-                record Unit (Command.CopyTextureToBuffer(src, x, y, w, h, dst, offset, bytesPerRow))
-            member _.CopyTextureToTexture(src, dst, w, h) =
+                record Unit (Command.CopyTextureToBuffer(src, x, y, w, h, dst, offset, bytesPerRow))),
+            (fun src dst w h ->
                 outside ()
                 track Kind.Texture src.Id
                 track Kind.Texture dst.Id
-                record Unit (Command.CopyTextureToTexture(src, dst, w, h))
-            member _.Finish() =
+                record Unit (Command.CopyTextureToTexture(src, dst, w, h))),
+            (fun () ->
                 outside ()
                 // Local handle only: Submit rewrites this command with its wire ID.
                 let handle : GpuCommandBuffer = { Id = nextId () }
                 record Unit (Command.Finish handle)
                 recording.Finished <- true
                 recordings.Add(handle.Id, recording)
-                handle }
+                handle)) :> IGpuCommandEncoder
 
     interface IOwnedGpuWriter with
         member _.WriteBufferOwned(b, offset, data) =
@@ -592,7 +666,7 @@ type private Client(transport: ITransport) =
             let refer kind id : Resource =
                 let resource = acquire kind id
                 refs.Add id |> ignore
-                refs.UnionWith resource.Refs
+                for r in resource.Refs do refs.Add r |> ignore
                 resource
             for entry in d.Entries do
                 match entry.Resource with
@@ -715,5 +789,9 @@ type private Client(transport: ITransport) =
 
 /// Create a recording device over transport. The caller keeps ownership of the transport.
 let create (transport: ITransport) : IGpuDevice =
+#if RBT
+    if isNull (box transport) then invalidArg "transport" "null transport"
+#else
     if isNull (box transport) then nullArg "transport"
+#endif
     new Client(transport) :> IGpuDevice

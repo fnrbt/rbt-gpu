@@ -98,6 +98,7 @@ type Batch = {
     Grants: byte[][]
 }
 
+#if !RBT
 /// Zero-copy slice view over an encoded command stream and its grant payloads.
 /// Allows Render/1 transports and sessions to pass slices without defensive byte[] copies.
 [<Struct>]
@@ -106,6 +107,7 @@ type BatchView = {
     Commands: System.ReadOnlyMemory<byte>
     Grants: System.ReadOnlyMemory<byte>[]
 }
+#endif
 
 type Completion = {
     Serial: uint64

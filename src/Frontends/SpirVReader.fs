@@ -710,7 +710,7 @@ let private decodeString (ops: uint32[]) (start: int) : string * int =
             else bytes.Add b
             lane <- lane + 1
         i <- i + 1
-    System.Text.Encoding.UTF8.GetString(bytes.ToArray()), i
+    Gpu.RbtCompat.utf8String (bytes.ToArray()), i
 
 let private toInt (what: string) (u: uint32) : int =
     if u > 0x7FFFFFFFu then fail (sprintf "%s %u is negative or out of range" what u)
@@ -782,7 +782,7 @@ let private zeroOf = function
 /// The same constant in every lane.
 let private filled (ty: Ty) (c: Const) : Const =
     match ty with
-    | Vec (_, n) -> CVec (List.replicate n c)
+    | Vec (_, n) -> CVec (List.init n (fun _ -> c))
     | _ -> c
 
 // --- Types and constants ----------------------------------------------------
@@ -1109,7 +1109,15 @@ let private analyzeFunction
     for i in 0 .. n - 1 do
         let block = blocks.[i]
         let mutable leading = true
-        let expected = lazy (HashSet<int>(preds.[i]))
+        let mutable expectedOpt : HashSet<int> option = Option.None
+        let getExpected () =
+            match expectedOpt with
+            | Some s -> s
+            | Option.None ->
+                let s = HashSet<int>()
+                for p in preds.[i] do s.Add p |> ignore
+                expectedOpt <- Some s
+                s
         for ins in block.Code do
             if ins.Op <> OpPhi then leading <- false
             if ins.Op = OpVariable && i <> 0 then bad "OpVariable outside the entry block"
@@ -1119,9 +1127,10 @@ let private analyzeFunction
                 if ops.Length % 2 <> 0 || (ops.Length - 2) / 2 <> preds.[i].Length then
                     bad (sprintf "OpPhi %%%u does not match the predecessors of its block" ops.[1])
                 let seen = HashSet<int>()
+                let expected = getExpected ()
                 for j in 2 .. 2 .. ops.Length - 2 do
                     let p = find ops.[j + 1]
-                    if not (expected.Value.Contains p) || not (seen.Add p) then
+                    if not (expected.Contains p) || not (seen.Add p) then
                         bad (sprintf "OpPhi %%%u does not match the predecessors of its block" ops.[1])
                     let key = struct (ops.[j + 1], block.Label)
                     let edges =
@@ -1155,7 +1164,7 @@ let private finishFunction (budget: Budget) (m: ParsedModule) (b: FnBuilder) : u
     | SFunc (declared, parameters) ->
         if not (sameType m declared result)
            || parameters.Length <> paramTypes.Length
-           || not (Array.forall2 (sameType m) parameters paramTypes) then
+           || not (Gpu.RbtCompat.arrayForall2 (sameType m) parameters paramTypes) then
             fail (sprintf "function %%%u does not match its type" id)
     | _ -> fail (sprintf "function %%%u does not have a function type" id)
     m.Funcs.Add(id, analyzeFunction budget id result paramTypes paramIds (b.Finished.ToArray()))
@@ -1193,7 +1202,7 @@ let private parseModule (budget: Budget) (words: uint32[]) : ParsedModule =
     let decorate (target: uint32) (field: uint32) (dec: uint32) (extra: int) (operand: uint32) =
         let add expected =
             if extra <> expected then fail (sprintf "malformed decoration %u on %%%u" dec target)
-            if not (m.Decorations.TryAdd(struct (target, field, dec), operand)) then
+            if not (Gpu.RbtCompat.dictTryAdd m.Decorations (struct (target, field, dec)) operand) then
                 fail (sprintf "decoration %u on %%%u is repeated" dec target)
         match dec with
         | DecBlock | DecBufferBlock | DecRowMajor -> add 0
@@ -1715,8 +1724,8 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         match a, b with
         | VScalar (x, ty), VScalar (y, other) when ty = other -> VScalar (select ty cond x y, ty)
         | VMat (xs, ty), VMat (ys, other) when ty = other && xs.Length = ys.Length ->
-            VMat (Array.map2 (select ty cond) xs ys, ty)
-        | VAgg xs, VAgg ys when xs.Length = ys.Length -> VAgg (Array.map2 (selectValue cond) xs ys)
+            VMat (Gpu.RbtCompat.arrayMap2 (select ty cond) xs ys, ty)
+        | VAgg xs, VAgg ys when xs.Length = ys.Length -> VAgg (Gpu.RbtCompat.arrayMap2 (selectValue cond) xs ys)
         | _ -> fail "cannot select between these values"
 
     let isAt (index: ValueId) (i: int) = bin (Scalar Bool) BinOp.Eq index (u32 i)
@@ -1810,7 +1819,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         match c.Value, irOf c.ConstType with
         | CZero, ty -> zeroOf (irTyScalar ty)
         | CBoolean b, _ -> CBool b
-        | CWord w, Scalar F32 -> CF32 (BitConverter.UInt32BitsToSingle w)
+        | CWord w, Scalar F32 -> CF32 (Gpu.RbtCompat.uint32BitsToSingle w)
         | CWord w, Scalar I32 -> CI32 (int32 w)
         | CWord w, Scalar U32 -> CU32 w
         | _ -> fail (sprintf "constant %%%u is not a scalar" id)
@@ -1842,7 +1851,8 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
 
     // --- Stage inputs and outputs ---
 
-    let interfaceIds = HashSet<uint32>(ep.InterfaceIds)
+    let interfaceIds = HashSet<uint32>()
+    for id in ep.InterfaceIds do interfaceIds.Add id |> ignore
     let nameOf id fallback =
         match m.Names.TryGetValue id with
         | true, s when s <> "" -> s
@@ -2089,7 +2099,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         if set <> 0 then fail (sprintf "resource %%%u is in descriptor set %d; only uniform buffers can be" variable set)
         binding
     let declareTexture variable binding =
-        if not (textureDecls.Exists(fun d -> d.Binding = binding)) then
+        if not (textureDecls |> Seq.exists (fun d -> d.Binding = binding)) then
             textureDecls.Add { Binding = binding; Name = nameOf variable (sprintf "tex_%d" binding) }
 
     let bufferPointer (variable: uint32) (g: GlobalVar) : Pointer =
@@ -2119,7 +2129,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
                 PMemory (MBuffer (binding, elem), start)
         else
             let set, binding = descriptor variable
-            if not (uniformDecls.Exists(fun d -> d.Set = set && d.Binding = binding)) then
+            if not (uniformDecls |> Seq.exists (fun d -> d.Set = set && d.Binding = binding)) then
                 let name = nameOf variable (sprintf "ubo_%d_%d" set binding)
                 uniformDecls.Add { Set = set; Binding = binding; Ty = Vec (U32, 4); Name = name }
             PMemory (MUniform (set, binding), start)
@@ -2191,7 +2201,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         | PIoBlock variable, VAgg parts ->
             // Check every member first, so an unsupported one is not partly stored.
             let slots = parts |> Array.mapi (fun i _ -> ioSlot variable (uint32 i))
-            Array.iter2 (fun slot part -> storeIo slot [] part) slots parts
+            Gpu.RbtCompat.arrayIter2 (fun slot part -> storeIo slot [] part) slots parts
         | PLocal (local, path), _ -> storeLocal local path Option.None v
         | PMemory (space, loc), _ -> storeMemory space tid loc v
         | _ -> fail "store through an unsupported pointer"
@@ -2360,8 +2370,8 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         | GLSL_Floor -> unary F32 UnOp.Floor
         | GLSL_Ceil -> unary F32 UnOp.Ceil
         | GLSL_Fract -> unary F32 UnOp.Fract
-        | GLSL_Radians -> scaled (MathF.PI / 180.0f)
-        | GLSL_Degrees -> scaled (180.0f / MathF.PI)
+        | GLSL_Radians -> scaled (Gpu.RbtCompat.mathFPi / 180.0f)
+        | GLSL_Degrees -> scaled (180.0f / Gpu.RbtCompat.mathFPi)
         | GLSL_Sin -> unary F32 UnOp.Sin
         | GLSL_Cos -> unary F32 UnOp.Cos
         | GLSL_Tan -> unary F32 UnOp.Tan
@@ -2541,7 +2551,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
             VAgg (parts |> Array.map (typedOperand elem))
         | SStruct (members, _) ->
             exactly members.Length
-            VAgg (Array.map2 typedOperand members parts)
+            VAgg (Gpu.RbtCompat.arrayMap2 typedOperand members parts)
         | _ -> fail (sprintf "type %%%u is not a composite" tid)
 
     let rec insertInto (composite: LowerVal) (path: int list) (part: LowerVal) : LowerVal =
@@ -3045,7 +3055,8 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         | v, Scalar Bool -> v
         | _ -> fail (sprintf "branch condition %%%u is not a boolean" id)
 
-    let calls = HashSet<uint32>([ ep.EntryFn ])
+    let calls = HashSet<uint32>()
+    calls.Add ep.EntryFn |> ignore
 
     /// Lower blocks until control leaves the region.
     let rec run (start: Step) : Flow =
@@ -3209,9 +3220,12 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         // first so that falling through can replace them.
         for target in targets do emitPhiStores block.Label target
 
+        let switchTargets = HashSet<uint32>()
+        for t in targets do
+            if t <> merge then switchTargets.Add t |> ignore
         let cases =
             { SwitchMerge = merge
-              Targets = HashSet<uint32>(targets |> Seq.filter (fun t -> t <> merge))
+              Targets = switchTargets
               Started = HashSet(); FallFlags = Dictionary() }
         let inner = { ctx with Stop = merge; Outer = enclosing ctx; Switch = Some cases }
         let mutable flow = Leaves
@@ -3389,5 +3403,5 @@ let decodeBytes (bytes: byte[]) : Result<Kernel, string> =
     elif bytes.Length / 4 > MaxWords then
         Error (sprintf "SpirVReader: SPIR-V binary too long (%d words, limit %d)" (bytes.Length / 4) MaxWords)
     else
-        let words = Array.init (bytes.Length / 4) (fun i -> BitConverter.ToUInt32(bytes, i * 4))
+        let words = Array.init (bytes.Length / 4) (fun i -> Gpu.RbtCompat.readU32LE bytes (i * 4))
         decode words

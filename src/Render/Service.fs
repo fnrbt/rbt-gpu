@@ -19,7 +19,10 @@ module Rbt.Gpu.Render.Service
 // may impose smaller ones.
 
 open System
+#if !RBT
 open System.Buffers.Binary
+#endif
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 open Rbt.Gpu.Render.Protocol
 
@@ -45,6 +48,7 @@ let private padded (length: int) = (length + 3) &&& ~~~3
 
 let private unwrap = function Ok value -> value | Error message -> invalidOp message
 
+#if !RBT
 /// Encode a BatchView as zero-copy scatter-gather segments (header + commands + grants + padding).
 /// Avoids allocating a monolithic frame array and avoids Buffer.BlockCopy on every grant payload.
 let encodeViewSegments (batch: BatchView) (presentId: uint64) : Result<ReadOnlyMemory<byte>[], string> =
@@ -112,6 +116,7 @@ let encode64Into (batch: Batch) (presentId: uint64) (dst: Span<byte>) : Result<i
                     at <- at + grant.Length
                 if at < total then dst.Slice(at, total - at).Clear()
                 Ok total
+#endif
 
 /// Encode a batch, presenting the client texture presentId unless it is zero.
 let encode64 (batch: Batch) (presentId: uint64) : Result<byte[], string> =
@@ -128,24 +133,25 @@ let encode64 (batch: Batch) (presentId: uint64) : Result<byte[], string> =
             let table = header + 4 * batch.Grants.Length
             let frame = Array.zeroCreate<byte> (padded (table + batch.Commands.Length + int granted))
             let put offset (value: uint32) =
-                BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(frame, offset, 4), value)
+                writeU32LE frame offset value
             put 0 Magic
             put 4 (uint32 batch.Commands.Length)
             put 8 (uint32 batch.Grants.Length ||| (if high = 0u then 0u else WidePresent))
             put 12 (uint32 presentId)
             if high <> 0u then put HeaderBytes high
-            Buffer.BlockCopy(batch.Commands, 0, frame, table, batch.Commands.Length)
+            Array.blit batch.Commands 0 frame table batch.Commands.Length
             let mutable at = table + batch.Commands.Length
             for i in 0 .. batch.Grants.Length - 1 do
                 let grant = batch.Grants.[i]
                 put (header + 4 * i) (uint32 grant.Length)
-                Buffer.BlockCopy(grant, 0, frame, at, grant.Length)
+                Array.blit grant 0 frame at grant.Length
                 at <- at + grant.Length
             Ok frame
 
 /// encode64 for clients that allocate 32-bit ids.
 let encode (batch: Batch) (presentId: uint32) : Result<byte[], string> = encode64 batch (uint64 presentId)
 
+#if !RBT
 /// Zero-copy decode of the first frame.Length bytes into ReadOnlyMemory<byte> slices
 /// directly over `frame` (0 Array.sub copies for commands and all grants!).
 let decodeView (serial: uint64) (frame: ReadOnlyMemory<byte>) : Result<struct (BatchView * uint64), string> =
@@ -194,11 +200,12 @@ let decodeView (serial: uint64) (frame: ReadOnlyMemory<byte>) : Result<struct (B
                                 at <- at + gLen
                             let view: BatchView = { Serial = serial; Commands = commands; Grants = grants }
                             Ok(struct (view, presentId))
+#endif
 
 /// Decode the first length bytes of an untrusted frame. The batch owns its arrays,
 /// so the caller may reuse the frame afterwards.
 let decode (serial: uint64) (frame: byte[]) (length: int) : Result<struct (Batch * uint64), string> =
-    let word offset = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(frame, offset, 4))
+    let word offset = readU32LE frame offset
     if isNull frame || length < HeaderBytes || length > frame.Length then Error "Render frame: invalid length"
     elif word 0 <> Magic then Error "Render frame: invalid magic"
     else
@@ -308,12 +315,13 @@ type Session
         else
             closed <- (if String.IsNullOrEmpty reason then "Unknown failure" else reason)
             try
-                (connection :> IDisposable).Dispose()
+                connection.Close()
                 Option.None
             with error ->
                 closed <- closed + "; " + error.Message
                 Some error
 
+#if !RBT
     let runView (view: BatchView) (presentId: uint64) : struct (Output * uint32 * uint32) =
         // The nonzero check also stops the expected serial from wrapping.
         if view.Serial = 0UL || view.Serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
@@ -345,6 +353,21 @@ type Session
                 with error ->
                     close error.Message |> ignore
                     Error closed)
+#else
+    let run (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
+        if serial = 0UL || serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
+        lastSerial <- serial
+        let struct (batch, presentId) = unwrap (decode serial frame length)
+        match unwrap (connection.ExecuteForPresent(batch, presentId)) with
+        | Option.None, Option.None when presentId = 0UL -> struct (Done, 0u, 0u)
+        | Some data, Option.None when presentId = 0UL -> struct (Bytes data, 0u, 0u)
+        | Option.None, Some(texture, descriptor) when presentId <> 0UL ->
+            match exportImage with
+            | Some export -> struct (Image(unwrap (export texture descriptor serial)), 0u, 0u)
+            | Option.None ->
+                struct (Bytes(readPixels device texture descriptor), descriptor.Width, descriptor.Height)
+        | _ -> invalidOp "Provider returned an inconsistent result"
+#endif
 
     /// Run one frame to completion. Serials are contiguous from 1. Any error,
     /// including a malformed or out of order frame, closes the session.
@@ -357,7 +380,7 @@ type Session
     /// its pixels. Every other output, including a buffer readback, has extent 0, 0.
     member _.SubmitWithExtent(serial: uint64, frame: byte[], length: int)
         : Result<struct (Output * uint32 * uint32), string> =
-        lock gate (fun () ->
+        withLock gate (fun () ->
             if not (isNull closed) then Error("Render session closed: " + closed)
             else
                 try
@@ -376,7 +399,7 @@ type Session
     interface IDisposable with
         /// Raises if this call closes the session and device cleanup fails. The
         /// session is closed regardless, and disposing it again does nothing.
-        member _.Dispose() = lock gate (fun () -> close "Disposed" |> Option.iter raise)
+        member _.Dispose() = withLock gate (fun () -> close "Disposed" |> Option.iter raise)
 
 /// Adapts a frame transport to ITransport, for use with Client.create.
 ///
@@ -407,6 +430,15 @@ type FrameTransport
                     | Error message -> Error message
                 let completion: Completion = { Serial = serial; Outcome = outcome }
                 Some completion
+
+type private DelegateTransport
+    (
+        pushFn: Batch -> Result<unit, string>,
+        waitFn: uint64 -> uint64 -> Completion option
+    ) =
+    interface ITransport with
+        member _.Push(batch: Batch) = pushFn batch
+        member _.Wait(serial: uint64, timeout: uint64) = waitFn serial timeout
 
 /// A Client device that can also present its own textures. push and wait are as for
 /// FrameTransport and stay owned by the caller. Disposing disposes the device.
@@ -442,7 +474,7 @@ type Presenter
     let send (batch: Batch) : Result<unit, string> =
         if target = 0UL then frames.Push batch
         else
-            match encode64 batch target |> Result.bind (push batch.Serial) with
+            match encode64 batch target |> resultBind (push batch.Serial) with
             | Ok() ->
                 presentSerial <- batch.Serial
                 target <- 0UL
@@ -451,9 +483,7 @@ type Presenter
 
     let device =
         Client.create
-            { new ITransport with
-                member _.Push(batch: Batch) = send batch
-                member _.Wait(serial: uint64, timeout: uint64) = frames.Wait(serial, timeout) }
+            (DelegateTransport(send, fun serial timeout -> frames.Wait(serial, timeout)))
 
     member _.Device : IGpuDevice = device
 
@@ -482,5 +512,12 @@ type Presenter
             presentSerial <- 0UL
             presented <- Option.None
 
+    member internal _.Close() =
+#if RBT
+        device.WaitIdle()
+#else
+        device.Dispose()
+#endif
+
     interface IDisposable with
-        member _.Dispose() = device.Dispose()
+        member this.Dispose() = this.Close()

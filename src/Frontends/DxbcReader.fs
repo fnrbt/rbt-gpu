@@ -76,7 +76,7 @@ let private lower bytes =
     let literal kind data =
         let c =
             match kind with
-            | F32 -> CF32(BitConverter.UInt32BitsToSingle data)
+            | F32 -> CF32(Gpu.RbtCompat.uint32BitsToSingle data)
             | I32 -> CI32(int data)
             | U32 -> CU32 data
             | Bool -> reject "invalid literal type"
@@ -207,20 +207,20 @@ let private lower bytes =
                         check (not (Seq.exists (fun (i:InputDecl) -> i.Index = s.Register) inputs)) "packed input semantics not supported"
                         inputs.Add { Index=s.Register; Ty=t; Name=slot s }
                         emit (fun v -> Instr.LoadInput(v,t,s.Register))
-                    | 1 when ps && t = Vec(F32,4) && s.Name.Equals("SV_Position",StringComparison.OrdinalIgnoreCase) ->
+                    | 1 when ps && t = Vec(F32,4) && Gpu.RbtCompat.equalsIgnoreCaseAscii s.Name "SV_Position" ->
                         emit (fun v -> Instr.LoadBuiltin(v,t,Builtin.FragCoord))
                     | 6 | 8 when vs && t = Scalar U32 ->
                         let name,id = if s.SystemValue = 6 then "SV_VertexID",Builtin.VertexIndex else "SV_InstanceID",Builtin.InstanceIndex
-                        check (s.Name.Equals(name,StringComparison.OrdinalIgnoreCase) && s.Index = 0) "mismatched vertex system semantic"
+                        check (Gpu.RbtCompat.equalsIgnoreCaseAscii s.Name name && s.Index = 0) "mismatched vertex system semantic"
                         (builtin id).Id
-                    | 9 when ps && t = Scalar U32 && s.Index = 0 && s.Name.Equals("SV_IsFrontFace",StringComparison.OrdinalIgnoreCase) ->
+                    | 9 when ps && t = Scalar U32 && s.Index = 0 && Gpu.RbtCompat.equalsIgnoreCaseAscii s.Name "SV_IsFrontFace" ->
                         // DXBC booleans are all-ones masks, unlike an IR Bool.
                         // D3D clip-space Y is flipped into device space while pipelines keep FrontFace.CCW,
                         // so Builtin.FrontFacing is inverted relative to D3D SV_IsFrontFace.
                         let front = value Bool (fun v -> Instr.LoadBuiltin(v,Scalar Bool,Builtin.FrontFacing))
                         (select front (uint 0u) (uint 0xffffffffu)).Id
                     | _ -> reject "unsupported system input"
-                for j,i in List.indexed channels do
+                for j,i in Gpu.RbtCompat.listIndexed channels do
                     if mask &&& (1 <<< i) <> 0 then
                         put Input s.Register i (if channels.Length = 1 then { Id=id; Kind=s.Kind } else extract s.Kind id j)
         let mutable position = false
@@ -229,9 +229,9 @@ let private lower bytes =
             check (s.Mask &&& outputMasks[s.Register] = s.Mask) "missing output declaration"
             let t = ty s.Kind (lanes s.Mask).Length
             match s.SystemValue with
-            | 1 when vs && not position && s.Name.Equals("SV_Position",StringComparison.OrdinalIgnoreCase) && t = Vec(F32,4) ->
+            | 1 when vs && not position && Gpu.RbtCompat.equalsIgnoreCaseAscii s.Name "SV_Position" && t = Vec(F32,4) ->
                 position <- true
-            | 0 | 64 when (vs && s.SystemValue = 0) || (ps && s.Register < 8 && s.Index = s.Register && s.Name.Equals("SV_Target",StringComparison.OrdinalIgnoreCase)) ->
+            | 0 | 64 when (vs && s.SystemValue = 0) || (ps && s.Register < 8 && s.Index = s.Register && Gpu.RbtCompat.equalsIgnoreCaseAscii s.Name "SV_Target") ->
                 check (not (Seq.exists (fun (o:OutputDecl) -> o.Index = s.Register) outputs)) "packed output semantics not supported"
                 outputs.Add { Index=s.Register; Ty=t; Name=slot s }
             | _ -> reject "unsupported system output"
@@ -324,7 +324,7 @@ let private lower bytes =
                 Structured stride
         for i in cursor.Bindings(r) do
             let index = binding r.File i
-            check (views.TryAdd(index,view)) "duplicate resource declaration"
+            check (Gpu.RbtCompat.dictTryAdd views index view) "duplicate resource declaration"
             if view = Texture2D then textures.Add { Binding=index; Name="t" + string i }
             else buffers.Add { Binding=index; ElementTy=Scalar U32; Name=(if write then "u" else "t") + string i }
     let bufferOp opcode extension =
@@ -451,7 +451,7 @@ let private lower bytes =
                 // Control 1 is dynamicIndexed, which permits relative rows.
                 check (control <= 1 && r.File = Constant && rows > 0 && rows <= 4096) "invalid constant buffer declaration"
                 for i in cursor.Bindings(r) do
-                    check (i < 14 && constants.TryAdd(i,rows)) "invalid or duplicate constant buffer"
+                    check (i < 14 && Gpu.RbtCompat.dictTryAdd constants i rows) "invalid or duplicate constant buffer"
                     if control = 1 then dynamicConstants.Add i |> ignore
                     uniforms.Add { Name="b" + string i; Ty=Vec(F32,4); Binding=constantBinding i; Set=0 }
             | 90 ->
@@ -592,5 +592,5 @@ let private lower bytes =
 let decodeBytes (bytes:byte[]) : Result<Kernel,string> =
     try
         let kernel = lower bytes
-        Validate.kernel kernel |> Result.map (fun () -> kernel)
+        Validate.kernel kernel |> Gpu.RbtCompat.resultMap (fun () -> kernel)
     with InvalidShader reason -> Error ("DXBC: " + reason)

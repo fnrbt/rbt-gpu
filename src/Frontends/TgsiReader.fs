@@ -2,8 +2,8 @@ module Gpu.TgsiReader
 
 open System
 open System.Collections.Generic
-open System.Globalization
 open Gpu.Ir
+open Gpu.RbtCompat
 
 // Gallium TGSI text reader -> Gpu.Ir.Kernel (GLES 2.0 & GLES 3.0 / VirGL v2).
 //
@@ -103,9 +103,9 @@ type private Scanner(line:string) =
     let channel () = "xyzw".IndexOf(peek())
     let digits () =
         let start = pos
-        while Char.IsAsciiDigit(peek()) do pos <- pos+1
+        while isAsciiDigit(peek()) do pos <- pos+1
         check (pos > start) "expected digits"
-    member _.AtDigit = Char.IsAsciiDigit(peek())
+    member _.AtDigit = isAsciiDigit(peek())
     member _.Skip() = while peek() = ' ' do pos <- pos+1
     member _.Try(c:char) =
         let found = (peek() = c)
@@ -117,7 +117,7 @@ type private Scanner(line:string) =
     member this.TryDimension(limit:int) : struct(bool*int) =
         let saved = pos
         if this.Try('[') then
-            if Char.IsAsciiDigit(peek()) then
+            if isAsciiDigit(peek()) then
                 let slot = this.Nat(limit)
                 if this.Try(']') && peek() = '[' then
                     struct(true, slot)
@@ -144,15 +144,15 @@ type private Scanner(line:string) =
         check (pos = line.Length) "unexpected trailing text"
     member _.Word() =
         let start = pos
-        check (Char.IsAsciiLetterUpper(peek())) "expected a keyword"
-        while Char.IsAsciiLetterUpper(peek()) || Char.IsAsciiDigit(peek()) || peek() = '_' do pos <- pos+1
+        check (isAsciiLetterUpper(peek())) "expected a keyword"
+        while isAsciiLetterUpper(peek()) || isAsciiDigit(peek()) || peek() = '_' do pos <- pos+1
         line.Substring(start,pos-start)
     /// Limits fit in 32 bits, so checking every digit also excludes overflow.
     member private _.Decimal(limit:uint32) : uint32 =
         let start = pos
         let mutable n = 0UL
-        check (Char.IsAsciiDigit(peek())) "expected a number"
-        while Char.IsAsciiDigit(peek()) do
+        check (isAsciiDigit(peek())) "expected a number"
+        while isAsciiDigit(peek()) do
             n <- n*10UL + (uint64 (peek()) - uint64 '0')
             check (n <= uint64 limit) "number out of range"
             pos <- pos+1
@@ -175,7 +175,7 @@ type private Scanner(line:string) =
     member this.Mask() =
         if this.Try('.') then
             let mask = this.Channels()
-            check (mask.Length > 0 && mask |> Array.pairwise |> Array.forall (fun (a,b) -> a < b)) "invalid write mask"
+            check (mask.Length > 0 && mask |> arrayPairwise |> Array.forall (fun (a,b) -> a < b)) "invalid write mask"
             mask
         else allLanes
     member this.Swizzle() =
@@ -191,12 +191,12 @@ type private Scanner(line:string) =
     member this.Float() : float32 =
         let start = pos
         let mutable x = 0f
-        if String.CompareOrdinal(line,pos,"0x",0,2) = 0 then
+        if compareOrdinalSlice line pos "0x" 0 2 = 0 then
             pos <- pos+2
-            while Char.IsAsciiHexDigit(peek()) do pos <- pos+1
+            while isAsciiHexDigit(peek()) do pos <- pos+1
             check (pos-start = 10) "expected eight hexadecimal digits"
-            let bits = UInt32.Parse(line.Substring(start+2,8),NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture)
-            x <- BitConverter.UInt32BitsToSingle bits
+            let bits = parseHexUInt32 (line.Substring(start+2,8))
+            x <- uint32BitsToSingle bits
         else
             let sign () = if not (this.Try('-')) then this.Try('+') |> ignore
             sign()
@@ -206,8 +206,10 @@ type private Scanner(line:string) =
                 sign()
                 digits()
             let number = line.Substring(start,pos-start)
-            check (Single.TryParse(number,NumberStyles.Float,CultureInfo.InvariantCulture,&x)) "invalid number"
-        check (Single.IsFinite x) "immediate is not finite"
+            let ok, parsed = tryParseSingleInvariant number
+            check ok "invalid number"
+            x <- parsed
+        check (singleIsFinite x) "immediate is not finite"
         x
     /// Scan a texture target: `2D`, `2D_ARRAY`, or `CUBE`.
     member this.TexTarget() : TexTarget =
@@ -268,7 +270,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         | Fragment -> false
         | Compute _ -> reject "compute shaders are not supported"
     check (not (isNull text) && text.Length <= maxText) "missing or oversized shader text"
-    check (text |> String.forall (fun c -> c = '\n' || (c >= ' ' && c <= '~'))) "shader text is not printable ASCII"
+    check (text |> Seq.forall (fun c -> c = '\n' || (c >= ' ' && c <= '~'))) "shader text is not printable ASCII"
     check (capacity <= maxTokens) "token count out of range"
     let remaining = ref capacity
     let charge words =
@@ -278,18 +280,18 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
 
     let builder = Builder()
     let prologue = ResizeArray<Instr>()
-    let mutable blockEmit = fun (ins: Instr) -> builder.Emit ins
+    let blockEmit = ref (fun (ins: Instr) -> builder.Emit ins)
     let value (make:ValueId -> Instr) : ValueId =
         let id = builder.Fresh()
-        blockEmit (make id)
+        blockEmit.Value (make id)
         id
     // Keyed by (File, slot, index) where slot=0 for all files except CONST[slot][idx].
     let registers = Dictionary<struct(File*int*int),Lane[]>()
-    let mutable promoted = false
+    let promoted = ref false
     let localSlots = Dictionary<struct(File*int*int*int), ValueId>()
     let inputs = ResizeArray<InputDecl>()
     /// Location and output register, one per semantic.
-    let outputs = SortedDictionary<int,int>()
+    let outputs = Dictionary<int,int>()
     let properties = HashSet<string>()
     let extracted = Dictionary<struct(ValueId*ScalarTy*int),ValueId>()
     let struct(textureBase,lastSlot) = textureLayout vertex
@@ -299,7 +301,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
     let sampled = ref 0u
     let viewTargets = Dictionary<int, TexTarget>()
     // Per-slot constant declarations & max bytes read (`CONST[0..14][0..255]`).
-    let declaredConstants = Array.init (maxConstantSlot + 1) (fun _ -> System.Collections.BitArray(lastIndex File.Const + 1))
+    let declaredConstants = Array.init (maxConstantSlot + 1) (fun _ -> Array.zeroCreate<bool> (lastIndex File.Const + 1))
     let constantBytes = Array.zeroCreate<int> (maxConstantSlot + 1)
 
     // --- typed value coercion helpers ---
@@ -346,16 +348,16 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         | Lane.ConstF32 x ->
             match dstTy with
             | F32 -> value (fun v -> Instr.Const(v, Scalar F32, CF32 x))
-            | I32 -> value (fun v -> Instr.Const(v, Scalar I32, CI32 (BitConverter.SingleToInt32Bits x)))
-            | U32 -> value (fun v -> Instr.Const(v, Scalar U32, CU32 (BitConverter.SingleToUInt32Bits x)))
-            | Bool -> value (fun v -> Instr.Const(v, Scalar Bool, CBool (BitConverter.SingleToUInt32Bits x <> 0u)))
+            | I32 -> value (fun v -> Instr.Const(v, Scalar I32, CI32 (singleToInt32Bits x)))
+            | U32 -> value (fun v -> Instr.Const(v, Scalar U32, CU32 (singleToUInt32Bits x)))
+            | Bool -> value (fun v -> Instr.Const(v, Scalar Bool, CBool (singleToUInt32Bits x <> 0u)))
         | Lane.ConstI32 i ->
             match dstTy with
             | I32 -> value (fun v -> Instr.Const(v, Scalar I32, CI32 i))
             | U32 -> value (fun v -> Instr.Const(v, Scalar U32, CU32 (uint32 i)))
             | F32 ->
-                let f = BitConverter.Int32BitsToSingle i
-                check (Single.IsFinite f) "immediate is not finite"
+                let f = int32BitsToSingle i
+                check (singleIsFinite f) "immediate is not finite"
                 value (fun v -> Instr.Const(v, Scalar F32, CF32 f))
             | Bool -> value (fun v -> Instr.Const(v, Scalar Bool, CBool (i <> 0)))
         | Lane.ConstU32 u ->
@@ -363,8 +365,8 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             | U32 -> value (fun v -> Instr.Const(v, Scalar U32, CU32 u))
             | I32 -> value (fun v -> Instr.Const(v, Scalar I32, CI32 (int32 u)))
             | F32 ->
-                let f = BitConverter.UInt32BitsToSingle u
-                check (Single.IsFinite f) "immediate is not finite"
+                let f = uint32BitsToSingle u
+                check (singleIsFinite f) "immediate is not finite"
                 value (fun v -> Instr.Const(v, Scalar F32, CF32 f))
             | Bool -> value (fun v -> Instr.Const(v, Scalar Bool, CBool (u <> 0u)))
         | Lane.Component(id, srcTy, 1, _) -> bitcastScalar srcTy dstTy id
@@ -500,7 +502,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             | _ -> reject "unsupported system value semantic"
         let v = value (fun id -> Instr.LoadBuiltin(id, Scalar I32, builtin))
         let lanes = Array.create 4 (Lane.Component(v, I32, 1, 0))
-        check (registers.TryAdd(struct(File.Sv, 0, first), lanes)) "duplicate register declaration"
+        check (dictTryAdd registers (struct(File.Sv, 0, first)) lanes) "duplicate register declaration"
 
     let declareRegister (s:Scanner) file =
         check (file <> File.Imm) "immediates are not declared with DCL"
@@ -516,10 +518,10 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             for i in first..last do
                 let lanes = Array.create 4 Lane.Undeclared
                 for lane in mask do lanes[lane] <- Lane.Unwritten
-                check (registers.TryAdd(struct(file, 0, i), lanes)) "duplicate register declaration"
+                check (dictTryAdd registers (struct(file, 0, i)) lanes) "duplicate register declaration"
             /// Load the declared lanes, which are packed in increasing order.
             let load register location name =
-                check (inputs.TrueForAll(fun d -> d.Index <> location)) "duplicate input semantic"
+                check (inputs |> Seq.forall (fun d -> d.Index <> location)) "duplicate input semantic"
                 let width = mask.Length
                 inputs.Add { Index=location; Ty=floats width; Name=name }
                 let v = value (fun v -> Instr.LoadInput(v, floats width, location))
@@ -559,7 +561,6 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 check (not (outputs.ContainsKey location)) "duplicate output semantic"
                 outputs.Add(location, first)
             | _ -> if s.More() then check (s.Word() = "LOCAL") "unsupported temporary qualifier"
-
     let declare (s:Scanner) =
         charge 2u // declaration and range
         s.Space()
@@ -620,7 +621,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
     let storeLocalLane (file: File) (idx: int) (lane: int) (v: Lane) =
         let slot = ensureLocal file idx lane
         let u = scalarAs U32 v
-        blockEmit (Instr.StoreLocal(slot, u))
+        blockEmit.Value (Instr.StoreLocal(slot, u))
 
     let loadLocalLane (file: File) (idx: int) (lane: int) : Lane =
         let slot = ensureLocal file idx lane
@@ -628,8 +629,8 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
         Lane.Component(u, U32, 1, 0)
 
     let promote () =
-        if not promoted then
-            promoted <- true
+        if not promoted.Value then
+            promoted.Value <- true
             for KeyValue(struct(file, slot, idx), lanes) in registers do
                 if isMutableFile file && slot = 0 then
                     for l in 0 .. 3 do
@@ -659,7 +660,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 | true, al -> al
                 | _ -> reject "undeclared address register"
             let addrVal =
-                if promoted then loadLocalLane File.Addr addrIdx addrSwz[0]
+                if promoted.Value then loadLocalLane File.Addr addrIdx addrSwz[0]
                 else addrLanes[addrSwz[0]]
             let idxI = scalarAs I32 addrVal
             let sixteen = value (fun v -> Instr.Const(v, Scalar I32, CI32 16))
@@ -677,7 +678,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 let binding = constantSlotBinding vertex slot
                 let offset = value (fun v -> Instr.Const(v, Scalar I32, CI32(index * 16)))
                 let lanes = components (value (fun v -> Instr.LoadUniformOffset(v, float4, 0, binding, offset))) 4
-                if not promoted then registers.Add(struct(file, slot, index), lanes)
+                if not promoted.Value then registers.Add(struct(file, slot, index), lanes)
                 constantBytes[slot] <- max constantBytes[slot] ((index + 1) * 16)
                 struct(file, index, lanes)
             | _ -> reject "undeclared register"
@@ -696,7 +697,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             let ch = swizzle[i]
             let raw = lanes[ch]
             check (raw <> Lane.Undeclared) "read of an undeclared or unwritten component"
-            if promoted && isMutableFile file then
+            if promoted.Value && isMutableFile file then
                 loadLocalLane file idx ch
             else
                 check (raw <> Lane.Unwritten) "read of an undeclared or unwritten component"
@@ -809,17 +810,17 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
 
     // Control-flow block stack for UIF/IF/ELSE/ENDIF and BGNLOOP/ENDLOOP
     let cfStack = Stack<int * ValueId * ResizeArray<Instr> * ResizeArray<Instr> option * (Instr -> unit)>()
-    let mutable loopDepth = 0
+    let loopDepth = ref 0
 
     let instruction (s:Scanner) opcode =
         match opcode with
         | "KILL" ->
             check (not vertex) "KILL is only valid in fragment shaders"
             s.Done()
-            blockEmit Instr.Discard
+            blockEmit.Value Instr.Discard
         | "RET" ->
             s.Done()
-            if cfStack.Count > 0 then blockEmit Instr.Return
+            if cfStack.Count > 0 then blockEmit.Value Instr.Return
         | "UIF" | "IF" ->
             promote ()
             s.Space()
@@ -836,9 +837,9 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                     let fv = scalarAs F32 raw[0]
                     let z = value (fun id -> Instr.Const(id, Scalar F32, CF32 0.0f))
                     value (fun id -> Instr.Bin(id, Scalar Bool, BinOp.Ne, fv, z))
-            let prevEmit = blockEmit
+            let prevEmit = blockEmit.Value
             let thenList = ResizeArray<Instr>()
-            blockEmit <- (fun ins -> thenList.Add ins)
+            blockEmit.Value <- (fun ins -> thenList.Add ins)
             cfStack.Push(0, cond, thenList, None, prevEmit)
         | "ELSE" ->
             s.Done()
@@ -846,40 +847,40 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             let (kind, cond, thenList, elseOpt, prevEmit) = cfStack.Pop()
             check (kind = 0 && elseOpt.IsNone) "unexpected ELSE"
             let elseList = ResizeArray<Instr>()
-            blockEmit <- (fun ins -> elseList.Add ins)
+            blockEmit.Value <- (fun ins -> elseList.Add ins)
             cfStack.Push(0, cond, thenList, Some elseList, prevEmit)
         | "ENDIF" ->
             s.Done()
             check (cfStack.Count > 0) "ENDIF without IF"
             let (kind, cond, thenList, elseOpt, prevEmit) = cfStack.Pop()
             check (kind = 0) "ENDIF does not match IF"
-            blockEmit <- prevEmit
+            blockEmit.Value <- prevEmit
             let elseInstrs = match elseOpt with Some el -> List.ofSeq el | None -> []
-            blockEmit (Instr.If(cond, { Instrs = List.ofSeq thenList }, { Instrs = elseInstrs }))
+            blockEmit.Value (Instr.If(cond, { Instrs = List.ofSeq thenList }, { Instrs = elseInstrs }))
         | "BGNLOOP" ->
             promote ()
             s.Done()
-            let prevEmit = blockEmit
+            let prevEmit = blockEmit.Value
             let bodyList = ResizeArray<Instr>()
-            blockEmit <- (fun ins -> bodyList.Add ins)
-            loopDepth <- loopDepth + 1
+            blockEmit.Value <- (fun ins -> bodyList.Add ins)
+            loopDepth.Value <- loopDepth.Value + 1
             cfStack.Push(1, 0, bodyList, None, prevEmit)
         | "ENDLOOP" ->
             s.Done()
             check (cfStack.Count > 0) "ENDLOOP without BGNLOOP"
             let (kind, _, bodyList, _, prevEmit) = cfStack.Pop()
             check (kind = 1) "ENDLOOP does not match BGNLOOP"
-            loopDepth <- loopDepth - 1
-            blockEmit <- prevEmit
-            blockEmit (Instr.Loop { Instrs = List.ofSeq bodyList })
+            loopDepth.Value <- loopDepth.Value - 1
+            blockEmit.Value <- prevEmit
+            blockEmit.Value (Instr.Loop { Instrs = List.ofSeq bodyList })
         | "BRK" ->
             s.Done()
-            check (loopDepth > 0) "BRK outside loop"
-            blockEmit Instr.Break
+            check (loopDepth.Value > 0) "BRK outside loop"
+            blockEmit.Value Instr.Break
         | "CONT" ->
             s.Done()
-            check (loopDepth > 0) "CONT outside loop"
-            blockEmit Instr.Continue
+            check (loopDepth.Value > 0) "CONT outside loop"
+            blockEmit.Value Instr.Continue
         | _ ->
             s.Space()
             let struct(file, targetIdx, target) = register s
@@ -1018,7 +1019,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 | _ -> reject "unsupported instruction"
             s.Done()
             // Every source is read by now, so MOV TEMP[0].xy, TEMP[0].yxzw swaps.
-            if promoted && isMutableFile file then
+            if promoted.Value && isMutableFile file then
                 mask |> Array.iteri (fun i lane ->
                     storeLocalLane file targetIdx lane result[i]
                     target[lane] <- Lane.ConstU32 0u)
@@ -1026,7 +1027,7 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
                 mask |> Array.iteri (fun i lane -> target[lane] <- result[i])
 
     // --- program: properties, declarations mixed with immediates, instructions, END ---
-    let lines = text.Split('\n')
+    let lines = splitChar '\n' text
     check (lines[0] = (if vertex then "VERT" else "FRAG")) "shader header does not match the stage"
     let mutable section = 0
     let mutable instructions = 0
@@ -1074,10 +1075,13 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
     // --- outputs ---
     if vertex then check (outputs.ContainsKey positionLocation) "missing position or color output"
     let results = ResizeArray<OutputDecl>()
-    for KeyValue(location,index) in outputs do
+    let outputEntries = ResizeArray<int * int>()
+    for KeyValue(location,index) in outputs do outputEntries.Add(location, index)
+    let sortedOutputs = outputEntries.ToArray() |> Array.sortBy fst
+    for location, index in sortedOutputs do
         let lanes = registers[struct(File.Out, 0, index)]
         let readOutLane l =
-            if promoted then loadLocalLane File.Out index l
+            if promoted.Value then loadLocalLane File.Out index l
             else
                 match lanes[l] with
                 | Lane.Unwritten -> Lane.ConstF32 (if l = 3 then 1.0f else 0.0f)
@@ -1092,15 +1096,15 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
             let sum = bin BinOp.Add [|readOutLane 2|] [|Lane.Component(w, F32, 1, 0)|]
             let z = gather (bin BinOp.Mul sum [|Lane.ConstF32 0.5f|])
             let position = value (fun v -> Instr.Compose(v,float4,[x;y;z;w]))
-            blockEmit (Instr.StoreBuiltin(Builtin.Position,position))
+            blockEmit.Value (Instr.StoreBuiltin(Builtin.Position,position))
         elif location = depthLocation then
-            blockEmit (Instr.StoreBuiltin(Builtin.FragDepth, scalar (readOutLane 2)))
+            blockEmit.Value (Instr.StoreBuiltin(Builtin.FragDepth, scalar (readOutLane 2)))
         else
             // Undeclared lanes are never written, so the rest are the declared mask.
             let mask = allLanes |> Array.filter (fun lane -> lanes[lane] <> Lane.Undeclared)
             let outName = if vertex then varyingName location mask else "COLOR" + string location
             results.Add { Index=location; Ty=floats mask.Length; Name=outName }
-            blockEmit (Instr.StoreOutput(location, gather (mask |> Array.map readOutLane)))
+            blockEmit.Value (Instr.StoreOutput(location, gather (mask |> Array.map readOutLane)))
 
     let textures : TextureDecl list =
         [ if sampled.Value <> 0u then
@@ -1126,11 +1130,11 @@ let private lower stage flipY (capacity:uint32) (text:string) : struct(Kernel*in
 let private translateWithUniformLayout stage flipY capacity text : Result<struct(Kernel*int[]),string> =
     try
         let struct(kernel, constantBytes) = lower stage flipY capacity text
-        Validate.kernel kernel |> Result.map (fun () -> struct(kernel, constantBytes))
+        Validate.kernel kernel |> resultMap (fun () -> struct(kernel, constantBytes))
     with InvalidShader reason -> Error ("TGSI: " + reason)
 
 let private translate stage flipY capacity text : Result<Kernel,string> =
-    translateWithUniformLayout stage flipY capacity text |> Result.map (fun (struct(kernel,_)) -> kernel)
+    translateWithUniformLayout stage flipY capacity text |> resultMap (fun (struct(kernel,_)) -> kernel)
 
 /// Translate a vertex shader, optionally negating clip-space y for targets whose
 /// origin is at the opposite edge.
@@ -1149,7 +1153,7 @@ let readCounted (stage:Stage) (tokenCount:uint32) (text:string) : Result<Kernel,
 /// one read, or 0 if none is.
 let readCountedWithLayout (stage:Stage) (tokenCount:uint32) (text:string) : Result<struct (Kernel * int),string> =
     translateWithUniformLayout stage false tokenCount text
-    |> Result.map (fun (struct(kernel, bytes)) -> struct(kernel, bytes[0]))
+    |> resultMap (fun (struct(kernel, bytes)) -> struct(kernel, bytes[0]))
 
 /// Like `readCountedWithLayout`, returning the full per-slot constant buffer byte sizes
 /// for `CONST[0..14]` (supporting multi-UBO GLES 3.0 shaders).
@@ -1204,7 +1208,7 @@ let specializeVertexInputs (kernel:Kernel) (widths:int[]) : Result<Kernel,string
                     Inputs=List.map narrow kernel.Inputs
                     Body={ Instrs=List.ofSeq body }
                     NextId=next.Value }
-            Validate.kernel specialized |> Result.map (fun () -> specialized)
+            Validate.kernel specialized |> resultMap (fun () -> specialized)
     with InvalidShader reason -> Error ("TGSI: " + reason)
 
 /// Check that the vertex shader writes every varying the fragment shader reads, and that

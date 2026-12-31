@@ -2,7 +2,10 @@ module Rbt.Gpu.VirglGpu1
 
 open System
 open System.Collections.Generic
+#if !RBT
 open System.Runtime.InteropServices
+#endif
+open Gpu.RbtCompat
 open Gpu.Virgl
 open Rbt.Gpu.Virgl
 
@@ -42,6 +45,12 @@ type Gpu1SubmitImage = delegate of descriptors: uint32[] * commands: uint32[] * 
 type Gpu1ReleaseTexture = delegate of key: uint32 -> int
 
 module private Pal =
+#if RBT
+    let release (_cap: uint64) (_key: uint32) = -1
+    let caps (_cap: uint64) : uint32[] = invalidOp "Gpu/1 PAL ioctl is host/NativeAOT-only; use DirectGpuContext in-process on RBT-OS"
+    let submit (_cap: uint64) =
+        fun (_descriptors: uint32[]) (_commands: uint32[]) (_uploads: byte[][]) (_index: int) (_readback: byte[]) -> -1
+#else
     // Link rbt_pal with NativeAOT DirectPInvoke on RBT-OS.
     [<DllImport("rbt_pal")>]
     extern int64 rbt_pal_shm_create(unativeint pages, uint32 rights)
@@ -101,6 +110,7 @@ module private Pal =
                     status
                 finally if mapped then rbt_pal_shm_unmap(address) |> ignore
             finally rbt_pal_shm_close(handle) |> ignore
+#endif
 
 // Native limits. The driver backs each uploaded or downloaded resource with
 // whole pages, so budgets count sizes rounded up to 4 KiB.
@@ -140,7 +150,7 @@ let private isCube (d: VirglResourceDesc) = d.Target = Pipe.TextureCube
 let private pack (data: byte[]) offset stride row height =
     let pixels = Array.zeroCreate<byte> (row * height)
     for i = 0 to height - 1 do
-        Buffer.BlockCopy(data, offset + i * stride, pixels, i * row, row)
+        Array.blit data (offset + i * stride) pixels (i * row) row
     pixels
 
 /// Names the staging or output texture of a transport's own copy submissions, which
@@ -183,6 +193,10 @@ module private Persistent =
     /// Run `action` on the victims of all other transports that are idle, keeping
     /// them idle meanwhile. Skips any that are active, on this thread or another.
     let withForeignVictims (action: Victim[] -> 'T) =
+#if RBT
+        let candidates = lock gate (fun () -> Array.ofSeq owners)
+        action (candidates |> Seq.collect (fun owner -> owner.Value ()) |> Array.ofSeq)
+#else
         let candidates = lock gate (fun () -> Array.ofSeq owners)
         let entered = List<KeyValuePair<obj, unit -> Victim[]>>(candidates.Length)
         try
@@ -195,9 +209,15 @@ module private Persistent =
             action (entered |> Seq.collect (fun owner -> owner.Value ()) |> Array.ofSeq)
         finally
             for owner in entered do Threading.Monitor.Exit(owner.Key)
+#endif
 
     let nextKey () =
+#if RBT
+        lastKey <- lastKey + 1L
+        let key = lastKey
+#else
         let key = Threading.Interlocked.Increment(&lastKey)
+#endif
         if key > int64 Int32.MaxValue then invalidOp "Gpu/1 persistent texture keys exhausted"
         int key
 
@@ -552,7 +572,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         let fresh = attachments |> Seq.filter (fun id -> resources.[id].Key = 0) |> Array.ofSeq
         if fresh.Length > 0 then
             match reserveAttachments (fresh |> Array.map (fun id -> pageAlign resources.[id].Size)) attachments with
-            | Some keys -> Array.iter2 assign fresh keys
+            | Some keys -> arrayIter2 assign fresh keys
             | Option.None -> invalidOp "Gpu/1 persistent textures exceed 64 slots or 256 MiB"
         for id in ids do
             let r = resources.[id]
@@ -680,7 +700,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     let pixels = Array.zeroCreate<byte> size
                     copyOut id r x y width height pixels |> ignore
                     for i = 0 to int height - 1 do
-                        Buffer.BlockCopy(pixels, i * row, data, i * int stride, row)
+                        Array.blit pixels (i * row) data (i * int stride) row
         else
             // If this throws, the contents are unchanged and the write can be retried.
             if upload && width > 0u && height > 0u then dropLease id
@@ -693,8 +713,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             for i = 0 to int height - 1 do
                 let off = ((int (z * d.Height + y) + i) * int d.Width + int x) * bpp
                 let pos = int offset + i * int stride
-                if upload then Buffer.BlockCopy(data, pos, backing, off, row)
-                else Buffer.BlockCopy(backing, off, data, pos, row)
+                if upload then Array.blit data pos backing off row
+                else Array.blit backing off data pos row
 
     let execute (words: uint32[]) =
         let packets = match decodeAndValidateStream words with Ok p -> p | Error e -> invalidArg "words" e
@@ -992,8 +1012,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     // Nothing below runs unless every piece succeeds.
                     for words in segments do send bindings words (-1) Array.empty |> ignore
                 elif staged.Length > 0 then
-                    stream.InsertRange(0, copies)
-                    send (Array.append bindings staged) (stream.ToArray()) (-1) Array.empty |> ignore
+                    let combined = Array.append copies (stream.ToArray())
+                    send (Array.append bindings staged) combined (-1) Array.empty |> ignore
                     // Until here a failure leaves the textures dirty. All that this only
                     // reads are now current, whether refreshed here or before.
                     for b in bindings do
@@ -1087,7 +1107,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             if d.LastLevel <> 0u || d.ArraySize <> (if isCube d then 6u else 1u) || d.Depth <> 1u || d.NrSamples <> 0u || d.Width = 0u || d.Height = 0u then
                 invalidArg "d" "Gpu/1 requires a single, non-multisampled level"
             let format, size =
-                if d.Target = Pipe.Buffer && d.Format = Pipe.FmtR8Unorm && d.Height = 1u && d.Width <= uint32 Array.MaxLength then
+                if d.Target = Pipe.Buffer && d.Format = Pipe.FmtR8Unorm && d.Height = 1u && d.Width <= uint32 maxArrayLength then
                     3u, int d.Width
                 elif d.Target = Pipe.Texture2D && d.Width <= maxTextureExtent && d.Height <= maxTextureExtent then
                     let fmt =

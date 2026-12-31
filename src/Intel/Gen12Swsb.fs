@@ -98,13 +98,13 @@ type private Pending() =
     member p.Copy () =
         let q = Pending()
         for r in 0 .. NRegs - 1 do
-            q.Writers.[r].UnionWith p.Writers.[r]
-            q.Readers.[r].UnionWith p.Readers.[r]
+            for x in p.Writers.[r] do q.Writers.[r].Add x |> ignore
+            for x in p.Readers.[r] do q.Readers.[r].Add x |> ignore
         q
     member p.Merge (q: Pending) =
         for r in 0 .. NRegs - 1 do
-            p.Writers.[r].UnionWith q.Writers.[r]
-            p.Readers.[r].UnionWith q.Readers.[r]
+            for x in q.Writers.[r] do p.Writers.[r].Add x |> ignore
+            for x in q.Readers.[r] do p.Readers.[r].Add x |> ignore
     member p.ResolveDst (t: int) =
         for r in 0 .. NRegs - 1 do
             p.Writers.[r].Remove t |> ignore
@@ -179,7 +179,7 @@ let private scheduleFor hpg (insts: Inst[]) : Inst[] =
                 if live wJp.[r] then ordered.Add((c - wJp.[r], wNoMask.[r]))
                 if live rJp.[r] then ordered.Add((c - rJp.[r], rNoMask.[r]))
         // unordered dependencies: token -> needs dst (true) or only src (false)
-        let waits = SortedDictionary<int, bool>()
+        let waits = Dictionary<int, bool>()
         let need t isDst = waits.[t] <- (isDst || (match waits.TryGetValue t with | true, v -> v | _ -> false))
         for r in reads do
             for t in pend.Writers.[r] do need t true
@@ -210,13 +210,17 @@ let private scheduleFor hpg (insts: Inst[]) : Inst[] =
             out.Add (sync 0 { noSwsb with RegDist = int (min 7L dist) })
         if bakeDist then sw <- { sw with RegDist = int (min 7L dist) }
         // unordered waits: bake at most one into the instruction itself
+        let waitPairs =
+            let arr = ResizeArray<int * bool>()
+            for KeyValue (t, isDst) in waits do arr.Add(t, isDst)
+            arr.ToArray() |> Array.sortBy fst
         let mutable baked = -1
         if not unord && not isEot then
-            for KeyValue (t, isDst) in waits do
+            for (t, isDst) in waitPairs do
                 if baked < 0 && (inst.NoMask || not tokNoMask.[t]) && (isDst || sw.RegDist = 0) then
                     baked <- t
                     sw <- { sw with Sbid = t; Mode = (if isDst then SbidMode.Dst else SbidMode.Src) }
-        for KeyValue (t, isDst) in waits do
+        for (t, isDst) in waitPairs do
             if t <> baked then
                 out.Add (sync 0 { noSwsb with Sbid = t; Mode = (if isDst then SbidMode.Dst else SbidMode.Src) })
         // effects of the waits
@@ -265,7 +269,12 @@ let private scheduleFor hpg (insts: Inst[]) : Inst[] =
     firstOut.[insts.Length] <- out.Count
     let res = out.ToArray()
     for KeyValue (k, start) in whileSrc do
-        let at = firstOut.[k] + (res.[firstOut.[k] ..] |> Array.findIndex (fun i -> obj.ReferenceEquals(i, insts.[k])))
+        let mutable foundIdx = -1
+        let mutable idx = firstOut.[k]
+        while foundIdx < 0 && idx < res.Length do
+            if obj.ReferenceEquals(res.[idx], insts.[k]) then foundIdx <- idx
+            idx <- idx + 1
+        let at = if foundIdx >= 0 then foundIdx else failwith "WHILE instruction not found"
         insts.[k].Src0 <- Operand(File = File.Imm, Type = Ty.D, Imm = uint64 (uint32 (16 * (firstOut.[start] - at))))
     res
 

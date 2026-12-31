@@ -10,8 +10,8 @@ module Gpu.Wgsl
 
 open System
 open System.Collections.Generic
-open System.Globalization
 open Gpu.Ir
+open Gpu.RbtCompat
 open Gpu.Glsl
 
 type WgslBindingKind =
@@ -141,7 +141,7 @@ let private tokenize (src: string) : Tok[] =
     let two = set [ "->"; "<<"; ">>"; "<="; ">="; "=="; "!="; "&&"; "||"; "+="; "-="; "*="; "/="; "%="; "&="; "|="; "^="; "++"; "--" ]
     while i < n do
         let c = src.[i]
-        if Char.IsWhiteSpace c then i <- i + 1
+        if isAsciiSpace c then i <- i + 1
         elif i + 1 < n && c = '/' && src.[i + 1] = '/' then
             i <- i + 2
             while i < n && src.[i] <> '\n' do i <- i + 1
@@ -152,14 +152,14 @@ let private tokenize (src: string) : Tok[] =
                 if src.[i] = '/' && src.[i + 1] = '*' then depth <- depth + 1; i <- i + 2
                 elif src.[i] = '*' && src.[i + 1] = '/' then depth <- depth - 1; i <- i + 2
                 else i <- i + 1
-        elif Char.IsLetter c || c = '_' then
+        elif isAsciiLetter c || c = '_' then
             let s = i
-            while i < n && (Char.IsLetterOrDigit src.[i] || src.[i] = '_') do i <- i + 1
+            while i < n && (isAsciiAlphaNum src.[i] || src.[i] = '_') do i <- i + 1
             let w = src.Substring(s, i - s)
             if w = "true" then toks.Add(TBool true)
             elif w = "false" then toks.Add(TBool false)
             else toks.Add(TIdent w)
-        elif Char.IsDigit c || (c = '.' && i + 1 < n && Char.IsDigit src.[i + 1]) then
+        elif isAsciiDigit c || (c = '.' && i + 1 < n && isAsciiDigit src.[i + 1]) then
             let s = i
             let mutable isFloat = false
             let mutable isHex = false
@@ -167,25 +167,25 @@ let private tokenize (src: string) : Tok[] =
                 isHex <- true; i <- i + 2
                 while i < n && ((src.[i] >= '0' && src.[i] <= '9') || (src.[i] >= 'a' && src.[i] <= 'f') || (src.[i] >= 'A' && src.[i] <= 'F')) do i <- i + 1
             else
-                while i < n && Char.IsDigit src.[i] do i <- i + 1
+                while i < n && isAsciiDigit src.[i] do i <- i + 1
                 if i < n && src.[i] = '.' then
                     isFloat <- true; i <- i + 1
-                    while i < n && Char.IsDigit src.[i] do i <- i + 1
+                    while i < n && isAsciiDigit src.[i] do i <- i + 1
                 if i < n && (src.[i] = 'e' || src.[i] = 'E') then
                     isFloat <- true; i <- i + 1
                     if i < n && (src.[i] = '+' || src.[i] = '-') then i <- i + 1
-                    while i < n && Char.IsDigit src.[i] do i <- i + 1
+                    while i < n && isAsciiDigit src.[i] do i <- i + 1
             let mutable isUint = false
             if i < n && (src.[i] = 'f' || src.[i] = 'h') then isFloat <- true; i <- i + 1
             elif i < n && src.[i] = 'u' then isUint <- true; i <- i + 1
             elif i < n && src.[i] = 'i' then i <- i + 1
-            let raw = src.Substring(s, i - s).TrimEnd('f', 'h', 'u', 'i')
-            if isFloat then toks.Add(TFloat (Single.Parse(raw, CultureInfo.InvariantCulture)))
+            let raw = trimEndChars "fhui" (src.Substring(s, i - s))
+            if isFloat then toks.Add(TFloat (parseSingleInvariant raw))
             elif isHex then
-                let u = Convert.ToUInt32(raw.Substring 2, 16)
+                let u = parseHexUInt32 (raw.Substring 2)
                 if isUint then toks.Add(TUint u) else toks.Add(TInt (int32 u))
-            elif isUint then toks.Add(TUint (UInt32.Parse(raw, CultureInfo.InvariantCulture)))
-            else toks.Add(TInt (int32 (Int64.Parse(raw, CultureInfo.InvariantCulture))))
+            elif isUint then toks.Add(TUint (parseUInt32Invariant raw))
+            else toks.Add(TInt (int32 (parseInt64Invariant raw)))
         elif i + 1 < n && two.Contains(src.Substring(i, 2)) then
             toks.Add(TPunct (src.Substring(i, 2))); i <- i + 2
         else
@@ -270,11 +270,11 @@ let private parse (toks: Tok[]) : TopItem list =
     let expectP s =
         match eat () with
         | TPunct x when x = s -> ()
-        | t -> fail (sprintf "expected '%s', got %A" s t)
+        | _ -> fail (sprintf "expected '%s'" s)
     let expectI () =
         match eat () with
         | TIdent s -> s
-        | t -> fail (sprintf "expected identifier, got %A" t)
+        | _ -> fail "expected identifier"
 
     let parseAttrs () : Attr list =
         let acc = List<Attr>()
@@ -288,7 +288,10 @@ let private parse (toks: Tok[]) : TopItem list =
                     | TInt i -> args.Add (string i)
                     | TUint u -> args.Add (string u)
                     | TPunct "," -> ()
-                    | other -> args.Add (sprintf "%A" other)
+                    | TFloat f -> args.Add (formatFloat32 f)
+                    | TBool b -> args.Add (if b then "true" else "false")
+                    | TPunct p -> args.Add p
+                    | TEOF -> args.Add "EOF"
                 expectP ")"
             acc.Add(name, List.ofSeq args)
         List.ofSeq acc
@@ -374,7 +377,7 @@ let private parse (toks: Tok[]) : TopItem list =
                 let args = parseArgList ()
                 match e with
                 | EIdent name -> e <- ECall(name, [], args)
-                | _ -> fail (sprintf "invalid call target %A" e)
+                | _ -> fail "invalid call target"
             | _ -> cont <- false
         e
     and parseArgList () =
@@ -396,7 +399,7 @@ let private parse (toks: Tok[]) : TopItem list =
             let e = parseExpr ()
             expectP ")"
             e
-        | t -> fail (sprintf "unexpected token in WGSL expression: %A" t)
+        | _ -> fail "unexpected token in WGSL expression"
 
     let parseOptType () =
         if tryP ":" then Some (parseTypeRef ()) else None
@@ -580,7 +583,7 @@ let private parse (toks: Tok[]) : TopItem list =
         elif isI "enable" || isI "alias" then
             while not (tryP ";") && peek () <> TEOF do eat () |> ignore
         else
-            fail (sprintf "unexpected top-level token in WGSL: %A" (peek ()))
+            fail "unexpected top-level token in WGSL"
     List.ofSeq items
 
 // --- Type resolution --------------------------------------------------------
@@ -588,7 +591,7 @@ let private parse (toks: Tok[]) : TopItem list =
 let private findAttrInt (attrs: Attr list) (name: string) : int option =
     attrs |> List.tryPick (fun (n, args) ->
         if n = name && not args.IsEmpty then
-            match Int32.TryParse args.Head with true, v -> Some v | _ -> None
+            match tryParseInt32Invariant args.Head with true, v -> Some v | _ -> None
         else None)
 
 let private findAttrStr (attrs: Attr list) (name: string) : string option =
@@ -598,7 +601,7 @@ let private findWorkgroupSize (attrs: Attr list) : int * int * int =
     match attrs |> List.tryFind (fun (n, _) -> n = "workgroup_size") with
     | None -> 1, 1, 1
     | Some (_, args) ->
-        let g i = if i < args.Length then (match Int32.TryParse args.[i] with true, v -> v | _ -> 1) else 1
+        let g i = if i < args.Length then (match tryParseInt32Invariant args.[i] with true, v -> v | _ -> 1) else 1
         g 0, g 1, g 2
 
 let rec private resolveType (structs: Dictionary<string, StructAst>) (tr: TypeRef) : WType =
@@ -714,7 +717,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
     let emitAlloc t = let id = b.Fresh() in b.Emit(Instr.AllocLocal(id, t)); id
     let emitLoadLocal t slot = let id = b.Fresh() in b.Emit(Instr.LoadLocal(id, t, slot)); id
     let emitStoreLocal slot x = b.Emit(Instr.StoreLocal(slot, x))
-    let splat v s n = if n = 1 then v else emitCompose (Vec(s, n)) (List.replicate n v)
+    let splat v s n = if n = 1 then v else emitCompose (Vec(s, n)) (List.init n (fun _ -> v))
 
     let castScalar v fs ts =
         if fs = ts then v
@@ -742,7 +745,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
         | RVal(id, Vec(fs, n)), Vec(ts, m) when n = m ->
             emitCompose (Vec(ts, n)) [ for i in 0 .. n - 1 -> castScalar (emitExtract fs id i) fs ts ]
         | RVal(id, _), _ -> id
-        | _ -> fail (sprintf "cannot coerce %A to %A" rv dstTy)
+        | _ -> fail "cannot coerce WGSL value to target type"
 
     let rec allocSt (wt: WType) : Storage =
         match wt with
@@ -752,7 +755,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
         | _ ->
             match irTyOf wt with
             | Some t -> SLocal(emitAlloc t, t)
-            | None -> fail (sprintf "cannot allocate WGSL local %A" wt)
+            | None -> fail "cannot allocate WGSL local"
 
     let rec readUniformAt binding offId (wt: WType) : RVal =
         match wt with
@@ -785,7 +788,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
             | Some t ->
                 let id = b.Fresh() in b.Emit(Instr.LoadUniformOffset(id, t, 0, binding, offId))
                 RVal(id, t)
-            | None -> fail (sprintf "cannot load uniform %A" wt)
+            | None -> fail "cannot load WGSL uniform"
 
     let rec loadSt (st: Storage) : RVal =
         match st with
@@ -803,27 +806,27 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
             let y = b.Fresh() in b.Emit(Instr.LoadBuiltin(y, Scalar U32, by))
             let z = b.Fresh() in b.Emit(Instr.LoadBuiltin(z, Scalar U32, bz))
             RVal(emitCompose (Vec(U32, 3)) [ x; y; z ], Vec(U32, 3))
-        | _ -> fail (sprintf "cannot load storage %A" st)
+        | _ -> fail "cannot load WGSL storage"
 
     let rec storeSt (st: Storage) (rv: RVal) =
         match st, rv with
         | SLocal(slot, t), _ -> emitStoreLocal slot (coerce rv t)
         | SOutput(loc, t), _ -> b.Emit(Instr.StoreOutput(loc, coerce rv t))
         | SBuiltinOut(btn, t), _ -> b.Emit(Instr.StoreBuiltin(btn, coerce rv t))
-        | SMat dcs, RMat scs -> List.iter2 (fun (s, _) (v, _) -> emitStoreLocal s v) dcs scs
+        | SMat dcs, RMat scs -> listIter2 (fun (s, _) (v, _) -> emitStoreLocal s v) dcs scs
         | SArray ds, RArray ss -> for i in 0 .. min ds.Length ss.Length - 1 do storeSt ds.[i] ss.[i]
         | SStruct(_, dfs), RStruct(_, sfs) ->
             for (fn, dst) in dfs do
                 match sfs |> List.tryFind (fun (sn, _) -> sn = fn) with
                 | Some (_, srv) -> storeSt dst srv
                 | None -> ()
-        | _ -> fail (sprintf "cannot store %A into %A" rv st)
+        | _ -> fail "cannot store into WGSL storage"
 
     let extractComps = function
         | RVal(id, Scalar s) -> [ id, s ]
         | RVal(id, Vec(s, n)) -> [ for i in 0 .. n - 1 -> emitExtract s id i, s ]
         | RMat cols -> [ for (v, r) in cols do for i in 0 .. r - 1 -> emitExtract F32 v i, F32 ]
-        | other -> fail (sprintf "cannot extract components from %A" other)
+        | _ -> fail "cannot extract components"
 
     let rec emitBinR op lhs rhs =
         match op, lhs, rhs with
@@ -867,7 +870,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                 let bop = match op with "==" -> BinOp.Eq | "!=" -> BinOp.Ne | "<" -> BinOp.Lt | "<=" -> BinOp.Le | ">" -> BinOp.Gt | _ -> BinOp.Ge
                 RVal(emitBin (if n = 1 then Scalar Bool else Vec(Bool, n)) bop l r, if n = 1 then Scalar Bool else Vec(Bool, n))
             | _ -> fail (sprintf "unsupported WGSL binary op '%s'" op)
-        | _ -> fail (sprintf "unsupported WGSL binary op '%s' on %A / %A" op lhs rhs)
+        | _ -> fail (sprintf "unsupported WGSL binary op '%s'" op)
 
     let mutable privateConsts = List<GlobalAst>()
     for g in globals do
@@ -900,7 +903,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
             | WSampler ->
                 bindings.Add { Group = grp; Binding = bind; Name = g.Name; Kind = Sampler; ByteSize = 0 }
                 globalEnv.[g.Name] <- SSamp bind
-            | _ -> fail (sprintf "unsupported handle type %A" wt)
+            | _ -> fail "unsupported WGSL handle type"
         | "workgroup" ->
             let wt = resolveType structs g.Type.Value
             sharedBytes <- sharedBytes + alignUp (wSize wt) 4
@@ -935,7 +938,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                             SBuiltinIn(btn, t)
                         | None ->
                             let loc = locOpt |> Option.defaultValue 0
-                            let t = irTyOf ft |> Option.defaultWith (fun () -> fail (sprintf "unsupported input type %A" ft))
+                            let t = irTyOf ft |> Option.defaultWith (fun () -> fail "unsupported WGSL input type")
                             inputs.Add { Name = fn; Location = loc; GlslTy = toGlslTy ft; IrTy = t }
                             SInput(loc, t)
                     fn, s
@@ -952,7 +955,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                 SBuiltinIn(btn, t)
             | None ->
                 let loc = findAttrInt attrs "location" |> Option.defaultValue 0
-                let t = irTyOf wt |> Option.defaultWith (fun () -> fail (sprintf "unsupported input type %A" wt))
+                let t = irTyOf wt |> Option.defaultWith (fun () -> fail "unsupported WGSL input type")
                 inputs.Add { Name = name; Location = loc; GlslTy = toGlslTy wt; IrTy = t }
                 SInput(loc, t)
 
@@ -977,7 +980,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                                 SBuiltinOut(btn, t)
                             | None ->
                                 let loc = locOpt |> Option.defaultValue 0
-                                let t = irTyOf ft |> Option.defaultWith (fun () -> fail (sprintf "unsupported output type %A" ft))
+                                let t = irTyOf ft |> Option.defaultWith (fun () -> fail "unsupported WGSL output type")
                                 outputs.Add { Name = fn; Location = loc; GlslTy = toGlslTy ft; IrTy = t }
                                 SOutput(loc, t)
                         fn, s
@@ -990,7 +993,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                     Some (SBuiltinOut(btn, t))
                 | None ->
                     let loc = findAttrInt ep.RetAttrs "location" |> Option.defaultValue 0
-                    let t = irTyOf wt |> Option.defaultWith (fun () -> fail (sprintf "unsupported output type %A" wt))
+                    let t = irTyOf wt |> Option.defaultWith (fun () -> fail "unsupported WGSL output type")
                     outputs.Add { Name = "out" + string loc; Location = loc; GlslTy = toGlslTy wt; IrTy = t }
                     Some (SOutput(loc, t))
 
@@ -1018,7 +1021,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                 let s = scalarOf vt
                 if m.Length = 1 then RVal(emitExtract s id (swizzleIdx m.[0]), Scalar s)
                 else RVal(emitCompose (Vec(s, m.Length)) [ for ch in m -> emitExtract s id (swizzleIdx ch) ], Vec(s, m.Length))
-            | other -> fail (sprintf "cannot access '.%s' on %A" m other)
+            | _ -> fail (sprintf "cannot access '.%s'" m)
         | EIndex(t, idxE) ->
             let idxI = coerce (eval idxE) (Scalar I32)
             match t with
@@ -1080,7 +1083,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                 for i in n - 2 .. -1 .. 0 do
                     acc <- emitSelect (Scalar s) (emitBin (Scalar Bool) BinOp.Eq idxI (constI32 i)) (emitExtract s vid i) acc
                 RVal(acc, Scalar s)
-        | other -> fail (sprintf "cannot index %A" other)
+        | _ -> fail "cannot index WGSL value"
 
     and evalCall (name: string) (targs: TypeRef list) (argExprs: Expr list) : RVal =
         // User helper function?
@@ -1093,7 +1096,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
             let flag = emitAlloc (Scalar Bool)
             emitStoreLocal flag (constBool false)
             pushScope ()
-            List.iter2 (fun (pa: ParamAst) av ->
+            listIter2 (fun (pa: ParamAst) av ->
                 let wt = resolveType structs pa.Type
                 match av with
                 | RTex tb -> defVar pa.Name (STex tb)
@@ -1129,7 +1132,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                         | _ -> if args.IsEmpty then F32 else snd (extractComps args.Head).Head
                 let cs = args |> List.collect extractComps
                 let vs =
-                    if cs.Length = 1 then List.replicate n (castScalar (fst cs.Head) (snd cs.Head) ts)
+                    if cs.Length = 1 then List.init n (fun _ -> castScalar (fst cs.Head) (snd cs.Head) ts)
                     else cs |> List.take n |> List.map (fun (v, fs) -> castScalar v fs ts)
                 RVal(emitCompose (Vec(ts, n)) vs, Vec(ts, n))
             | "mat2x2" | "mat3x3" | "mat4x4" | "mat2x2f" | "mat3x3f" | "mat4x4f" ->
@@ -1225,7 +1228,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                 match structs.TryGetValue other with
                 | true, sd ->
                     if args.Length <> sd.Fields.Length then fail (sprintf "WGSL struct %s expects %d args" other sd.Fields.Length)
-                    RStruct(other, List.map2 (fun (f: StructFieldAst) v -> f.Name, v) sd.Fields args)
+                    RStruct(other, listMap2 (fun (f: StructFieldAst) v -> f.Name, v) sd.Fields args)
                 | _ -> fail (sprintf "unsupported WGSL function '%s'" other)
 
     and unaryF op args =
@@ -1285,7 +1288,7 @@ let private compileOne (structs: Dictionary<string, StructAst>) (globals: Global
                         v <- emitInsert vt v ci (castScalar sv sf s)
                     storeSt baseSt (RVal(v, vt))
                 | _ -> fail (sprintf "cannot swizzle-assign '.%s'" m)
-        | _ -> fail (sprintf "invalid WGSL assignment target %A" lhs)
+        | _ -> fail "invalid WGSL assignment target"
 
     and resolveL = function
         | EIdent name -> lookup name |> Option.defaultWith (fun () -> fail (sprintf "undeclared '%s'" name))
@@ -1494,4 +1497,7 @@ let compileEntryPoint (entryPoint: string option) (stage: Stage option) (source:
                 nameOk && stageOk)
         match found with
         | Some ep -> Ok ep
-        | None -> Error (sprintf "WGSL entry point not found (name=%A stage=%A)" entryPoint stage)
+        | None ->
+            let ep = match entryPoint with Some s -> s | None -> "<any>"
+            let st = match stage with Some s -> Print.stage s | None -> "<any>"
+            Error (sprintf "WGSL entry point not found (name=%s stage=%s)" ep st)

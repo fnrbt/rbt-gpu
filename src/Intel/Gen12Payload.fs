@@ -24,10 +24,11 @@ module Gpu.Intel.Gen12Payload
 // the whole payload. Fields Mesa does not read are left zero.
 
 open System
+open Gpu.Intel.Compat
 open Gpu.Intel.Gen12Emu
 
 let private put32 (g: byte[]) (off: int) (v: uint32) =
-    BitConverter.TryWriteBytes(Span<byte>(g, off, 4), v) |> ignore
+    writeU32LE g off v
 
 /// GRF image (4096 bytes) for thread `threadInGroup` of group
 /// (gx, gy, gz). `curbe` is the MEDIA_CURBE_LOAD data.

@@ -1,6 +1,6 @@
 // dotnet fsi tests/Gen9Compiler.fsx
-#load "../src/Core/Ir.fs"
-#load "../src/Intel/Gen12Types.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
+#load "../src/Intel/IntelCompat.fs" "../src/Intel/Gen12Types.fs"
 #load "../src/Intel/Gen12Tables.fs"
 #load "../src/Intel/Gen12Decode.fs"
 #load "../src/Intel/Gen9Encode.fs"

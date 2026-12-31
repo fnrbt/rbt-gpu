@@ -3,7 +3,7 @@
 // Loops, helper calls, entry selection, inexpressible semantics and hostile-input limits of SpirVReader.
 // Run under a timeout and memory limit: an unguarded reader can overflow its
 // stack (which kills FSI) or expand about a million values on the gates below.
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Frontends/SpirVReader.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs"
 

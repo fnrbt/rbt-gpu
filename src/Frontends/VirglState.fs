@@ -8,9 +8,9 @@ module internal Rbt.Gpu.Frontends.VirglState
 // unsupported field rejects the stream.
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
 open System.Text
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 
 // --- limits -----------------------------------------------------------------
@@ -467,8 +467,8 @@ type private Packet =
     member p.Exactly(length: int) = check (p.Length = length) "Invalid packet length"
 
 let private float (word: uint32) : float32 =
-    let value = BitConverter.UInt32BitsToSingle word
-    check (Single.IsFinite value) "Value is not finite"
+    let value = uint32BitsToSingle word
+    check (singleIsFinite value) "Value is not finite"
     value
 
 /// The resource with this ID, which must exist now.
@@ -777,8 +777,8 @@ let private objectType (value: Object) =
     | Object.Surface _ -> 8u
 
 let private lookup (state: State) kind handle : Object =
-    match state.Objects.TryGetValue handle with
-    | true, value ->
+    match Map.tryFind handle state.Objects with
+    | Some value ->
         check (objectType value = kind) "Object has the wrong type"
         value
     | _ -> reject "Unknown or unbound object"
@@ -867,7 +867,7 @@ let private setConstantBuffer (state: State) (p: Packet) : State =
             else
                 let bytes: byte[] = Array.zeroCreate (4 * count)
                 for i in 0 .. count - 1 do
-                    BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(bytes, 4 * i, 4), p[2 + i])
+                    writeU32LE bytes (4 * i) p[2 + i]
                 ValueSome (UniformBinding.Inline { Bytes = bytes })
         if p[0] = 0u then
             let arr = Array.copy state.VertexUniforms
@@ -1064,10 +1064,10 @@ let private clear (staged: Staged) (state: State) (p: Packet) =
     check (p[0] <> 0u && p[0] <= 0x3Fu) "Unsupported clear buffers"
     let clearsDepth, clearsStencil, clearsColor = (p[0] &&& 1u <> 0u), (p[0] &&& 2u <> 0u), (p[0] &&& 0x3Cu <> 0u)
     // Values are checked even for buffers that are not cleared.
-    let channel i = Math.Clamp(float p[i], 0f, 1f)
+    let channel i = mathFClamp (float p[i]) 0f 1f
     let color = { R = channel 1; G = channel 2; B = channel 3; A = channel 4 }
-    let depth = BitConverter.UInt64BitsToDouble(uint64 p[5] ||| (uint64 p[6] <<< 32))
-    check (Double.IsFinite depth && p[7] <= 255u) "Invalid clear value"
+    let depth = uint64BitsToDouble (uint64 p[5] ||| (uint64 p[6] <<< 32))
+    check (doubleIsFinite depth && p[7] <= 255u) "Invalid clear value"
     check (not clearsDepth || (depth >= 0.0 && depth <= 1.0)) "Invalid clear depth"
     let struct (targets, views) = colorTargets state
     let color = if isOpaque targets[0].Format then { color with A = 1f } else color
@@ -1238,7 +1238,7 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
         | Object.Blend(mask, blend) -> struct (mask, blend)
         | _ -> reject "No blend state is bound"
     // Keeps the alpha of an X format at one. Blending still uses the source alpha.
-    let mask = if isOpaque resource.Format then mask &&& ~~~ColorWriteMask.Alpha else mask
+    let mask = if isOpaque resource.Format then mask &&& (ColorWriteMask.Red ||| ColorWriteMask.Green ||| ColorWriteMask.Blue) else mask
     let shader handle =
         match lookup state 4u handle with
         | Object.Shader shader -> shader
@@ -1278,7 +1278,7 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
             | ValueSome binding -> binding
             | ValueNone -> reject "Missing vertex buffer")
     let layouts =
-        Array.map2 (fun slot (binding: VertexBinding) ->
+        arrayMap2 (fun slot (binding: VertexBinding) ->
             let matching =
                 attributes |> Array.filter (fun (struct (_, element)) -> element.Slot = slot)
             let isInstanced = matching |> Array.exists (fun (struct (_, element)) -> element.Divisor > 0u)
@@ -1304,7 +1304,7 @@ let private draw (staged: Staged) (state: State) (p: Packet) =
     if count > 0u && not indexed then
         let last = uint64 first + uint64 count - 1UL
         let lastInst = uint64 firstInstance + uint64 instanceCount - 1UL
-        Array.iter2 (fun (binding: VertexBinding) (layout: VertexBufferLayout) ->
+        arrayIter2 (fun (binding: VertexBinding) (layout: VertexBufferLayout) ->
             let lastElem = if layout.StepMode = VertexStepMode.Instance then lastInst else last
             for attribute in layout.Attributes do
                 let finish = uint64 binding.Offset + lastElem * layout.ArrayStride + attribute.Offset + vertexBytes attribute.Format
@@ -1471,13 +1471,13 @@ let decode (resources: Dictionary<uint32, Resource>) (initial: Session) (words: 
 let unbindResource (resource: Resource) (session: Session) : Session =
     let unbind (state: State) =
         let surface handle =
-            match state.Objects.TryGetValue handle with
-            | true, Object.Surface(target, _) when obj.ReferenceEquals(target, resource) -> 0u
+            match Map.tryFind handle state.Objects with
+            | Some (Object.Surface(target, _)) when obj.ReferenceEquals(target, resource) -> 0u
             | _ -> handle
         let sampled =
             state.SamplerViews |> Array.map (fun handle ->
-                match state.Objects.TryGetValue handle with
-                | true, Object.SamplerView(source, _, _, _) when obj.ReferenceEquals(source, resource) -> 0u
+                match Map.tryFind handle state.Objects with
+                | Some (Object.SamplerView(source, _, _, _)) when obj.ReferenceEquals(source, resource) -> 0u
                 | _ -> handle)
         let buffers =
             state.VertexBuffers |> Array.map (fun bound ->

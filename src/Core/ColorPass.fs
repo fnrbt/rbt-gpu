@@ -1,13 +1,13 @@
 module Rbt.Gpu.ColorPass
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
 open Gpu.Ir
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 
-let private word (bytes: byte[]) offset = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4))
-let private singleAt bytes offset = BitConverter.Int32BitsToSingle(word bytes offset)
+let private word (bytes: byte[]) offset = readI32LE bytes offset
+let private singleAt bytes offset = int32BitsToSingle (word bytes offset)
 
 // Validate the entire frame before touching the device. In particular, bound
 // record sizes by subtraction before checking vertex counts or taking spans.
@@ -41,7 +41,7 @@ let private validate width height (bytes: byte[]) length (bgra: byte[]) =
             if n <= 0 || n % 3 <> 0 || (size - 24) % 32 <> 0 || n <> (size - 24) / 32 then
                 invalidArg "bytes" "Invalid triangle list"
             for i in offset + 24 .. 4 .. offset + size - 4 do
-                if not (Single.IsFinite(singleAt bytes i)) then invalidArg "bytes" "Non-finite vertex component"
+                if not (singleIsFinite (singleAt bytes i)) then invalidArg "bytes" "Non-finite vertex component"
             draws <- true
         | _ -> invalidArg "bytes" "Invalid RGD1 record or missing initial clear"
         offset <- offset + size

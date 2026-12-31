@@ -4,9 +4,8 @@ module Gpu.Intel.Gen9Encode
 // operands/opcode IDs, not hardware bit fields. See SKL PRM vol 2a, and
 // Mesa brw_inst.h (pre-Gfx12 fields) and brw_eu_emit.c (patch_IF_ELSE).
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
-open System.Numerics
+open Gpu.Intel.Compat
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
 
@@ -34,7 +33,7 @@ let private ty icl = function
     | Ty.F -> if icl then 9 else 7
     | t -> unsupported ("operand type " + string t)
 
-let private log2 (x: int) = BitOperations.Log2(uint32 x)
+let private log2 (x: int) = log2U32 (uint32 x)
 let private stride n = if n = 0 then 0 else 1 + log2 n
 let private reg (o: Operand) = (o.Nr <<< 5) ||| o.SubNr
 let private source (o: Operand) =
@@ -137,7 +136,7 @@ let private encode icl (i: Inst) =
 let private encodeLegacy icl (code: Inst[]) =
     fixBranches code
     let bytes = Array.zeroCreate<byte> ((code.Length + 4) * 16)
-    let put at x = BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at, 4), uint32 x)
+    let put at x = writeU32LE bytes at (uint32 x)
     for j = 0 to code.Length - 1 do
         let struct (a, b, c, d) = encode icl code.[j]
         let at = 16 * j

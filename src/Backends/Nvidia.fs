@@ -49,7 +49,7 @@ let private shape = function
 let private suffix = function I32 -> "s32" | U32 | Bool -> "u32" | F32 -> "f32"
 let private bits kind constant =
     match kind, constant with
-    | F32, CF32 f -> System.BitConverter.SingleToUInt32Bits f
+    | F32, CF32 f -> Gpu.RbtCompat.singleToUInt32Bits f
     | U32, CU32 u -> u
     | I32, CI32 i -> uint32 i
     | Bool, CBool b -> if b then 1u else 0u
@@ -73,51 +73,51 @@ let private lower target (k:Kernel) =
     require (count <= 256) "Kernel parameter space exceeds 4096 bytes"
     let args = Dictionary<Resource,int>()
     let text = StringBuilder()
-    let line (s:string) = text.AppendLine(s) |> ignore
-    let emit (s:string) = text.Append("    ").Append(s).AppendLine(";") |> ignore
+    let line (s:string) = text.Append(s).Append('\n') |> ignore
+    let emit (s:string) = text.Append("    ").Append(s).Append(";\n") |> ignore
     let entry = "rbt_compute"
-    line $".version {version target}"
-    line $".target {architecture target}"
+    line (".version " + (string (version target)))
+    line (".target " + (string (architecture target)))
     line ".address_size 64"
-    line $".visible .entry {entry}("
+    line (".visible .entry " + (string (entry)) + "(")
     resources |> List.iteri (fun i r ->
-        require (args.TryAdd(r,i)) "Duplicate resource binding"
+        require (Gpu.RbtCompat.dictTryAdd args r i) "Duplicate resource binding"
         let comma = if i = count-1 then "" else ","
-        line $"    .param .u64 base{i}, .param .u64 bytes{i}{comma}")
-    line $") .reqntid {x}, {y}, {z}"
+        line ("    .param .u64 base" + (string (i)) + ", .param .u64 bytes" + (string (i)) + (string (comma))))
+    line (") .reqntid " + (string (x)) + ", " + (string (y)) + ", " + (string (z)))
     line "{"
     emit ".reg .pred p"
     emit ".reg .b32 tmp, idx, addr32"
     emit ".reg .u64 addr, endoff"
     if k.SharedBytes > 0 then
         // Match zero-initialized IR workgroup memory, including multidimensional blocks.
-        emit $".shared .align 4 .b8 scratch[{k.SharedBytes}]"
+        emit (".shared .align 4 .b8 scratch[" + (string (k.SharedBytes)) + "]")
         emit "mov.u32 idx, %tid.z"
         emit "mov.u32 tmp, %tid.y"
-        emit $"mad.lo.u32 idx, idx, {y}, tmp"
+        emit ("mad.lo.u32 idx, idx, " + (string (y)) + ", tmp")
         emit "mov.u32 tmp, %tid.x"
-        emit $"mad.lo.u32 idx, idx, {x}, tmp"
+        emit ("mad.lo.u32 idx, idx, " + (string (x)) + ", tmp")
         emit "shl.b32 idx, idx, 2"
         line "clear_words:"
-        emit $"setp.ge.u32 p, idx, {k.SharedBytes}"
+        emit ("setp.ge.u32 p, idx, " + (string (k.SharedBytes)))
         emit "@p bra cleared"
         emit "mov.u32 addr32, scratch"
         emit "add.u32 addr32, addr32, idx"
         emit "mov.b32 tmp, 0"
         emit "st.shared.b32 [addr32], tmp"
-        emit $"add.u32 idx, idx, {4*x*y*z}"
+        emit ("add.u32 idx, idx, " + (string (4*x*y*z)))
         emit "bra clear_words"
         line "cleared:"
         emit "bar.sync 0"
     for i in 0 .. count-1 do
-        emit $".reg .u64 ptr{i}, size{i}"
-        emit $"ld.param.u64 ptr{i}, [base{i}]"
-        emit $"ld.param.u64 size{i}, [bytes{i}]"
+        emit (".reg .u64 ptr" + (string (i)) + ", size" + (string (i)))
+        emit ("ld.param.u64 ptr" + (string (i)) + ", [base" + (string (i)) + "]")
+        emit ("ld.param.u64 size" + (string (i)) + ", [bytes" + (string (i)) + "]")
 
     // PTX bit registers let integer/float bitcasts and local copies share mov.b32.
     let types = Dictionary<ValueId,Ty>()
     let locals = HashSet<ValueId>()
-    let reg v j = $"v{v}_{j}"
+    let reg v j = ("v" + (string (v)) + "_" + (string (j)))
     let ty v =
         match types.TryGetValue v with
         | true,t -> t
@@ -131,31 +131,31 @@ let private lower target (k:Kernel) =
         reg v 0
     let condition v =
         require (value v = Scalar Bool) "Expected scalar boolean"
-        emit $"setp.ne.u32 p, {reg v 0}, 0"
+        emit ("setp.ne.u32 p, " + (string (reg v 0)) + ", 0")
     let copy dst src t =
         require (ty dst = t && ty src = t) "Local type mismatch"
-        for j in 0 .. snd (shape t)-1 do emit $"mov.b32 {reg dst j}, {reg src j}"
+        for j in 0 .. snd (shape t)-1 do emit ("mov.b32 " + (string (reg dst j)) + ", " + (string (reg src j)))
 
     // Guard the entire vector, not just the first component. Zero on invalid
     // reads, suppress invalid writes. Compute end offsets before pointer addition.
     let access resource offset t =
         let off = match offset with None -> "0" | Some v -> word v
         let count = snd (shape t) * 4
-        emit $"and.b32 tmp, {off}, 3"
+        emit ("and.b32 tmp, " + (string (off)) + ", 3")
         emit "setp.eq.u32 p, tmp, 0"
         match resource with
         | Some r ->
             let i = args[r]
-            emit $"cvt.u64.u32 addr, {off}"
-            emit $"add.u64 endoff, addr, {count}"
-            emit $"setp.le.and.u64 p, endoff, size{i}, p"
-            emit $"add.u64 addr, ptr{i}, addr"
+            emit ("cvt.u64.u32 addr, " + (string (off)))
+            emit ("add.u64 endoff, addr, " + (string (count)))
+            emit ("setp.le.and.u64 p, endoff, size" + (string (i)) + ", p")
+            emit ("add.u64 addr, ptr" + (string (i)) + ", addr")
             "global", "addr"
         | None ->
             require (count <= k.SharedBytes) "Shared access exceeds static allocation"
-            emit $"setp.le.and.u32 p, {off}, {k.SharedBytes-count}, p"
+            emit ("setp.le.and.u32 p, " + (string (off)) + ", " + (string (k.SharedBytes-count)) + ", p")
             emit "mov.u32 addr32, scratch"
-            emit $"add.u32 addr32, addr32, {off}"
+            emit ("add.u32 addr32, addr32, " + (string (off)))
             "shared", "addr32"
     let memory load resource offset v =
         let t = value v
@@ -164,12 +164,12 @@ let private lower target (k:Kernel) =
         for j in 0 .. n-1 do
             let d = reg v j
             if load then
-                emit $"mov.b32 {d}, 0"
-                emit $"@p ld.{space}.b32 {d}, [{address}+{4*j}]"
+                emit ("mov.b32 " + (string (d)) + ", 0")
+                emit ("@p ld." + (string (space)) + ".b32 " + (string (d)) + ", [" + (string (address)) + "+" + (string (4*j)) + "]")
                 if kind = Bool then
-                    emit $"set.ne.u32.u32 {d}, {d}, 0"
-                    emit $"and.b32 {d}, {d}, 1"
-            else emit $"@p st.{space}.b32 [{address}+{4*j}], {d}"
+                    emit ("set.ne.u32.u32 " + (string (d)) + ", " + (string (d)) + ", 0")
+                    emit ("and.b32 " + (string (d)) + ", " + (string (d)) + ", 1")
+            else emit ("@p st." + (string (space)) + ".b32 [" + (string (address)) + "+" + (string (4*j)) + "], " + (string (d)))
     let atomic resource off v t op src =
         require (value src = t) "Atomic type mismatch"
         let data = word src
@@ -180,8 +180,8 @@ let private lower target (k:Kernel) =
             | AXor -> "xor.b32" | AXchg -> "exch.b32"
             | AMin -> "min." + suffix (fst (shape t))
             | AMax -> "max." + suffix (fst (shape t))
-        emit $"mov.b32 {reg v 0}, 0"
-        emit $"@p atom.{space}.{code} {reg v 0}, [{address}], {data}"
+        emit ("mov.b32 " + (string (reg v 0)) + ", 0")
+        emit ("@p atom." + (string (space)) + "." + (string (code)) + " " + (string (reg v 0)) + ", [" + (string (address)) + "], " + (string (data)))
 
     let binary v t op a b =
         let sa,na = shape (value a)
@@ -198,20 +198,20 @@ let private lower target (k:Kernel) =
             | _ -> ""
         if op = BinOp.Dot then
             require (fp && na = nb && t = Scalar F32) "Invalid dot product"
-            emit $"mul.rn.f32 {reg v 0}, {reg a 0}, {reg b 0}"
+            emit ("mul.rn.f32 " + (string (reg v 0)) + ", " + (string (reg a 0)) + ", " + (string (reg b 0)))
             for j in 1 .. n-1 do
-                emit $"mul.rn.f32 tmp, {reg a j}, {reg b j}"
-                emit $"add.rn.f32 {reg v 0}, {reg v 0}, tmp"
+                emit ("mul.rn.f32 tmp, " + (string (reg a j)) + ", " + (string (reg b j)))
+                emit ("add.rn.f32 " + (string (reg v 0)) + ", " + (string (reg v 0)) + ", tmp")
         else
             let result = if cmp = "" then sa else Bool
             require (shape t = (result,n)) "Binary result type mismatch"
             for j in 0 .. n-1 do
                 let d,l,r = reg v j, reg a (min j (na-1)), reg b (min j (nb-1))
-                let bin code = emit $"{code} {d}, {l}, {r}"
+                let bin code = emit ((string (code)) + " " + (string (d)) + ", " + (string (l)) + ", " + (string (r)))
                 match op with
                 | _ when cmp <> "" ->
-                    emit $"setp.{cmp}.{s} p, {l}, {r}"
-                    emit $"selp.u32 {d}, 1, 0, p"
+                    emit ("setp." + (string (cmp)) + "." + (string (s)) + " p, " + (string (l)) + ", " + (string (r)))
+                    emit ("selp.u32 " + (string (d)) + ", 1, 0, p")
                 | BinOp.And when not fp -> bin "and.b32"
                 | BinOp.Or when not fp -> bin "or.b32"
                 | BinOp.Xor when not fp -> bin "xor.b32"
@@ -224,9 +224,9 @@ let private lower target (k:Kernel) =
                 | BinOp.Max when sa <> Bool -> bin ("max." + s)
                 | (BinOp.Shl | BinOp.LShr | BinOp.AShr) when integer ->
                     let code = if op = BinOp.Shl then "shl.b32" elif op = BinOp.LShr then "shr.u32" else "shr.s32"
-                    emit $"and.b32 tmp, {r}, 31"
-                    emit $"{code} {d}, {l}, tmp"
-                | _ -> reject (sprintf "Unsupported %A binary operation %A" sa op)
+                    emit ("and.b32 tmp, " + (string (r)) + ", 31")
+                    emit ((string (code)) + " " + (string (d)) + ", " + (string (l)) + ", tmp")
+                | _ -> reject (sprintf "Unsupported %s binary operation %s" (Print.scalarTy sa) (Print.binOp op))
     let unary v t op a =
         let src,n = shape (value a)
         let dst,m = shape t
@@ -253,22 +253,22 @@ let private lower target (k:Kernel) =
             | UnOp.Ceil,F32,_ -> "cvt.rpi.f32.f32"
             | UnOp.Trunc,F32,_ -> "cvt.rzi.f32.f32"
             | UnOp.Round,F32,_ -> "cvt.rni.f32.f32"
-            | _ -> reject (sprintf "Unsupported %A unary operation %A" src op)
+            | _ -> reject (sprintf "Unsupported %s unary operation %s" (Print.scalarTy src) (Print.unOp op))
         for j in 0 .. n-1 do
             let rhs = if op = UnOp.Not then ", 1" else ""
-            emit $"{code} {reg v j}, {reg a j}{rhs}"
+            emit ((string (code)) + " " + (string (reg v j)) + ", " + (string (reg a j)) + (string (rhs)))
 
     let mutable nextLabel = 0
     let label () =
         nextLabel <- nextLabel + 1
-        $"L{nextLabel}"
+        ("L" + (string (nextLabel)))
     let rec block loop (body:Block) =
         let scope = ResizeArray<ValueId>()
         let define v t =
             require (v >= 0 && v < k.NextId) "Value ID outside kernel allocation"
             types.Add(v,t)
             scope.Add v
-            for j in 0 .. snd (shape t)-1 do emit $".reg .b32 {reg v j}"
+            for j in 0 .. snd (shape t)-1 do emit (".reg .b32 " + (string (reg v j)))
         for instr in body.Instrs do
             match instr with
             | Instr.Const(v,t,c) ->
@@ -285,7 +285,7 @@ let private lower target (k:Kernel) =
                     emit (sprintf "mov.u32 %s, %%ctaid.%s" dst axis)
                     emit (sprintf "mov.u32 tmp, %%ntid.%s" axis)
                     emit (sprintf "mov.u32 idx, %%tid.%s" axis)
-                    emit $"mad.lo.u32 {dst}, {dst}, tmp, idx"
+                    emit ("mad.lo.u32 " + (string (dst)) + ", " + (string (dst)) + ", tmp, idx")
                 else emit (sprintf "mov.u32 %s, %%%s.%s" dst name axis)
             | Instr.Bin(v,t,op,a,b) -> define v t; binary v t op a b
             | Instr.Un(v,t,op,a) -> define v t; unary v t op a
@@ -297,33 +297,33 @@ let private lower target (k:Kernel) =
                     let kind,width = shape (value a)
                     require (s = kind) "Compose type mismatch"
                     for j in 0 .. width-1 do
-                        emit $"mov.b32 {reg v i}, {reg a j}"
+                        emit ("mov.b32 " + (string (reg v i)) + ", " + (string (reg a j)))
                         i <- i+1
                 require (i = n) "Compose width mismatch"
             | Instr.Extract(v,t,a,j) ->
                 define v t
                 let s,n = shape (value a)
                 require (j >= 0 && j < n && t = Scalar s) "Invalid extract"
-                emit $"mov.b32 {reg v 0}, {reg a j}"
+                emit ("mov.b32 " + (string (reg v 0)) + ", " + (string (reg a j)))
             | Instr.Insert(v,t,a,i,b) ->
                 define v t
                 let s,n = shape t
                 require (i >= 0 && i < n && value a = t && value b = Scalar s) "Invalid insert"
                 for j in 0 .. n-1 do
                     let src = if i = j then reg b 0 else reg a j
-                    emit $"mov.b32 {reg v j}, {src}"
+                    emit ("mov.b32 " + (string (reg v j)) + ", " + (string (src)))
             | Instr.Select(v,t,c,a,b) ->
                 define v t
                 let kind,m = shape (value c)
                 let _,n = shape t
                 require (value a = t && value b = t && kind = Bool && (m = 1 || m = n)) "Invalid select"
                 for j in 0 .. n-1 do
-                    emit $"setp.ne.u32 p, {reg c (min j (m-1))}, 0"
-                    emit $"selp.b32 {reg v j}, {reg a j}, {reg b j}, p"
+                    emit ("setp.ne.u32 p, " + (string (reg c (min j (m-1)))) + ", 0")
+                    emit ("selp.b32 " + (string (reg v j)) + ", " + (string (reg a j)) + ", " + (string (reg b j)) + ", p")
             | Instr.AllocLocal(v,t) ->
                 define v t
                 locals.Add v |> ignore
-                for j in 0 .. snd (shape t)-1 do emit $"mov.b32 {reg v j}, 0"
+                for j in 0 .. snd (shape t)-1 do emit ("mov.b32 " + (string (reg v j)) + ", 0")
             | Instr.LoadLocal(v,t,slot) -> define v t; copy v slot t
             | Instr.StoreLocal(slot,v) -> copy slot v (value v)
             | Instr.LoadUniform(v,t,s,b) -> define v t; memory true (Some (Uniform(s,b))) None v
@@ -338,9 +338,9 @@ let private lower target (k:Kernel) =
             | Instr.If(c,yes,no) ->
                 let other,finish = label(),label()
                 condition c
-                emit $"@!p bra {other}"
+                emit ("@!p bra " + (string (other)))
                 block loop yes
-                emit $"bra {finish}"
+                emit ("bra " + (string (finish)))
                 line (other + ":")
                 block loop no
                 line (finish + ":")
@@ -348,7 +348,7 @@ let private lower target (k:Kernel) =
                 let start,finish = label(),label()
                 line (start + ":")
                 block (start,finish) body
-                emit $"bra {start}"
+                emit ("bra " + (string (start)))
                 line (finish + ":")
             | Instr.Break -> emit ("bra " + snd loop)
             | Instr.Continue -> emit ("bra " + fst loop)

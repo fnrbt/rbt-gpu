@@ -233,7 +233,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
                 check (d.Mask = 1 || d.Mask = 15) "oFog requires an x-only or full write mask"
                 { d with Mask=1 }
             else d
-        let implicit slot required = outputs.TryAdd(slot,struct(d.File,d.Index,required)) |> ignore
+        let implicit slot required = Gpu.RbtCompat.dictTryAdd outputs slot (struct(d.File,d.Index,required)) |> ignore
         match d.File with
         | Reg.Temp | Reg.Address -> ()
         | Reg.RastOut when d.Index = 0 -> implicit positionSlot 15
@@ -307,7 +307,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
                     elif usage = 0 && index = 0 then positionSlot
                     else varyingSlot usage index
                 check (slot <> positionSlot || d.Mask = 15) "position output requires four components"
-                check (outputs.TryAdd(slot,struct(d.File,d.Index,d.Mask))) "duplicate output semantic"
+                check (Gpu.RbtCompat.dictTryAdd outputs slot (struct(d.File,d.Index,d.Mask))) "duplicate output semantic"
                 check (outputMasks[d.Index] &&& d.Mask = 0) "overlapping output declaration"
                 outputMasks[d.Index] <- outputMasks[d.Index] ||| d.Mask
             | Reg.Misc ->
@@ -336,12 +336,12 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         check (d.File = file && d.Mask = 15 && not d.Saturate) "invalid constant definition"
         let added =
             match opcode with
-            | 81 -> floats.TryAdd(d.Index,Array.init 4 (fun _ -> BitConverter.UInt32BitsToSingle(cursor.Read())))
-            | 48 -> ints.TryAdd(d.Index,Array.init 4 (fun _ -> int (cursor.Read())))
+            | 81 -> Gpu.RbtCompat.dictTryAdd floats d.Index (Array.init 4 (fun _ -> Gpu.RbtCompat.uint32BitsToSingle(cursor.Read())))
+            | 48 -> Gpu.RbtCompat.dictTryAdd ints d.Index (Array.init 4 (fun _ -> int (cursor.Read())))
             | _ ->
                 let value = cursor.Read()
                 check (value <= 1u) "invalid boolean constant"
-                bools.TryAdd(d.Index,(value = 1u))
+                Gpu.RbtCompat.dictTryAdd bools d.Index (value = 1u)
         check added "duplicate constant definition"
 
     // --- textures ---
@@ -407,7 +407,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         let kill =
             lanes d.Mask
             |> List.map (fun i -> e.Lt(get d.File d.Index i,zero))
-            |> List.reduce (fun a b -> e.Bin(BinOp.Or,a,b))
+            |> Gpu.RbtCompat.listReduce (fun a b -> e.Bin(BinOp.Or,a,b))
         let slot =
             match killed with
             | ValueSome slot -> slot
@@ -479,7 +479,8 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
         let bodies = Dictionary<int,int>()
         let labels = Dictionary<int,int>() // label to function, 0 until it is defined
         // Expanded size of each function. Function 0 is main: so far, with this call.
-        let sizes = ResizeArray<int>([instructions])
+        let sizes = ResizeArray<int>()
+        sizes.Add instructions
         let calls = ResizeArray<struct(int*int)>() // caller, label; in order of the callers
         let call label =
             match labels.TryGetValue label with
@@ -769,7 +770,7 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
 let private decode fog fogDepth bytes : Result<Kernel,string> =
     try
         let kernel = lower fog fogDepth bytes
-        Validate.kernel kernel |> Result.map (fun () -> kernel)
+        Validate.kernel kernel |> Gpu.RbtCompat.resultMap (fun () -> kernel)
     with InvalidShader reason -> Error ("D3D9: " + reason)
 
 /// Decode raw little-endian vs_2_0, ps_2_0, vs_3_0 or ps_3_0 tokens directly to

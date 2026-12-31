@@ -1,12 +1,12 @@
 // dotnet fsi tests/ComputeRaster.fsx  (Gen9, Gen12 and software)
 // dotnet fsi --define:VULKAN tests/ComputeRaster.fsx  (including Mesa lavapipe)
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Core/IrBinary.fs"
 #load "../src/Core/Device.fs"
 #load "../src/Backends/ComputeRaster.fs"
 #if !VULKAN
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs" "../src/Software/Raster.fs" "../src/Software/SoftwareDevice.fs"
-#load "../src/Intel/Gen12Types.fs"
+#load "../src/Intel/IntelCompat.fs" "../src/Intel/Gen12Types.fs"
 #load "../src/Intel/Gen12Tables.fs"
 #load "../src/Intel/Gen12Decode.fs"
 #load "../src/Intel/Gen9Encode.fs"

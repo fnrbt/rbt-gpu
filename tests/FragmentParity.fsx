@@ -1,6 +1,6 @@
 // Shared by fragment quotation tests: #load this file, then call FragmentParity.check.
 // Loading it only creates the devices. Define VULKAN to include the Vulkan device.
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Frontends/Quotation.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs" "../src/Software/Raster.fs" "../src/Software/SoftwareDevice.fs"
 #if VULKAN

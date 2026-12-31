@@ -1,6 +1,6 @@
 // VIRGL_REQUIRE_RENDERER=<part of the GPU's GL_RENDERER> dotnet fsi tests/MatrixDevicesVirgl.fsx
 // Every MatrixTimesVector shape, rendered by libvirglrenderer and read back exactly.
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Backends/Virgl.fs" "../src/Backends/VirglDevice.fs" "../src/Backends/VirglGpu1.fs" "VirglFrontendHost.fsx"
 
 open System

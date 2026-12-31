@@ -1,5 +1,5 @@
 // dotnet fsi tests/ShaderRaster.fsx
-#load "../src/Core/Ir.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/Device.fs"
 #load "../src/Backends/ShaderRaster.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs"
 

@@ -1,5 +1,5 @@
 // Direct FSI fixture: dotnet fsi tests/CubeCore.fsx
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Core/IrBinary.fs"
 #load "../src/Core/Device.fs"
 #load "Rbt.Gpu.Tests/IrBinaryTests.fs"

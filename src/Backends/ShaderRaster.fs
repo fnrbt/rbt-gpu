@@ -5,6 +5,7 @@ module internal Gpu.ShaderRaster
 open System
 open System.Collections.Generic
 open Gpu.Ir
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 
 // Group zero: packed color at 0, float depth at 1, resources at 2 and up.
@@ -34,14 +35,16 @@ type Draw = {
 let private check ok message = if not ok then invalidArg "draw" message
 let private width = function Scalar _ -> 1 | Vec(_,n) -> n | Ptr _ -> invalidOp "Pointer input"
 let private kind = function Scalar t | Vec(t,_) -> t | Ptr _ -> invalidOp "Pointer input"
-let private i,s,b = Scalar I32, Scalar F32, Scalar Bool
+let private i = Scalar I32
+let private s = Scalar F32
+let private b = Scalar Bool
 
 // Scalarize while inlining. This also eliminates all the register shuffles
 // for Compose/Extract and leaves only 32-bit accesses in the compute ABI.
 type private Code() =
     let mutable next = 0
     let mutable code = ResizeArray<Instr>()
-    let buffers = SortedDictionary<int,Ty>()
+    let buffers = Dictionary<int,Ty>()
     let unsigned = HashSet<int>()
     let block f =
         let parent = code
@@ -96,7 +99,7 @@ type private Code() =
     member _.Finish() =
         code.Add Instr.Return
         { Name="main"; Stage=Compute(64,1,1); Inputs=[]; Outputs=[]; Uniforms=[]; Textures=[]
-          Buffers=[for KeyValue(n,t) in buffers -> { Binding=n; Name = "bo" + string n; ElementTy=t }]
+          Buffers=[for (n,t) in (let a = ResizeArray() in (for KeyValue(n,t) in buffers do a.Add(n,t)); a.ToArray() |> Array.sortBy fst) -> { Binding=n; Name = "bo" + string n; ElementTy=t }]
           SharedBytes=0; NextId=next; Body={ Instrs=List.ofSeq code } }
 
 let clearKernel (pixels:int) (value:uint32) =
@@ -184,20 +187,28 @@ let private sample (c:Code) (tex:Sampled) (sampler:SamplerDescriptor) (uv:int[])
         let y,v,fy = axis sampler.AddressModeV tex.Height uv[1]
         let fetch = texel c tex
         if not linear then fetch x y else
-        let lerp t = Array.map2 (fun a d -> c.Add a (c.Mul t (c.Sub d a)))
+        let lerp t = arrayMap2 (fun a d -> c.Add a (c.Mul t (c.Sub d a)))
         lerp fy (lerp fx (fetch x y) (fetch u y)) (lerp fx (fetch x v) (fetch u v))
     match lod with
     | Some level when sampler.MagFilter <> sampler.MinFilter ->
         let minify = c.Cmp BinOp.Gt level (c.F 0.f)
-        Array.map2 (c.Sel s minify) (filtered (sampler.MinFilter=Linear)) (filtered (sampler.MagFilter=Linear))
+        arrayMap2 (c.Sel s minify) (filtered (sampler.MinFilter=Linear)) (filtered (sampler.MagFilter=Linear))
     | _ ->
         check (lod.IsSome || sampler.MagFilter=sampler.MinFilter) "Implicit derivatives require matching min/mag filters"
         filtered (sampler.MagFilter=Linear)
 
 let private vertexInput (c:Code) (d:Draw) vertex instance location ty =
     let slot,layout,a =
-        d.Pipeline.VertexBuffers |> Array.mapi (fun n layout -> n,layout) |> Array.pick (fun (n,layout) ->
-            layout.Attributes |> Array.tryPick (fun a -> if int a.ShaderLocation=location then Some(n,layout,a) else Option.None))
+        let mutable found : (int * VertexBufferLayout * VertexAttribute) option = Option.None
+        for n = 0 to d.Pipeline.VertexBuffers.Length - 1 do
+            if found.IsNone then
+                let layout = d.Pipeline.VertexBuffers.[n]
+                for attr in layout.Attributes do
+                    if found.IsNone && int attr.ShaderLocation = location then
+                        found <- Some(n, layout, attr)
+        match found with
+        | Some res -> res
+        | Option.None -> invalidOp "Missing vertex attribute"
     let binding,offset,length = d.Vertices[slot]
     let count,scalar =
         match a.Format with
@@ -254,7 +265,11 @@ let private stage (c:Code) (d:Draw) (shader:Kernel) input builtin initialDepth =
              | _ -> false))
     // A return exits only the inlined stage, never the pixel or triangle loop.
     // Drop top-level returns (frontends may emit a second implicit one).
-    let body = { Instrs=shader.Body.Instrs |> List.takeWhile ((<>) Instr.Return) }
+    let rec takeBeforeReturn acc = function
+        | [] -> List.rev acc
+        | Instr.Return :: _ -> List.rev acc
+        | x :: rest -> takeBeforeReturn (x :: acc) rest
+    let body = { Instrs = takeBeforeReturn [] shader.Body.Instrs }
     let exits = contains (function Instr.Discard | Instr.Return -> true | _ -> false)
     let early = exits body
     let conditional = early || (body.Instrs |> List.exists (function Instr.If _ | Instr.Loop _ -> true | _ -> false))
@@ -278,9 +293,9 @@ let private stage (c:Code) (d:Draw) (shader:Kernel) input builtin initialDepth =
         elif contains (function Instr.StoreBuiltin(Builtin.FragDepth,_) -> true | _ -> false) body then
             allocate -1 s
             c.Write outputs[-1].[0] initialDepth
-    let store n id = if conditional then Array.iter2 c.Write outputs[n] (get id) else outputs[n] <- get id
+    let store n id = if conditional then arrayIter2 c.Write outputs[n] (get id) else outputs[n] <- get id
     let lane (xs:int[]) n = if xs.Length=1 then xs[0] else xs[n]
-    let dot x y = Array.map2 c.Mul x y |> Array.reduce c.Add
+    let dot x y = arrayMap2 c.Mul x y |> arrayReduce c.Add
     let unary ty op xs =
         match op with
         | UnOp.Length -> [|c.Un s UnOp.Sqrt (dot xs xs)|]
@@ -289,8 +304,8 @@ let private stage (c:Code) (d:Draw) (shader:Kernel) input builtin initialDepth =
     let binary ty op x y =
         match op with
         | BinOp.Dot -> [|dot x y|]
-        | BinOp.Distance -> let v = Array.map2 c.Sub x y in [|c.Un s UnOp.Sqrt (dot v v)|]
-        | BinOp.Reflect -> let k = c.Mul (c.F 2.f) (dot x y) in Array.map2 (fun a n -> c.Sub a (c.Mul k n)) x y
+        | BinOp.Distance -> let v = arrayMap2 c.Sub x y in [|c.Un s UnOp.Sqrt (dot v v)|]
+        | BinOp.Reflect -> let k = c.Mul (c.F 2.f) (dot x y) in arrayMap2 (fun a n -> c.Sub a (c.Mul k n)) x y
         | BinOp.Cross -> Array.init 3 (fun n ->
             let j,k = (n+1)%3,(n+2)%3
             c.Sub (c.Mul x[j] y[k]) (c.Mul x[k] y[j]))
@@ -318,7 +333,7 @@ let private stage (c:Code) (d:Draw) (shader:Kernel) input builtin initialDepth =
             | Instr.Compose(v,_,xs) -> put v (Array.concat (Seq.map get xs))
             | Instr.AllocLocal(v,t) -> put v (Array.init (width t) (fun _ -> c.Local (Scalar(kind t))))
             | Instr.LoadLocal(v,t,slot) -> put v (Array.map (c.Read (Scalar(kind t))) (get slot))
-            | Instr.StoreLocal(slot,x) -> Array.iter2 c.Write (get slot) (get x)
+            | Instr.StoreLocal(slot,x) -> arrayIter2 c.Write (get slot) (get x)
             | Instr.LoadUniform(v,t,set,slot) -> put v (uniform c d t set slot Option.None)
             | Instr.LoadUniformOffset(v,t,set,slot,off) -> put v (uniform c d t set slot (Some(c.Signed (scalar off))))
             | Instr.SampleTexture(v,t,tb,uv) -> sampleAt v t tb tb uv Option.None
@@ -342,7 +357,7 @@ let private stage (c:Code) (d:Draw) (shader:Kernel) input builtin initialDepth =
                 if op=Instr.Discard then c.Write discard.Value (c.Const b (CBool false))
                 unwind |> Option.iter (fun slot -> c.Write slot (c.Const b (CBool true)))
                 c.Control Instr.Break
-            | _ -> invalidArg "shader" (sprintf "Unsupported graphics instruction: %A" op)
+            | _ -> invalidArg "shader" "Unsupported graphics instruction"
     if early then c.Loop (fun () -> lower body; c.Control Instr.Break)
     else lower body
     let read n t = if conditional then Array.map (c.Read (Scalar(kind t))) outputs[n] else outputs[n]

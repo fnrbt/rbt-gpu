@@ -1,5 +1,5 @@
 // LD_LIBRARY_PATH=src/Mobile/obj/mb/src/rbt_mobile dotnet fsi tests/MobileCompiler.fsx
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "Rbt.Gpu.Tests/IrKernels.fs"
 #load "../src/Backends/SpirV.fs"
 #load "../src/Backends/Mobile.fs"

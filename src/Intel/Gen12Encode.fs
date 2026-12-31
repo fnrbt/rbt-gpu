@@ -8,10 +8,11 @@ module Gpu.Intel.Gen12Encode
 // Validated by re-encoding every instruction of the Mesa corpus
 // (tests/intel/corpus) bit-for-bit, and by `gentool asm` on our own output.
 
+open Gpu.Intel.Compat
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
 
-let private cvt (v: int) = if v = 0 then 0 else System.Numerics.BitOperations.Log2(uint32 v) + 1
+let private cvt (v: int) = if v = 0 then 0 else log2U32 (uint32 v) + 1
 
 let private encodeVStride (v: int) = if v = VStrideOneDim then 0xF else cvt v
 let private encodeHStride (v: int) = cvt v
@@ -179,13 +180,22 @@ let encodeInst (i: Inst) : uint64 * uint64 =
     | _ -> ()
     (w.[0], w.[1])
 
+/// Encode an array of uncompacted 16-byte instructions.
+let encodeProgramArray (insts: Inst[]) : byte[] =
+    let out = System.Collections.Generic.List<byte>(insts.Length * 16)
+    for idx = 0 to insts.Length - 1 do
+        let (a, b) = encodeInst insts.[idx]
+        addU64LE out a
+        addU64LE out b
+    out.ToArray()
+
 /// Encode a program as uncompacted 16-byte instructions.
 let encodeProgram (insts: Inst seq) : byte[] =
     let out = System.Collections.Generic.List<byte>()
     for i in insts do
         let (a, b) = encodeInst i
-        out.AddRange(System.BitConverter.GetBytes a)
-        out.AddRange(System.BitConverter.GetBytes b)
+        addU64LE out a
+        addU64LE out b
     out.ToArray()
 
 /// Fill in missing JIP/UIP immediates of structured control flow, a port of
@@ -205,8 +215,14 @@ let fillJumps (insts: Inst[]) =
             infos.Add((j, idx))
         elif op = Ops.IF || op = Ops.ELSE || op = Ops.BREAK || op = Ops.CONT || op = Ops.ENDIF then
             infos.Add((idx, -1))
-    let sorted =
-        infos |> Seq.sortWith (fun (ia, la) (ib, lb) -> if ia <> ib then compare ia ib else compare lb la) |> Array.ofSeq
+    let sorted = infos.ToArray()
+    for i = 1 to sorted.Length - 1 do
+        let (ia, la) as key = sorted.[i]
+        let mutable j = i - 1
+        while j >= 0 && (let (ib, lb) = sorted.[j] in if ib <> ia then ib > ia else lb < la) do
+            sorted.[j + 1] <- sorted.[j]
+            j <- j - 1
+        sorted.[j + 1] <- key
     let n = sorted.Length
     let uip = Array.create n 0
     let jip = Array.create n 0

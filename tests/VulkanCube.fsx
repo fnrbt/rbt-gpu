@@ -1,6 +1,6 @@
 // Cube sampling and layered uploads on the real Vulkan device, with exact RGBA8 readback.
 // dotnet fsi tests/VulkanCube.fsx [path for the fragment SPIR-V, for spirv-val]
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Backends/SpirV.fs" "../src/Vulkan/VkNative.fs" "../src/Vulkan/VulkanDevice.fs"
 
 open System

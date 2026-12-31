@@ -1,7 +1,10 @@
 module internal Rbt.Gpu.Software.Shader
 
 open System
+#if !RBT
 open System.Numerics
+#endif
+open Gpu.RbtCompat
 open System.Collections.Generic
 open Rbt.Gpu.Device
 open Gpu.Ir
@@ -56,7 +59,7 @@ let compile (k:Kernel) =
         let d = Dictionary<int,Ty>()
         let mutable count = 0
         for i,t in entries do
-            require (i >= 0 && i < 64 && d.TryAdd(i,t)) "Invalid or duplicate shader location"
+            require (i >= 0 && i < 64 && dictTryAdd d i t) "Invalid or duplicate shader location"
             width t |> ignore
             count <- max count (i+1)
         d,count

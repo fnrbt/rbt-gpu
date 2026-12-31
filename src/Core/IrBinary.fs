@@ -11,9 +11,9 @@ module Gpu.IrBinary
 // boundaries without trusting input lengths or nesting depth.
 
 open System
-open System.IO
 open System.Text
 open Gpu.Ir
+open Gpu.RbtCompat
 
 let private Magic = [| byte 'R'; byte 'G'; byte 'I'; byte 'R' |]
 let private FormatVersion = 1us
@@ -23,25 +23,25 @@ let private MaxDepth = 128
 
 // --- encoding ---------------------------------------------------------------
 
-let private writeStr (w: BinaryWriter) (s: string) =
-    let bs = Encoding.UTF8.GetBytes(if isNull s then "" else s)
+let private writeStr (w: ByteWriter) (s: string) =
+    let bs = utf8Bytes (if isNull s then "" else s)
     if bs.Length > MaxStringBytes then
         failwithf "IrBinary: string exceeds max length %d (%d)" MaxStringBytes bs.Length
     w.Write(int32 bs.Length)
     w.Write(bs)
 
-let private writeScalarTy (w: BinaryWriter) = function
+let private writeScalarTy (w: ByteWriter) = function
     | F32 -> w.Write 0uy
     | I32 -> w.Write 1uy
     | U32 -> w.Write 2uy
     | Bool -> w.Write 3uy
 
-let rec private writeTy (w: BinaryWriter) = function
+let rec private writeTy (w: ByteWriter) = function
     | Scalar s -> w.Write 0uy; writeScalarTy w s
     | Vec (s, n) -> w.Write 1uy; writeScalarTy w s; w.Write(byte n)
     | Ptr t -> w.Write 2uy; writeTy w t
 
-let private writeBinOp (w: BinaryWriter) (op: BinOp) =
+let private writeBinOp (w: ByteWriter) (op: BinOp) =
     let tag =
         match op with
         | BinOp.Add -> 0uy | BinOp.Sub -> 1uy | BinOp.Mul -> 2uy | BinOp.Div -> 3uy | BinOp.Rem -> 4uy
@@ -53,7 +53,7 @@ let private writeBinOp (w: BinaryWriter) (op: BinOp) =
         | BinOp.Cross -> 23uy | BinOp.Reflect -> 24uy | BinOp.Distance -> 25uy
     w.Write tag
 
-let private writeUnOp (w: BinaryWriter) (op: UnOp) =
+let private writeUnOp (w: ByteWriter) (op: UnOp) =
     let tag =
         match op with
         | UnOp.Neg -> 0uy | UnOp.Not -> 1uy | UnOp.Abs -> 2uy
@@ -68,7 +68,7 @@ let private writeUnOp (w: BinaryWriter) (op: UnOp) =
         | UnOp.Length -> 29uy | UnOp.Normalize -> 30uy
     w.Write tag
 
-let private writeBuiltin (w: BinaryWriter) (b: Builtin) =
+let private writeBuiltin (w: ByteWriter) (b: Builtin) =
     let tag =
         match b with
         | Builtin.WorkitemIdX -> 0uy | Builtin.WorkitemIdY -> 1uy | Builtin.WorkitemIdZ -> 2uy
@@ -80,7 +80,7 @@ let private writeBuiltin (w: BinaryWriter) (b: Builtin) =
         | Builtin.Position -> 16uy | Builtin.FragDepth -> 17uy
     w.Write tag
 
-let private writeAtomicOp (w: BinaryWriter) (op: AtomicOp) =
+let private writeAtomicOp (w: ByteWriter) (op: AtomicOp) =
     let tag =
         match op with
         | AAdd -> 0uy | AMin -> 1uy | AMax -> 2uy | AAnd -> 3uy | AOr -> 4uy | AXor -> 5uy | AXchg -> 6uy
@@ -97,13 +97,12 @@ type Float32Offset =
       Offset: int }
 
 // `floats` collects constant offsets; it is null when nobody asked for them.
-let rec private writeConst (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) id lane (c: Const) =
+let rec private writeConst (w: ByteWriter) (floats: ResizeArray<Float32Offset>) id lane (c: Const) =
     match c with
     | CF32 f ->
         w.Write 0uy
         if not (isNull floats) then
-            // BaseStream flushes the writer, so Position is exact.
-            floats.Add { Value = id; Lane = lane; Offset = int w.BaseStream.Position }
+            floats.Add { Value = id; Lane = lane; Offset = w.Position }
         w.Write f
     | CI32 i -> w.Write 1uy; w.Write i
     | CU32 u -> w.Write 2uy; w.Write u
@@ -116,11 +115,11 @@ let rec private writeConst (w: BinaryWriter) (floats: ResizeArray<Float32Offset>
             writeConst w floats id i item
             i <- i + 1
 
-let rec private writeBlock (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (b: Block) =
+let rec private writeBlock (w: ByteWriter) (floats: ResizeArray<Float32Offset>) (b: Block) =
     w.Write(int32 b.Instrs.Length)
     for ins in b.Instrs do writeInstr w floats ins
 
-and private writeInstr (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (ins: Instr) =
+and private writeInstr (w: ByteWriter) (floats: ResizeArray<Float32Offset>) (ins: Instr) =
     match ins with
     | Instr.Const(v, t, c) ->
         w.Write 0uy; w.Write v; writeTy w t; writeConst w floats v 0 c
@@ -204,19 +203,18 @@ and private writeInstr (w: BinaryWriter) (floats: ResizeArray<Float32Offset>) (i
     | Instr.MatrixTimesVector(v, t, columns, weights) ->
         // Check first: writeTy narrows vector widths to a byte.
         if not (validMatrixShape t columns.Length) then
-            failwithf "IrBinary: invalid matrix shape: output %A with %d column(s)" t columns.Length
+            failwithf "IrBinary: invalid matrix shape: output %s with %d column(s)" (Print.ty t) columns.Length
         w.Write 39uy; w.Write v; writeTy w t; w.Write(int32 columns.Length)
         for c in columns do w.Write c
         w.Write weights
     | Instr.SampleCubeWithSampler(v, t, tb, sb, dir) ->
         // Check first: writeTy narrows vector widths to a byte.
         if t <> Vec(F32, 4) then
-            failwithf "IrBinary: invalid cube sample result type %A (expected Vec(F32, 4))" t
+            failwithf "IrBinary: invalid cube sample result type %s (expected Vec(F32, 4))" (Print.ty t)
         w.Write 40uy; w.Write v; writeTy w t; w.Write tb; w.Write sb; w.Write dir
 
 let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
-    use ms = new MemoryStream()
-    use w = new BinaryWriter(ms, Encoding.UTF8, true)
+    let w = ByteWriter()
     w.Write(Magic)
     w.Write(FormatVersion)
     w.Write(0us) // flags
@@ -243,8 +241,7 @@ let private write (floats: ResizeArray<Float32Offset>) (k: Kernel) : byte[] =
     w.Write k.NextId
     w.Write k.SharedBytes
     writeBlock w floats k.Body
-    w.Flush()
-    ms.ToArray()
+    w.ToArray()
 
 let encode (k: Kernel) : byte[] = write null k
 
@@ -273,28 +270,28 @@ type private Reader(data: byte[]) =
         v
     member _.U16() =
         need 2
-        let v = BitConverter.ToUInt16(data, pos)
+        let v = readU16LE data pos
         pos <- pos + 2
         v
     member _.I32() =
         need 4
-        let v = BitConverter.ToInt32(data, pos)
+        let v = readI32LE data pos
         pos <- pos + 4
         v
     member _.U32() =
         need 4
-        let v = BitConverter.ToUInt32(data, pos)
+        let v = readU32LE data pos
         pos <- pos + 4
         v
     member _.F32() =
         need 4
-        let v = BitConverter.ToSingle(data, pos)
+        let v = readF32LE data pos
         pos <- pos + 4
         v
     member _.Bytes(n: int) =
         need n
         let dst = Array.zeroCreate<byte> n
-        Buffer.BlockCopy(data, pos, dst, 0, n)
+        Array.blit data pos dst 0 n
         pos <- pos + n
         dst
     member r.Count(what: string, maxCount: int) =
@@ -304,7 +301,7 @@ type private Reader(data: byte[]) =
         n
     member r.Str() =
         let n = r.Count("string", MaxStringBytes)
-        Encoding.UTF8.GetString(r.Bytes n)
+        utf8String (r.Bytes n)
 
 let private readScalarTy (r: Reader) : ScalarTy =
     match r.Byte() with

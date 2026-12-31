@@ -304,9 +304,20 @@ module Print =
         | Builtin.Position -> "position"
         | Builtin.FragDepth -> "frag_depth"
 
+    let atomicOp =
+        function
+        | AAdd -> "AAdd" | AMin -> "AMin" | AMax -> "AMax"
+        | AAnd -> "AAnd" | AOr -> "AOr" | AXor -> "AXor" | AXchg -> "AXchg"
+
+    let stage =
+        function
+        | Vertex -> "Vertex"
+        | Fragment -> "Fragment"
+        | Compute (x, y, z) -> sprintf "Compute (%d, %d, %d)" x y z
+
     let rec constVal =
         function
-        | CF32 f  -> sprintf "%gf" f
+        | CF32 f  -> Gpu.RbtCompat.formatFloat32 f + "f"
         | CI32 i  -> sprintf "%di" i
         | CU32 u  -> sprintf "%uu" u
         | CBool b -> if b then "true" else "false"
@@ -314,7 +325,7 @@ module Print =
 
     let rec private instr (sb: System.Text.StringBuilder) (indent: int) (i: Instr) =
         let pad = String.replicate (indent * 2) " "
-        let line (s: string) = sb.Append(pad).AppendLine(s) |> ignore
+        let line (s: string) = sb.Append(pad).Append(s).Append('\n') |> ignore
         match i with
         | Instr.Const(v, t, c) ->
             line (sprintf "%%%d : %s = const %s" v (ty t) (constVal c))
@@ -376,9 +387,9 @@ module Print =
         | Instr.StoreShared(off, value) ->
             line (sprintf "store shared %%%d <- %%%d" off value)
         | Instr.AtomicBuffer(v, t, op, b, off, x) ->
-            line (sprintf "%%%d : %s = atomic.%A buf[%d] %%%d %%%d" v (ty t) op b off x)
+            line (sprintf "%%%d : %s = atomic.%s buf[%d] %%%d %%%d" v (ty t) (atomicOp op) b off x)
         | Instr.AtomicShared(v, t, op, off, x) ->
-            line (sprintf "%%%d : %s = atomic.%A shared %%%d %%%d" v (ty t) op off x)
+            line (sprintf "%%%d : %s = atomic.%s shared %%%d %%%d" v (ty t) (atomicOp op) off x)
         | Instr.Barrier -> line "barrier"
         | Instr.LoadImage(v, t, b, c) ->
             line (sprintf "%%%d : %s = load image[%d] %%%d" v (ty t) b c)
@@ -410,20 +421,21 @@ module Print =
             | Vertex             -> "vertex"
             | Fragment           -> "fragment"
             | Compute (x,y,z)    -> sprintf "compute<%d,%d,%d>" x y z
-        sb.AppendLine(sprintf "kernel %s : %s {" k.Name stageStr) |> ignore
+        let appendLine (s: string) = sb.Append(s).Append('\n') |> ignore
+        appendLine (sprintf "kernel %s : %s {" k.Name stageStr)
         for inp in k.Inputs do
-            sb.AppendLine(sprintf "  input %s @ %d : %s" inp.Name inp.Index (ty inp.Ty)) |> ignore
+            appendLine (sprintf "  input %s @ %d : %s" inp.Name inp.Index (ty inp.Ty))
         for outp in k.Outputs do
-            sb.AppendLine(sprintf "  output %s @ %d : %s" outp.Name outp.Index (ty outp.Ty)) |> ignore
+            appendLine (sprintf "  output %s @ %d : %s" outp.Name outp.Index (ty outp.Ty))
         for u in k.Uniforms do
-            sb.AppendLine(sprintf "  uniform %s @ (%d,%d) : %s" u.Name u.Set u.Binding (ty u.Ty)) |> ignore
+            appendLine (sprintf "  uniform %s @ (%d,%d) : %s" u.Name u.Set u.Binding (ty u.Ty))
         for buf in k.Buffers do
-            sb.AppendLine(sprintf "  buffer %s @ %d : *%s" buf.Name buf.Binding (ty buf.ElementTy)) |> ignore
+            appendLine (sprintf "  buffer %s @ %d : *%s" buf.Name buf.Binding (ty buf.ElementTy))
         for tex in k.Textures do
-            sb.AppendLine(sprintf "  texture %s @ %d" tex.Name tex.Binding) |> ignore
+            appendLine (sprintf "  texture %s @ %d" tex.Name tex.Binding)
         for i in k.Body.Instrs do
             instr sb 1 i
-        sb.AppendLine("}") |> ignore
+        appendLine "}"
         sb.ToString()
 
 // --- validator --------------------------------------------------------------
@@ -529,12 +541,12 @@ module Validate =
                         | Builtin.NumWorkgroupsX | Builtin.NumWorkgroupsY | Builtin.NumWorkgroupsZ) -> ()
             | _, Builtin.Position -> fail "Position builtin is write-only (use StoreBuiltin)"
             | _, Builtin.FragDepth -> fail "FragDepth builtin is write-only (use StoreBuiltin)"
-            | st, b -> fail (sprintf "builtin %A is not valid for stage %A" b st)
+            | st, b -> fail (sprintf "builtin %s is not valid for stage %s" (Print.builtin b) (Print.stage st))
         let checkStoreBuiltin (btn: Builtin) =
             match k.Stage, btn with
             | Vertex, Builtin.Position -> ()
             | Fragment, Builtin.FragDepth -> ()
-            | st, b -> fail (sprintf "cannot store builtin %A in stage %A" b st)
+            | st, b -> fail (sprintf "cannot store builtin %s in stage %s" (Print.builtin b) (Print.stage st))
         let rec block (loopDepth: int) (b: Block) =
             for i in b.Instrs do
                 if err.IsSome then () else
@@ -686,23 +698,23 @@ module Optimize =
         for i in k.Body.Instrs do
             match i with
             | Instr.Const(v, t, c) ->
-                tryDedup (sprintf "const|%A|%A" t c) v (fun () -> i)
+                tryDedup (sprintf "const|%s|%s" (Print.ty t) (Print.constVal c)) v (fun () -> i)
             | Instr.LoadBuiltin(v, t, btn) ->
-                tryDedup (sprintf "builtin|%A|%A" t btn) v (fun () -> i)
+                tryDedup (sprintf "builtin|%s|%s" (Print.ty t) (Print.builtin btn)) v (fun () -> i)
             | Instr.Bin(v, t, op, a, b) ->
                 let a' = mapV a
                 let b' = mapV b
-                tryDedup (sprintf "bin|%A|%A|%d|%d" t op a' b') v
+                tryDedup (sprintf "bin|%s|%s|%d|%d" (Print.ty t) (Print.binOp op) a' b') v
                     (fun () -> Instr.Bin(v, t, op, a', b'))
             | Instr.Un(v, t, op, x) ->
                 let x' = mapV x
-                tryDedup (sprintf "un|%A|%A|%d" t op x') v
+                tryDedup (sprintf "un|%s|%s|%d" (Print.ty t) (Print.unOp op) x') v
                     (fun () -> Instr.Un(v, t, op, x'))
             | Instr.MatrixTimesVector(v, t, columns, weights) ->
                 let columns' = List.map mapV columns
                 let weights' = mapV weights
                 let columnKey = columns' |> List.map string |> String.concat ","
-                tryDedup (sprintf "matvec|%A|%s|%d" t columnKey weights') v
+                tryDedup (sprintf "matvec|%s|%s|%d" (Print.ty t) columnKey weights') v
                     (fun () -> Instr.MatrixTimesVector(v, t, columns', weights'))
             | Instr.LoadBuffer(v, t, binding, off) ->
                 out.Add(Instr.LoadBuffer(v, t, binding, mapV off))
@@ -770,7 +782,7 @@ module Lower =
                                     let weight = fresh ()
                                     out.Add(Instr.Extract(weight, Scalar F32, weights, index))
                                     let splat = fresh ()
-                                    out.Add(Instr.Compose(splat, t, List.replicate rows weight))
+                                    out.Add(Instr.Compose(splat, t, List.init rows (fun _ -> weight)))
                                     let product = fresh ()
                                     out.Add(Instr.Bin(product, t, BinOp.Mul, column, splat))
                                     if index = 0 then
@@ -811,9 +823,15 @@ module Interp =
         Shared:     byte []
     }
 
-    let private asI32 = function VI32 v -> v | v -> failwithf "expected i32, got %A" v
-    let private asU32 = function VU32 v -> v | VI32 v -> uint32 v | v -> failwithf "expected u32, got %A" v
-    let private asBool = function VBool b -> b | v -> failwithf "expected bool, got %A" v
+    let private valStr = function
+        | VI32 v -> sprintf "VI32 %d" v
+        | VU32 v -> sprintf "VU32 %u" v
+        | VF32 v -> "VF32 " + Gpu.RbtCompat.formatFloat32 v
+        | VBool b -> if b then "VBool true" else "VBool false"
+
+    let private asI32 = function VI32 v -> v | v -> failwithf "expected i32, got %s" (valStr v)
+    let private asU32 = function VU32 v -> v | VI32 v -> uint32 v | v -> failwithf "expected u32, got %s" (valStr v)
+    let private asBool = function VBool b -> b | v -> failwithf "expected bool, got %s" (valStr v)
 
     let private constVal =
         function
@@ -846,7 +864,7 @@ module Interp =
         | BinOp.Ge  -> VBool (a >= b)
         | BinOp.Min -> VI32 (min a b)
         | BinOp.Max -> VI32 (max a b)
-        | _         -> failwithf "binOpI32: %A unsupported" op
+        | _         -> failwithf "binOpI32: %s unsupported" (Print.binOp op)
 
     let private binOpF32 op (a: float32) (b: float32) : Value =
         match op with
@@ -860,11 +878,11 @@ module Interp =
         | BinOp.Le  -> VBool (a <= b)
         | BinOp.Gt  -> VBool (a > b)
         | BinOp.Ge  -> VBool (a >= b)
-        | BinOp.Min -> VF32 (System.Single.MinNumber(a, b))
-        | BinOp.Max -> VF32 (System.Single.MaxNumber(a, b))
-        | _         -> failwithf "binOpF32: %A unsupported" op
+        | BinOp.Min -> VF32 (Gpu.RbtCompat.singleMinNumber a b)
+        | BinOp.Max -> VF32 (Gpu.RbtCompat.singleMaxNumber a b)
+        | _         -> failwithf "binOpF32: %s unsupported" (Print.binOp op)
 
-    let private asF32 = function VF32 v -> v | VI32 v -> float32 v | v -> failwithf "expected f32, got %A" v
+    let private asF32 = function VF32 v -> v | VI32 v -> float32 v | v -> failwithf "expected f32, got %s" (valStr v)
 
     let private binOpU32 op (a: uint32) (b: uint32) : Value =
         match op with
@@ -889,7 +907,7 @@ module Interp =
         | BinOp.Ge  -> VBool (a >= b)
         | BinOp.Min -> VU32 (min a b)
         | BinOp.Max -> VU32 (max a b)
-        | _         -> failwithf "binOpU32: %A unsupported" op
+        | _         -> failwithf "binOpU32: %s unsupported" (Print.binOp op)
 
     let private bin (ty: Ty) (op: BinOp) (a: Value) (b: Value) : Value =
         match ty with
@@ -909,8 +927,8 @@ module Interp =
                 | BinOp.Xor -> VBool (x <> y)
                 | BinOp.Eq  -> VBool (x = y)
                 | BinOp.Ne  -> VBool (x <> y)
-                | _ -> failwithf "binOpBool: %A unsupported" op
-        | _ -> failwithf "bin: ty %A unsupported" ty
+                | _ -> failwithf "binOpBool: %s unsupported" (Print.binOp op)
+        | _ -> failwithf "bin: ty %s unsupported" (Print.ty ty)
 
     let private builtinVal (env: Env) (b: Builtin) : Value =
         let (lx, ly, lz) = env.LocalSize
@@ -926,23 +944,21 @@ module Interp =
         | Builtin.GlobalInvocationIdX -> VI32 (int32 (wx * lx + ix))
         | Builtin.GlobalInvocationIdY -> VI32 (int32 (wy * ly + iy))
         | Builtin.GlobalInvocationIdZ -> VI32 (int32 (wz * lz + iz))
-        | other -> failwithf "interp: builtin %A not supported in compute interpreter" other
+        | other -> failwithf "interp: builtin %s not supported in compute interpreter" (Print.builtin other)
 
     let private readScalar (ty: Ty) (buf: byte []) (off: int) : Value =
         match ty with
-        | Scalar I32 -> VI32 (System.BitConverter.ToInt32(buf, off))
-        | Scalar U32 -> VU32 (System.BitConverter.ToUInt32(buf, off))
-        | Scalar F32 -> VF32 (System.BitConverter.ToSingle(buf, off))
-        | _ -> failwithf "readScalar: ty %A unsupported" ty
+        | Scalar I32 -> VI32 (Gpu.RbtCompat.readI32LE buf off)
+        | Scalar U32 -> VU32 (Gpu.RbtCompat.readU32LE buf off)
+        | Scalar F32 -> VF32 (Gpu.RbtCompat.readF32LE buf off)
+        | _ -> failwithf "readScalar: ty %s unsupported" (Print.ty ty)
 
     let private writeScalar (buf: byte []) (off: int) (v: Value) =
-        let bs =
-            match v with
-            | VI32 i -> System.BitConverter.GetBytes(i)
-            | VU32 u -> System.BitConverter.GetBytes(u)
-            | VF32 f -> System.BitConverter.GetBytes(f)
-            | VBool b -> System.BitConverter.GetBytes(if b then 1 else 0)
-        System.Buffer.BlockCopy(bs, 0, buf, off, bs.Length)
+        match v with
+        | VI32 i -> Gpu.RbtCompat.writeI32LE buf off i
+        | VU32 u -> Gpu.RbtCompat.writeU32LE buf off u
+        | VF32 f -> Gpu.RbtCompat.writeF32LE buf off f
+        | VBool b -> Gpu.RbtCompat.writeI32LE buf off (if b then 1 else 0)
 
     let private atomic (t: Ty) (op: AtomicOp) (buf: byte []) (off: int) (x: Value) : Value =
         let old = readScalar t buf off
@@ -958,7 +974,7 @@ module Interp =
                 VU32 (match op with
                       | AAdd -> a + b | AMin -> min a b | AMax -> max a b | AAnd -> a &&& b
                       | AOr -> a ||| b | AXor -> a ^^^ b | AXchg -> b)
-            | _ -> failwithf "interp: atomic on %A unsupported" t
+            | _ -> failwithf "interp: atomic on %s unsupported" (Print.ty t)
         writeScalar buf off nv
         old
 
@@ -997,7 +1013,7 @@ module Interp =
                 failwith "interp: MatrixTimesVector is not supported by the scalar-only interpreter"
             | Instr.SampleCubeWithSampler _ ->
                 failwith "interp: SampleCubeWithSampler is not supported by the scalar-only interpreter"
-            | _ -> failwithf "interp: %A not yet supported" i
+            | _ -> failwith "interp: instruction not yet supported"
 
     let rec runCompute
             (k: Kernel)

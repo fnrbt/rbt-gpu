@@ -13,6 +13,7 @@ module Rbt.Gpu.Gles3.Gles3Context
 open System
 open System.Collections.Generic
 open Gpu.Ir
+open Gpu.RbtCompat
 open Gpu.Glsl
 open Rbt.Gpu.Device
 open Rbt.Gpu.Gles3.GlConstants
@@ -319,8 +320,8 @@ let private convertPixelsToRgba8 (w: int) (h: int) (srcFmt: uint32) (srcType: ui
     let dst = Array.zeroCreate<byte> (w * h * 4)
     let toByte (off: int) =
         if srcType = GL_FLOAT then
-            let f = BitConverter.ToSingle(src, off)
-            byte (Math.Clamp(int (f * 255.0f + 0.5f), 0, 255))
+            let f = readF32LE src off
+            byte (mathClampInt (int (f * 255.0f + 0.5f)) 0 255)
         else src.[off]
     for y in 0 .. h - 1 do
         let sy = if flipY then h - 1 - y else y
@@ -405,9 +406,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     // Constant (disabled) vertex attribute buffer: 16 slots x 16 bytes (default 0,0,0,1)
     let defaultAttribData =
         let arr = Array.zeroCreate<byte> 256
-        let one = BitConverter.GetBytes 1.0f
         for i in 0 .. 15 do
-            Buffer.BlockCopy(one, 0, arr, i * 16 + 12, 4)
+            writeF32LE arr (i * 16 + 12) 1.0f
         arr
     let mutable defaultAttribDirty = true
     let defaultAttribBuf =
@@ -517,8 +517,25 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             | true, v -> v
             | _ -> defaultVao
 
+    let filterKey = function FilterMode.Nearest -> "N" | FilterMode.Linear -> "L"
+    let addrKey = function AddressMode.ClampToEdge -> "C" | AddressMode.Repeat -> "R" | AddressMode.MirrorRepeat -> "M"
+    let vfmtKey = function
+        | VertexFormat.Float32 -> "f1" | VertexFormat.Float32x2 -> "f2" | VertexFormat.Float32x3 -> "f3" | VertexFormat.Float32x4 -> "f4"
+        | VertexFormat.Int32 -> "i1" | VertexFormat.Int32x2 -> "i2" | VertexFormat.Int32x3 -> "i3" | VertexFormat.Int32x4 -> "i4"
+        | VertexFormat.Uint32 -> "u1" | VertexFormat.Uint32x2 -> "u2" | VertexFormat.Uint32x3 -> "u3" | VertexFormat.Uint32x4 -> "u4"
+        | VertexFormat.Unorm8x4 -> "un4"
+    let stepKey = function VertexStepMode.Vertex -> "V" | VertexStepMode.Instance -> "I"
+    let texFmtKey = function
+        | RGBA8Unorm -> "rgba8" | RGBA8UnormSrgb -> "rgba8s" | BGRA8Unorm -> "bgra8" | BGRA8UnormSrgb -> "bgra8s"
+        | R8Unorm -> "r8" | RG8Unorm -> "rg8" | RGBA16Float -> "rgba16f" | RGBA32Float -> "rgba32f"
+        | Depth16Unorm -> "d16" | Depth24Plus -> "d24" | Depth32Float -> "d32" | Depth24PlusStencil8 -> "d24s8"
+    let topoKey = function
+        | PointList -> "pt" | LineList -> "ll" | LineStrip -> "ls" | TriangleList -> "tl" | TriangleStrip -> "ts"
+    let ffKey = function FrontFace.CCW -> "ccw" | FrontFace.CW -> "cw"
+    let cullKey = function CullMode.None -> "n" | CullMode.Front -> "f" | CullMode.Back -> "b"
+
     let getOrCreateSampler (minF: FilterMode) (magF: FilterMode) (ws: AddressMode) (wt: AddressMode) (wr: AddressMode) : GpuSampler =
-        let key = sprintf "%A|%A|%A|%A|%A" minF magF ws wt wr
+        let key = sprintf "%s|%s|%s|%s|%s" (filterKey minF) (filterKey magF) (addrKey ws) (addrKey wt) (addrKey wr)
         match samplerCache.TryGetValue key with
         | true, s -> s
         | _ ->
@@ -697,8 +714,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     // State
     member _.Viewport(x: int, y: int, w: int, h: int) = vpX <- x; vpY <- y; vpW <- max 0 w; vpH <- max 0 h
     member _.DepthRangef(zNear: float32, zFar: float32) =
-        depthNear <- Math.Clamp(zNear, 0.0f, 1.0f)
-        depthFar <- Math.Clamp(zFar, 0.0f, 1.0f)
+        depthNear <- mathFClamp zNear 0.0f 1.0f
+        depthFar <- mathFClamp zFar 0.0f 1.0f
     member _.PolygonOffset(factor: float32, units: float32) =
         polygonOffsetFactor <- factor
         polygonOffsetUnits <- units
@@ -714,7 +731,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         stencilWriteMask <- mask
     member _.Scissor(x: int, y: int, w: int, h: int) = scX <- x; scY <- y; scW <- max 0 w; scH <- max 0 h
     member _.ClearColor(r: float32, g: float32, b: float32, a: float32) = clearR <- r; clearG <- g; clearB <- b; clearA <- a
-    member _.ClearDepth(d: float32) = clearDepthVal <- Math.Clamp(d, 0.0f, 1.0f)
+    member _.ClearDepth(d: float32) = clearDepthVal <- mathFClamp d 0.0f 1.0f
     member _.ClearStencil(s: int) = clearStencilVal <- uint32 s
     member _.DepthFunc(f: uint32) = depthFunc <- f
     member _.DepthMask(flag: bool) = depthWriteEnabled <- flag
@@ -773,7 +790,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             clearR <- sr; clearG <- sg; clearB <- sb; clearA <- sa
         | b when b = GL_DEPTH ->
             let sd = clearDepthVal
-            clearDepthVal <- Math.Clamp(values.[0], 0.0f, 1.0f)
+            clearDepthVal <- mathFClamp values.[0] 0.0f 1.0f
             pendingClearDepth <- true
             ensureClearExecuted ()
             clearDepthVal <- sd
@@ -840,7 +857,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear_ds"
                     ColorAttachments = [| { View = cView; LoadOp = LoadOp.Load; StoreOp = StoreOp.Store; ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA } } |]
-                    DepthStencilAttachment = Some { View = dv; DepthLoadOp = LoadOp.Clear; DepthStoreOp = StoreOp.Store; DepthClearValue = Math.Clamp(depth, 0.0f, 1.0f); StencilLoadOp = LoadOp.Clear; StencilStoreOp = StoreOp.Store; StencilClearValue = uint32 stencil }
+                    DepthStencilAttachment = Some { View = dv; DepthLoadOp = LoadOp.Clear; DepthStoreOp = StoreOp.Store; DepthClearValue = mathFClamp depth 0.0f 1.0f; StencilLoadOp = LoadOp.Clear; StencilStoreOp = StoreOp.Store; StencilClearValue = uint32 stencil }
                 }
                 pass.End()
                 pendingFences.Add(device.Submit [| enc.Finish() |])
@@ -892,7 +909,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             | Some bytes when bytes.Length > 0 ->
                 device.WriteBuffer(b.Gpu.Value, 0UL, bytes)
                 let n = min bytes.Length b.Data.Length
-                Buffer.BlockCopy(bytes, 0, b.Data, 0, n)
+                Array.blit bytes 0 b.Data 0 n
             | _ -> ()
 
     member _.BufferSubData(target: uint32, offset: uint64, data: byte[]) =
@@ -903,7 +920,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             let off = int offset
             if off >= 0 && off < b.Data.Length then
                 let n = min data.Length (b.Data.Length - off)
-                Buffer.BlockCopy(data, 0, b.Data, off, n)
+                Array.blit data 0 b.Data off n
         | _ -> lastError <- GL_INVALID_OPERATION
 
     member _.BindBufferBase(target: uint32, index: uint32, bufId: uint32) =
@@ -946,17 +963,26 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     member _.VertexAttrib4f(idx: uint32, x: float32, y: float32, z: float32, w: float32) =
         if int idx < 16 then
             let off = int idx * 16
-            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            writeF32LE defaultAttribData off x
+            writeF32LE defaultAttribData (off + 4) y
+            writeF32LE defaultAttribData (off + 8) z
+            writeF32LE defaultAttribData (off + 12) w
             defaultAttribDirty <- true
     member _.VertexAttribI4i(idx: uint32, x: int, y: int, z: int, w: int) =
         if int idx < 16 then
             let off = int idx * 16
-            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            writeI32LE defaultAttribData off x
+            writeI32LE defaultAttribData (off + 4) y
+            writeI32LE defaultAttribData (off + 8) z
+            writeI32LE defaultAttribData (off + 12) w
             defaultAttribDirty <- true
     member _.VertexAttribI4ui(idx: uint32, x: uint32, y: uint32, z: uint32, w: uint32) =
         if int idx < 16 then
             let off = int idx * 16
-            Buffer.BlockCopy([| x; y; z; w |], 0, defaultAttribData, off, 16)
+            writeU32LE defaultAttribData off x
+            writeU32LE defaultAttribData (off + 4) y
+            writeU32LE defaultAttribData (off + 8) z
+            writeU32LE defaultAttribData (off + 12) w
             defaultAttribDirty <- true
 
     // Textures & Samplers
@@ -1233,10 +1259,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 let f = device.Submit [| enc.Finish() |]
                 device.WaitFence(f, UInt64.MaxValue) |> ignore
             else
-                let cMinX = Math.Clamp(sMinX, 0, int srcRtW - 1)
-                let cMinY = Math.Clamp(sMinY, 0, int srcRtH - 1)
-                let cMaxX = Math.Clamp(sMaxX, cMinX + 1, int srcRtW)
-                let cMaxY = Math.Clamp(sMaxY, cMinY + 1, int srcRtH)
+                let cMinX = mathClampInt sMinX 0 (int srcRtW - 1)
+                let cMinY = mathClampInt sMinY 0 (int srcRtH - 1)
+                let cMaxX = mathClampInt sMaxX (cMinX + 1) (int srcRtW)
+                let cMaxY = mathClampInt sMaxY (cMinY + 1) (int srcRtH)
                 let cw, ch = cMaxX - cMinX, cMaxY - cMinY
                 let srcBytes = Array.zeroCreate<byte> (cw * ch * 4)
                 let rb = device.CreateBuffer { Size = uint64 srcBytes.Length; Usage = BufferUsage.CopyDst; Label = "gl_blit_src" }
@@ -1251,22 +1277,22 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 let linear = filter = GL_LINEAR
                 let sampleChan (sx: float32) (sy: float32) (c: int) =
                     if linear then
-                        let x0 = Math.Clamp(int (MathF.Floor sx), 0, cw - 1)
-                        let y0 = Math.Clamp(int (MathF.Floor sy), 0, ch - 1)
+                        let x0 = mathClampInt (int (mathFFloor sx)) 0 (cw - 1)
+                        let y0 = mathClampInt (int (mathFFloor sy)) 0 (ch - 1)
                         let x1 = min (cw - 1) (x0 + 1)
                         let y1 = min (ch - 1) (y0 + 1)
-                        let fx = Math.Clamp(sx - float32 x0, 0.0f, 1.0f)
-                        let fy = Math.Clamp(sy - float32 y0, 0.0f, 1.0f)
+                        let fx = mathFClamp (sx - float32 x0) 0.0f 1.0f
+                        let fy = mathFClamp (sy - float32 y0) 0.0f 1.0f
                         let p00 = float32 srcBytes.[(y0 * cw + x0) * 4 + c]
                         let p10 = float32 srcBytes.[(y0 * cw + x1) * 4 + c]
                         let p01 = float32 srcBytes.[(y1 * cw + x0) * 4 + c]
                         let p11 = float32 srcBytes.[(y1 * cw + x1) * 4 + c]
                         let top = p00 + (p10 - p00) * fx
                         let bot = p01 + (p11 - p01) * fx
-                        byte (Math.Clamp(int (top + (bot - top) * fy + 0.5f), 0, 255))
+                        byte (mathClampInt (int (top + (bot - top) * fy + 0.5f)) 0 255)
                     else
-                        let ix = Math.Clamp(int (MathF.Floor(sx + 0.5f)), 0, cw - 1)
-                        let iy = Math.Clamp(int (MathF.Floor(sy + 0.5f)), 0, ch - 1)
+                        let ix = mathClampInt (int (floor (sx + 0.5f))) 0 (cw - 1)
+                        let iy = mathClampInt (int (floor (sy + 0.5f))) 0 (ch - 1)
                         srcBytes.[(iy * cw + ix) * 4 + c]
 
                 for dy in 0 .. dh - 1 do
@@ -1283,8 +1309,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         dstBytes.[o + 2] <- sampleChan sx sy 2
                         dstBytes.[o + 3] <- sampleChan sx sy 3
 
-                let dxClamped = Math.Clamp(dMinX, 0, int dstRtW - 1)
-                let dyClamped = Math.Clamp(dMinY, 0, int dstRtH - 1)
+                let dxClamped = mathClampInt dMinX 0 (int dstRtW - 1)
+                let dyClamped = mathClampInt dMinY 0 (int dstRtH - 1)
                 let copyW = min dw (int dstRtW - dxClamped)
                 let copyH = min dh (int dstRtH - dyClamped)
                 if copyW > 0 && copyH > 0 then
@@ -1533,9 +1559,11 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     member _.GetUniformBlockIndex(progId: uint32, name: string) =
         match programs.TryGetValue progId with
         | true, p ->
-            match p.UniformBlocks |> Seq.tryFindIndex (fun b -> b.Name = name) with
-            | Some i -> uint32 i
-            | Option.None -> GL_INVALID_INDEX
+            let mutable found = GL_INVALID_INDEX
+            for i = 0 to p.UniformBlocks.Count - 1 do
+                if found = GL_INVALID_INDEX && p.UniformBlocks.[i].Name = name then
+                    found <- uint32 i
+            found
         | _ -> GL_INVALID_INDEX
     member _.UniformBlockBinding(progId: uint32, blockIdx: uint32, slot: uint32) =
         match programs.TryGetValue progId with
@@ -1554,25 +1582,25 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 let dst = if t.IsFragment then p.FsUboData else p.VsUboData
                 let n = min data.Length (min t.ByteSize (dst.Length - t.ByteOffset))
                 if n > 0 && t.ByteOffset >= 0 then
-                    Buffer.BlockCopy(data, 0, dst, t.ByteOffset, n)
+                    Array.blit data 0 dst t.ByteOffset n
         | _ -> ()
 
-    member this.Uniform1f(loc: int, x: float32) = this.WriteUniformBytes(loc, BitConverter.GetBytes x)
+    member this.Uniform1f(loc: int, x: float32) = this.WriteUniformBytes(loc, getBytesF32 x)
     member this.Uniform2f(loc: int, x: float32, y: float32) =
         let bs = Array.zeroCreate<byte> 8
-        Buffer.BlockCopy([| x; y |], 0, bs, 0, 8)
+        writeF32LE bs 0 x; writeF32LE bs 4 y
         this.WriteUniformBytes(loc, bs)
     member this.Uniform3f(loc: int, x: float32, y: float32, z: float32) =
         let bs = Array.zeroCreate<byte> 12
-        Buffer.BlockCopy([| x; y; z |], 0, bs, 0, 12)
+        writeF32LE bs 0 x; writeF32LE bs 4 y; writeF32LE bs 8 z
         this.WriteUniformBytes(loc, bs)
     member this.Uniform4f(loc: int, x: float32, y: float32, z: float32, w: float32) =
         let bs = Array.zeroCreate<byte> 16
-        Buffer.BlockCopy([| x; y; z; w |], 0, bs, 0, 16)
+        writeF32LE bs 0 x; writeF32LE bs 4 y; writeF32LE bs 8 z; writeF32LE bs 12 w
         this.WriteUniformBytes(loc, bs)
     member this.Uniform1fv(loc: int, values: float32[]) =
         let bs = Array.zeroCreate<byte> (values.Length * 4)
-        Buffer.BlockCopy(values, 0, bs, 0, bs.Length)
+        copySinglesToBytes values bs 0
         this.WriteUniformBytes(loc, bs)
     member this.Uniform2fv(loc: int, values: float32[]) = this.Uniform1fv(loc, values)
     member this.Uniform3fv(loc: int, values: float32[]) = this.Uniform1fv(loc, values)
@@ -1584,7 +1612,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             if u.IsSampler then
                 for b in u.SamplerBindings do p.SamplerUnits.[b] <- x
             else
-                this.WriteUniformBytes(loc, BitConverter.GetBytes x)
+                this.WriteUniformBytes(loc, getBytesI32 x)
         | _ -> ()
     member this.Uniform1iv(loc: int, values: int[]) =
         if values.Length = 0 then () else
@@ -1595,18 +1623,18 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 for b in u.SamplerBindings do p.SamplerUnits.[b] <- values.[0]
             else
                 let bs = Array.zeroCreate<byte> (values.Length * 4)
-                Buffer.BlockCopy(values, 0, bs, 0, bs.Length)
+                copyIntsToBytes values bs 0
                 this.WriteUniformBytes(loc, bs)
         | _ -> ()
     member this.Uniform2iv(loc: int, values: int[]) =
         let bs = Array.zeroCreate<byte> (values.Length * 4)
-        Buffer.BlockCopy(values, 0, bs, 0, bs.Length)
+        copyIntsToBytes values bs 0
         this.WriteUniformBytes(loc, bs)
     member this.Uniform3iv(loc: int, values: int[]) = this.Uniform2iv(loc, values)
     member this.Uniform4iv(loc: int, values: int[]) = this.Uniform2iv(loc, values)
     member this.Uniform1uiv(loc: int, values: uint32[]) =
         let bs = Array.zeroCreate<byte> (values.Length * 4)
-        Buffer.BlockCopy(values, 0, bs, 0, bs.Length)
+        copyUIntsToBytes values bs 0
         this.WriteUniformBytes(loc, bs)
     member this.Uniform2uiv(loc: int, values: uint32[]) = this.Uniform1uiv(loc, values)
     member this.Uniform3uiv(loc: int, values: uint32[]) = this.Uniform1uiv(loc, values)
@@ -1621,7 +1649,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 for c in 0 .. 3 do
                     for r in 0 .. 3 do
                         let v = if transpose then values.[baseF + r * 4 + c] else values.[baseF + c * 4 + r]
-                        Buffer.BlockCopy(BitConverter.GetBytes v, 0, bs, baseB + (c * 4 + r) * 4, 4)
+                        writeF32LE bs (baseB + (c * 4 + r) * 4) v
             this.WriteUniformBytes(loc, bs)
     member this.UniformMatrix3fv(loc: int, transpose: bool, values: float32[]) =
         let count = values.Length / 9
@@ -1633,7 +1661,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 for c in 0 .. 2 do
                     for r in 0 .. 2 do
                         let v = if transpose then values.[baseF + r * 3 + c] else values.[baseF + c * 3 + r]
-                        Buffer.BlockCopy(BitConverter.GetBytes v, 0, bs, baseB + c * 16 + r * 4, 4)
+                        writeF32LE bs (baseB + c * 16 + r * 4) v
             this.WriteUniformBytes(loc, bs)
     member this.UniformMatrix2fv(loc: int, transpose: bool, values: float32[]) =
         let count = values.Length / 4
@@ -1645,7 +1673,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 for c in 0 .. 1 do
                     for r in 0 .. 1 do
                         let v = if transpose then values.[baseF + r * 2 + c] else values.[baseF + c * 2 + r]
-                        Buffer.BlockCopy(BitConverter.GetBytes v, 0, bs, baseB + c * 16 + r * 4, 4)
+                        writeF32LE bs (baseB + c * 16 + r * 4) v
             this.WriteUniformBytes(loc, bs)
 
     // Draws
@@ -1697,7 +1725,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                             Attributes = [| { Format = vFmt; Offset = a.Offset; ShaderLocation = uint32 inp.Location } |]
                         }
                         vbBinds.Add(slot, gBuf, 0UL)
-                        layoutKey.Append(sprintf "%d:%A:%d:%A|" inp.Location vFmt stride step) |> ignore
+                        layoutKey.Append(sprintf "%d:%s:%d:%s|" inp.Location (vfmtKey vFmt) stride (stepKey step)) |> ignore
                     | Option.None ->
                         let slot = uint32 vbLayouts.Count
                         let vFmt = mapIrTyToVertexFormat inp.IrTy
@@ -1706,7 +1734,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                             Attributes = [| { Format = vFmt; Offset = 0UL; ShaderLocation = uint32 inp.Location } |]
                         }
                         vbBinds.Add(slot, defaultAttribBuf, uint64 (inp.Location * 16))
-                        layoutKey.Append(sprintf "%d:Const:%A|" inp.Location vFmt) |> ignore
+                        layoutKey.Append(sprintf "%d:Const:%s|" inp.Location (vfmtKey vFmt)) |> ignore
 
             // Build triangle fan index buffer if needed (Vulkan lacks native TriangleFan on all paths/topologies)
             let isFan = (mode = GL_TRIANGLE_FAN)
@@ -1734,10 +1762,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                                     if p >= 0 && p < src.Length then uint32 src.[p] else 0u
                                 elif indexType = GL_UNSIGNED_SHORT then
                                     let p = off + k * 2
-                                    if p >= 0 && p + 1 < src.Length then uint32 (BitConverter.ToUInt16(src, p)) else 0u
+                                    if p >= 0 && p + 1 < src.Length then uint32 (readU16LE src p) else 0u
                                 else
                                     let p = off + k * 4
-                                    if p >= 0 && p + 3 < src.Length then BitConverter.ToUInt32(src, p) else 0u
+                                    if p >= 0 && p + 3 < src.Length then readU32LE src p else 0u
                             let i0 = readIdx 0
                             for k in 0 .. count - 3 do
                                 triIdx.[k * 3] <- i0
@@ -1758,7 +1786,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 else
                     flushFences ()
                 let bs = Array.zeroCreate<byte> (int needBytes)
-                Buffer.BlockCopy(triIdx, 0, bs, 0, bs.Length)
+                copyUIntsToBytes triIdx bs 0
                 device.WriteBuffer(fanIndexBuf.Value, 0UL, bs)
             | Option.None -> ()
 
@@ -1772,11 +1800,15 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 if not cullEnabled then CullMode.None
                 elif cullFace = GL_FRONT then CullMode.Front
                 else CullMode.Back
-            let fmtKey = colorTargets |> Array.map (fun (_, _, f, _, _) -> string f) |> String.concat ","
+            let fmtKey = colorTargets |> Array.map (fun (_, _, f, _, _) -> texFmtKey f) |> String.concat ","
+#if RBT
+            let useStencilPipe = false
+#else
             let useStencilPipe = stencilTestEnabled && hasDepth && depthFmt = Depth24PlusStencil8 && (box device :? IStencilDevice)
+#endif
             let pipeKey =
-                sprintf "%s|%s|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d|%b|%d|%d|%d|%d|%d|%d"
-                    (layoutKey.ToString()) fmtKey hasDepth depthFmt topo ff cull
+                sprintf "%s|%s|%b|%s|%s|%s|%s|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d|%b|%d|%d|%d|%d|%d|%d"
+                    (layoutKey.ToString()) fmtKey hasDepth (texFmtKey depthFmt) (topoKey topo) (ffKey ff) (cullKey cull)
                     depthTestEnabled depthWriteEnabled depthFunc blendEnabled
                     blendSrcRgb blendDstRgb blendSrcAlpha blendDstAlpha blendEqRgb blendEqAlpha (int colorMask)
                     useStencilPipe stencilFunc stencilReadMask stencilWriteMask stencilFailOp stencilDepthFailOp stencilDepthPassOp
@@ -1811,6 +1843,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         DepthStencil = ds
                     }
                     let created =
+#if !RBT
                         if useStencilPipe then
                             let face : StencilFaceState = {
                                 Compare = mapCompare stencilFunc
@@ -1822,6 +1855,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                             }
                             (box device :?> IStencilDevice).CreateStencilRenderPipeline(rpDesc, { Front = face; Back = face })
                         else
+#endif
                             device.CreateRenderPipeline rpDesc
                     match created with
                     | Ok rp -> p.PipeCache.[pipeKey] <- rp; Some rp
@@ -1903,19 +1937,21 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
 
             pass.SetViewport(float32 vpX, float32 vpY, float32 vpW, float32 vpH, depthNear, depthFar)
             if scissorEnabled then
-                let sx = Math.Clamp(scX, 0, int rtW)
-                let sy = Math.Clamp(scY, 0, int rtH)
-                let sw = Math.Clamp(scW, 0, int rtW - sx)
-                let sh = Math.Clamp(scH, 0, int rtH - sy)
+                let sx = mathClampInt scX 0 (int rtW)
+                let sy = mathClampInt scY 0 (int rtH)
+                let sw = mathClampInt scW 0 (int rtW - sx)
+                let sh = mathClampInt scH 0 (int rtH - sy)
                 pass.SetScissorRect(uint32 sx, uint32 sy, uint32 sw, uint32 sh)
             else
                 pass.SetScissorRect(0u, 0u, rtW, rtH)
             pass.SetBlendConstant blendConst
+#if !RBT
             match box pass with
             | :? IDepthBiasRenderPass as dbp ->
                 if polygonOffsetFillEnabled then dbp.SetDepthBias(polygonOffsetUnits, polygonOffsetFactor)
                 else dbp.SetDepthBias(0.0f, 0.0f)
             | _ -> ()
+#endif
             if stencilTestEnabled then
                 pass.SetStencilReference(uint32 (stencilRef &&& 0xFF))
             pass.SetPipeline pipe
@@ -1962,8 +1998,8 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         if w <= 0 || h <= 0 then () else
         match getTargetAttachments boundReadFbo with
         | Some (tex, _, _, rtW, rtH), _ ->
-            let rx = Math.Clamp(x, 0, int rtW - 1)
-            let ry = Math.Clamp(y, 0, int rtH - 1)
+            let rx = mathClampInt x 0 (int rtW - 1)
+            let ry = mathClampInt y 0 (int rtH - 1)
             let rw = min w (int rtW - rx)
             let rh = min h (int rtH - ry)
             let bytes = uint64 (rw * rh * 4)
@@ -1975,7 +2011,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             let tmp = Array.zeroCreate<byte> (int bytes)
             device.ReadBuffer(rb, 0UL, tmp)
             device.DestroyBuffer rb
-            Buffer.BlockCopy(tmp, 0, dst, 0, min tmp.Length dst.Length)
+            Array.blit tmp 0 dst 0 (min tmp.Length dst.Length)
         | _ -> ()
 
     /// Copy the default backbuffer into a top-down RGBA8 buffer (row 0 = top)
@@ -1995,7 +2031,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         device.DestroyBuffer rb
         if dst.Length >= total then
             for y in 0 .. backH - 1 do
-                Buffer.BlockCopy(raw, (backH - 1 - y) * rowBytes, dst, y * rowBytes, rowBytes)
+                Array.blit raw ((backH - 1 - y) * rowBytes) dst (y * rowBytes) rowBytes
 
     interface IDisposable with
         member _.Dispose() =

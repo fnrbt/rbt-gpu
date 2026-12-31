@@ -20,7 +20,7 @@ module Gpu.Intel.Gen12Emu
 
 open System
 open System.Collections.Generic
-open System.Numerics
+open Gpu.Intel.Compat
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
 
@@ -203,14 +203,14 @@ let private OP_DP4A = Ops.idx "dp4a"
 let private OP_BFN = Ops.idx "bfn"
 
 let private flushDenorm32 (x: float32) =
-    let b = BitConverter.SingleToInt32Bits x
-    if b &&& 0x7F800000 = 0 && b &&& 0x007FFFFF <> 0 then BitConverter.Int32BitsToSingle(b &&& 0x80000000)
+    let b = singleToInt32Bits x
+    if b &&& 0x7F800000 = 0 && b &&& 0x007FFFFF <> 0 then int32BitsToSingle (b &&& 0x80000000)
     else x
 
 let private vfToFloat (b: int) : float32 =
     let e = (b >>> 4) &&& 7
     let m = b &&& 0xF
-    let mag = if e = 0 && m = 0 then 0.0f else (1.0f + float32 m / 16.0f) * MathF.Pow(2.0f, float32 (e - 3))
+    let mag = if e = 0 && m = 0 then 0.0f else (1.0f + float32 m / 16.0f) * mathFPow 2.0f (float32 (e - 3))
     if b &&& 0x80 <> 0 then -mag else mag
 
 let private signExtend (bits: int) (v: uint64) : int64 =
@@ -223,12 +223,12 @@ let private floatToInt (t: int) (f: float) : uint64 =
     else
         let f = Math.Truncate f
         match t with
-        | Ty.UB -> uint64 (Math.Clamp(f, 0.0, 255.0))
-        | Ty.B -> uint64 (int64 (Math.Clamp(f, -128.0, 127.0)))
-        | Ty.UW -> uint64 (Math.Clamp(f, 0.0, 65535.0))
-        | Ty.W -> uint64 (int64 (Math.Clamp(f, -32768.0, 32767.0)))
-        | Ty.UD -> uint64 (Math.Clamp(f, 0.0, 4294967295.0))
-        | Ty.D -> uint64 (int64 (Math.Clamp(f, -2147483648.0, 2147483647.0)))
+        | Ty.UB -> uint64 (clampFloat f 0.0 255.0)
+        | Ty.B -> uint64 (int64 (clampFloat f -128.0 127.0))
+        | Ty.UW -> uint64 (clampFloat f 0.0 65535.0)
+        | Ty.W -> uint64 (int64 (clampFloat f -32768.0 32767.0))
+        | Ty.UD -> uint64 (clampFloat f 0.0 4294967295.0)
+        | Ty.D -> uint64 (int64 (clampFloat f -2147483648.0 2147483647.0))
         | Ty.UQ -> if f <= 0.0 then 0UL elif f >= 18446744073709551615.0 then UInt64.MaxValue else uint64 f
         | Ty.Q -> if f <= -9223372036854775808.0 then uint64 Int64.MinValue elif f >= 9223372036854775807.0 then uint64 Int64.MaxValue else uint64 (int64 f)
         | _ -> 0UL
@@ -295,17 +295,20 @@ type private CachedInst = { Inst: Inst; Size: int }
 /// Instruction cache keyed by GPU VA. Cleared by invalidateICache and when
 /// InstructionBase changes.
 let private icache = Dictionary<uint64, CachedInst>()
-let mutable private icacheBase = UInt64.MaxValue
+let mutable private icacheValid = false
+let mutable private icacheBase = 0UL
 
 /// Drop decoded instructions (PIPE_CONTROL instruction-cache invalidate,
 /// STATE_BASE_ADDRESS InstructionBase change).
 let invalidateICache () = icache.Clear()
 
+#if !RBT
 /// Debug hook called before each executed instruction (thread, ip, inst).
 let mutable traceHook : Action<int, uint64, Inst> = null
 
 /// Debug hook to read a thread's GRF after each instruction (thread, grf).
 let mutable grfHook : Action<int, byte[]> = null
+#endif
 
 /// Scoreboarded registers: GRF r0..r127, then acc0..acc9 as 128..137.
 [<Literal>]
@@ -345,7 +348,11 @@ type private Thread(index: int, init: EuThreadInit, startIp: uint64) =
     /// ARF storage: 16 files x 128 bytes, indexed by (nr >> 4)*128 + (nr & 15)*32 + subnr.
     member val Arf : byte[] = Array.zeroCreate (16 * 128)
     /// Wide integer accumulator lanes (dword lanes of acc0..acc3).
+#if RBT
+    member val AccWide : WideInt[] = Array.zeroCreate 32
+#else
     member val AccWide : Int128[] = Array.zeroCreate 32
+#endif
     member val Dispatch = init.ChannelMask
     /// Per-channel control-flow state: active, or waiting for IP == Wait.
     member val Active : bool[] = Array.init 32 (fun c -> (init.ChannelMask >>> c) &&& 1u <> 0u)
@@ -357,12 +364,12 @@ type private Thread(index: int, init: EuThreadInit, startIp: uint64) =
     member t.InitArf (pixelMask: uint32) =
         // sr0.0: EU/thread ids (thread index in the low bits), sr0.2: dispatch
         // mask, sr0.3: vector mask
-        BitConverter.TryWriteBytes(Span<byte>(t.Arf, 7 * 128, 4), uint32 index) |> ignore
-        BitConverter.TryWriteBytes(Span<byte>(t.Arf, 7 * 128 + 8, 4), pixelMask) |> ignore
-        BitConverter.TryWriteBytes(Span<byte>(t.Arf, 7 * 128 + 12, 4), init.ChannelMask) |> ignore
+        writeU32LE t.Arf (7 * 128) (uint32 index)
+        writeU32LE t.Arf (7 * 128 + 8) pixelMask
+        writeU32LE t.Arf (7 * 128 + 12) init.ChannelMask
 
 type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictionary<uint64, CachedInst>,
-                   decodeLegacy: Func<uint64, uint64, Inst>) =
+                   decodeLegacy: (uint64 -> uint64 -> Inst) option) =
     let slm : byte[] = Array.zeroCreate (max 0 st.SharedLocalMemorySize)
     let mutable barrierArrived = 0
     let mutable barrierGen = 0
@@ -386,7 +393,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     member g.Read32 (va: uint64) : uint32 =
         let b = Array.zeroCreate 4
         g.MemRead va b 0 4
-        BitConverter.ToUInt32(b, 0)
+        readU32LE b 0
 
     // --- instruction fetch -------------------------------------------------
 
@@ -396,24 +403,25 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         | _ ->
             let b = Array.zeroCreate 16
             if not (mem.Read(ip, b, 0, 8)) then g.Fault ip false 8 "instruction fetch fault"
-            let w0 = BitConverter.ToUInt64(b, 0)
+            let w0 = readU64LE b 0
             let (a, c, size) =
                 if isCompact w0 then
-                    if not (isNull decodeLegacy) then (w0, 0UL, 8)
+                    if decodeLegacy.IsSome then (w0, 0UL, 8)
                     else
                         let (a, c) = uncompactInst gfx12 w0
                         (a, c, 8)
                 else
                     if not (mem.Read(ip + 8UL, b, 8, 8)) then g.Fault (ip + 8UL) false 8 "instruction fetch fault"
-                    (w0, BitConverter.ToUInt64(b, 8), 16)
+                    (w0, readU64LE b 8, 16)
             let inst =
-                if isNull decodeLegacy then
+                match decodeLegacy with
+                | None ->
                     let errs = List<string>()
                     let i = decodeInst gfx12 a c errs
                     if errs.Count > 0 then unsupported ("undecodable instruction: " + errs.[0])
                     i
-                else
-                    try decodeLegacy.Invoke(a, c)
+                | Some dec ->
+                    try dec a c
                     with :? NotSupportedException as e -> unsupported e.Message
             let ci = { Inst = inst; Size = size }
             cache.[ip] <- ci
@@ -428,7 +436,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         else struct (cur.Arf, (nr >>> 4) * 128 + (nr &&& 15) * 32)
 
     member _.A0Word (sub: int) : int =
-        int (BitConverter.ToUInt16(cur.Arf, 1 * 128 + 2 * sub))
+        int (readU16LE cur.Arf (1 * 128 + 2 * sub))
 
     member g.SrcLoc (o: Operand) (i: int) (oneDim: bool) : struct (byte[] * int) =
         let size = Ty.sizeBytes o.Type
@@ -457,17 +465,17 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         if off < 0 || off + size > arr.Length then unsupported "register access out of range"
         match size with
         | 1 -> uint64 arr.[off]
-        | 2 -> uint64 (BitConverter.ToUInt16(arr, off))
-        | 4 -> uint64 (BitConverter.ToUInt32(arr, off))
-        | _ -> BitConverter.ToUInt64(arr, off)
+        | 2 -> uint64 (readU16LE arr off)
+        | 4 -> uint64 (readU32LE arr off)
+        | _ -> readU64LE arr off
 
     static member RawWrite (arr: byte[]) (off: int) (size: int) (v: uint64) =
         if off < 0 || off + size > arr.Length then unsupported "register access out of range"
         match size with
         | 1 -> arr.[off] <- byte v
-        | 2 -> BitConverter.TryWriteBytes(Span<byte>(arr, off, 2), uint16 v) |> ignore
-        | 4 -> BitConverter.TryWriteBytes(Span<byte>(arr, off, 4), uint32 v) |> ignore
-        | _ -> BitConverter.TryWriteBytes(Span<byte>(arr, off, 8), v) |> ignore
+        | 2 -> writeU16LE arr off (uint16 v)
+        | 4 -> writeU32LE arr off (uint32 v)
+        | _ -> writeU64LE arr off v
 
     /// Raw bits of source element i (type o.Type), before modifiers.
     member g.SrcRaw (o: Operand) (i: int) (oneDim: bool) : uint64 =
@@ -475,7 +483,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             match o.Type with
             | Ty.V -> uint64 (signExtend 4 ((o.Imm >>> (4 * (i % 8))) &&& 0xFUL))
             | Ty.UV -> (o.Imm >>> (4 * (i % 8))) &&& 0xFUL
-            | Ty.VF -> uint64 (uint32 (BitConverter.SingleToInt32Bits(vfToFloat (int ((o.Imm >>> (8 * (i % 4))) &&& 0xFFUL)))))
+            | Ty.VF -> uint64 (uint32 (singleToInt32Bits (vfToFloat (int ((o.Imm >>> (8 * (i % 4))) &&& 0xFFUL)))))
             | t ->
                 let bits = Ty.sizeBits t
                 if bits >= 64 then o.Imm else o.Imm &&& ((1UL <<< bits) - 1UL)
@@ -490,7 +498,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             uint64 m
         elif o.File = File.Arf && (o.Nr &&& 0xF0) = Arf.Timestamp then
             let struct (arr, off) = g.SrcLoc o i oneDim
-            BitConverter.TryWriteBytes(Span<byte>(arr, (Arf.Timestamp >>> 4) * 128, 8), uint64 cur.Instrs) |> ignore
+            writeU64LE arr ((Arf.Timestamp >>> 4) * 128) (uint64 cur.Instrs)
             Group.RawRead arr off (Ty.sizeBytes o.Type)
         else
             let struct (arr, off) = g.SrcLoc o i oneDim
@@ -499,7 +507,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     member val MaskBits = 0u with get, set
     member g.CurrentMaskBits () = g.MaskBits
 
-    member _.Cr0 = BitConverter.ToUInt32(cur.Arf, 8 * 128)
+    member _.Cr0 = readU32LE cur.Arf (8 * 128)
 
     /// cr0.0[0]: ALT floating-point mode for F.
     member g.AltMode = g.Cr0 &&& 1u <> 0u
@@ -518,16 +526,16 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         let v =
             match t with
             | Ty.F ->
-                let f = BitConverter.Int32BitsToSingle(int (uint32 raw))
+                let f = int32BitsToSingle (int (uint32 raw))
                 let f = if g.FloatFlush Ty.F then flushDenorm32 f else f
                 if g.AltMode then Gen12Math.altSrc f else f
-            | Ty.HF -> float32 (BitConverter.UInt16BitsToHalf(uint16 raw))
+            | Ty.HF -> halfBitsToSingle (uint16 raw)
             | Ty.DF -> float32 (BitConverter.Int64BitsToDouble(int64 raw))
             | _ ->
                 if Ty.isSInt t then float32 (signExtend (Ty.sizeBits t) raw)
                 elif t = Ty.UQ then float32 raw
                 else float32 (int64 raw)
-        let v = if o.Abs then MathF.Abs v else v
+        let v = if o.Abs then mathFAbs v else v
         if o.Negate then -v else v
 
     /// Element as a 64-bit integer (sign/zero extended per type), with
@@ -538,9 +546,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         let v =
             if Ty.isFloat t || t = Ty.VF then
                 match t with
-                | Ty.HF -> int64 (float32 (BitConverter.UInt16BitsToHalf(uint16 raw)))
+                | Ty.HF -> int64 (halfBitsToSingle (uint16 raw))
                 | Ty.DF -> int64 (BitConverter.Int64BitsToDouble(int64 raw))
-                | _ -> int64 (BitConverter.Int32BitsToSingle(int (uint32 raw)))
+                | _ -> int64 (int32BitsToSingle (int (uint32 raw)))
             elif Ty.isSInt t || t = Ty.V then signExtend (Ty.sizeBits (if t = Ty.V then Ty.W else t)) raw
             elif t = Ty.UV then int64 raw
             else int64 raw
@@ -558,13 +566,13 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
 
     /// Write a float-domain result with saturation and type conversion.
     member g.DstF (o: Operand) (i: int) (sat: bool) (v: float32) =
-        let v = if sat then (if Single.IsNaN v then 0.0f else MathF.Min(1.0f, MathF.Max(0.0f, v))) else v
+        let v = if sat then (if singleIsNaN v then 0.0f else mathFMin 1.0f (mathFMax 0.0f v)) else v
         let bits =
             match o.Type with
             | Ty.F ->
                 let v = if g.AltMode then Gen12Math.altDst v else v
-                uint64 (uint32 (BitConverter.SingleToInt32Bits(if g.FloatFlush Ty.F then flushDenorm32 v else v)))
-            | Ty.HF -> uint64 (BitConverter.HalfToUInt16Bits(Half.op_Explicit v))
+                uint64 (uint32 (singleToInt32Bits (if g.FloatFlush Ty.F then flushDenorm32 v else v)))
+            | Ty.HF -> uint64 (singleToHalfBits v)
             | Ty.DF -> uint64 (BitConverter.DoubleToInt64Bits(float v))
             | t -> floatToInt t (float v)
         g.DstWriteRaw o i bits
@@ -576,7 +584,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         | Ty.HF -> g.DstF o i false (float32 v)
         | Ty.DF -> g.DstWriteRaw o i (uint64 (BitConverter.DoubleToInt64Bits(float v)))
         | t ->
-            let v = if sat then (let (lo, hi) = intRange t in Math.Clamp(v, lo, hi)) else v
+            let v = if sat then (let (lo, hi) = intRange t in clampInt64 v lo hi) else v
             g.DstWriteRaw o i (uint64 v)
 
     /// Result as it reads back from dst type (for cond-mod evaluation).
@@ -592,7 +600,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     member g.FlagReg (inst: Inst) : uint32 =
         let off = g.FlagOff inst.FlagNr inst.FlagSubNr
         // channels index the flag from the selected subregister upwards
-        if off + 4 <= cur.Arf.Length then BitConverter.ToUInt32(cur.Arf, off) else uint32 (BitConverter.ToUInt16(cur.Arf, off))
+        if off + 4 <= cur.Arf.Length then readU32LE cur.Arf off else uint32 (readU16LE cur.Arf off)
 
     member g.SetFlagBit (inst: Inst) (ch: int) (v: bool) =
         let off = g.FlagOff inst.FlagNr inst.FlagSubNr + ch / 8
@@ -640,8 +648,8 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             | Cond.GE -> f >= 0.0f
             | Cond.L -> f < 0.0f
             | Cond.LE -> f <= 0.0f
-            | Cond.U -> Single.IsNaN f
-            | Cond.O -> Single.IsInfinity f
+            | Cond.U -> singleIsNaN f
+            | Cond.O -> singleIsInfinity f
             | _ -> false
         else
             match cmod with
@@ -662,7 +670,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             | Cond.GE -> fa >= fb
             | Cond.L -> fa < fb
             | Cond.LE -> fa <= fb
-            | Cond.U -> Single.IsNaN fa || Single.IsNaN fb
+            | Cond.U -> singleIsNaN fa || singleIsNaN fb
             | _ -> false
         elif unsignedCmp then
             let a = uint64 a
@@ -717,7 +725,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         let aI : int64[] = Array.zeroCreate n
         let aIsF : bool[] = Array.zeroCreate n
         let aFlag : int[] = Array.create n -1
+#if RBT
+        let aWide : WideInt voption[] = Array.create n ValueNone
+#else
         let aWide : Int128 voption[] = Array.create n ValueNone
+#endif
         // NF (native float, the accumulator's 66-bit format) results of MAD
         let aNF : float voption[] = Array.create n ValueNone
         for i in 0 .. n - 1 do
@@ -784,7 +796,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     elif op = OP_MAC then
                         let accOp = Operand(File = File.Arf, Nr = Arf.Accumulator, Type = Ty.F, HStride = 1)
                         let struct (arr, off) = g.DstLoc accOp i
-                        let acc = BitConverter.Int32BitsToSingle(int (uint32 (Group.RawRead arr off 4)))
+                        let acc = int32BitsToSingle (int (uint32 (Group.RawRead arr off 4)))
                         resF <- acc + sF 0 * sF 1
                     elif op = OP_SEL then
                         let a = sF 0
@@ -793,8 +805,8 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         // cr0.0[11] IEEE MinMax: the result is the sNaN source (quieted)
                         elif g.Cr0 &&& (1u <<< 11) <> 0u && Gen12Math.isSNaN a then resF <- Gen12Math.quiet a
                         elif g.Cr0 &&& (1u <<< 11) <> 0u && Gen12Math.isSNaN b then resF <- Gen12Math.quiet b
-                        elif Single.IsNaN a then resF <- b
-                        elif Single.IsNaN b then resF <- a
+                        elif singleIsNaN a then resF <- b
+                        elif singleIsNaN b then resF <- a
                         else resF <- (if g.Compare cmod true a b 0L 0L false then a else b)
                     elif op = OP_CSEL then
                         resF <- (if g.CondTrue cmod true (sF 2) 0L then sF 0 else sF 1)
@@ -803,11 +815,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         flagVal <- Some r
                         isF <- false
                         resI <- (if r then -1L else 0L)
-                    elif op = OP_FRC then (let a = sF 0 in resF <- a - MathF.Floor a)
-                    elif op = OP_RNDD then resF <- MathF.Floor (sF 0)
-                    elif op = OP_RNDU then resF <- MathF.Ceiling (sF 0)
-                    elif op = OP_RNDE then resF <- MathF.Round(sF 0, MidpointRounding.ToEven)
-                    elif op = OP_RNDZ then resF <- MathF.Truncate (sF 0)
+                    elif op = OP_FRC then (let a = sF 0 in resF <- a - mathFFloor a)
+                    elif op = OP_RNDD then resF <- mathFFloor (sF 0)
+                    elif op = OP_RNDU then resF <- mathFCeiling (sF 0)
+                    elif op = OP_RNDE then resF <- mathFRoundToEven (sF 0)
+                    elif op = OP_RNDZ then resF <- mathFTruncate (sF 0)
                     else unsupported ("float " + Ops.name op)
                 else
                     let szBits =
@@ -820,24 +832,41 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         let a = sI 0
                         let b = sI 1
                         resI <- a * b
+#if RBT
+                        if g.IsAcc dst then wide <- ValueSome (WideInt.Mul64(a, b))
+#else
                         if g.IsAcc dst then wide <- ValueSome (Int128.op_Implicit a * Int128.op_Implicit b)
+#endif
                     elif op = OP_MACH then
                         let a = sI 0
                         let s1 = inst.Src1
                         let raw1 = g.SrcRaw s1 i false
                         let hi16 = if Ty.isSInt s1.Type then int64 (int32 (uint32 raw1)) >>> 16 else int64 (uint32 raw1 >>> 16)
                         let lane = i
+#if RBT
+                        let full = WideInt.Add(cur.AccWide.[lane], WideInt.Shl(WideInt.Mul64(a, hi16), 16))
+                        resI <- WideInt.ToInt64 (WideInt.Shr(full, 32))
+#else
                         let full = cur.AccWide.[lane] + ((Int128.op_Implicit a * Int128.op_Implicit hi16) <<< 16)
                         resI <- int64 (full >>> 32)
+#endif
                         if inst.AccWrControl then wide <- ValueSome full
                     elif op = OP_MAC then
+#if RBT
+                        resI <- WideInt.ToInt64 cur.AccWide.[i] + sI 0 * sI 1
+#else
                         resI <- int64 cur.AccWide.[i] + sI 0 * sI 1
+#endif
                     elif op = OP_ADDC then
                         let a = uint64 (uint32 (sI 0))
                         let b = uint64 (uint32 (sI 1))
                         let s = a + b
                         resI <- int64 s
+#if RBT
+                        cur.AccWide.[i] <- WideInt.OfInt64 (int64 (s >>> 32))
+#else
                         cur.AccWide.[i] <- Int128.op_Implicit (int64 (s >>> 32))
+#endif
                         let struct (arr, off) = g.DstLoc (Operand(File = File.Arf, Nr = Arf.Accumulator, Type = Ty.UD, HStride = 1)) i
                         Group.RawWrite arr off 4 (s >>> 32)
                     elif op = OP_SUBB then
@@ -845,7 +874,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         let b = uint64 (uint32 (sI 1))
                         resI <- int64 (a - b)
                         let borrow = if b > a then 1UL else 0UL
+#if RBT
+                        cur.AccWide.[i] <- WideInt.OfInt64 (int64 borrow)
+#else
                         cur.AccWide.[i] <- Int128.op_Implicit (int64 borrow)
+#endif
                         let struct (arr, off) = g.DstLoc (Operand(File = File.Arf, Nr = Arf.Accumulator, Type = Ty.UD, HStride = 1)) i
                         Group.RawWrite arr off 4 borrow
                     elif op = OP_AND then resI <- sI 0 &&& sI 1
@@ -890,16 +923,16 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         flagVal <- Some r
                         resI <- (if r then -1L else 0L)
                     elif op = OP_LZD then
-                        resI <- int64 (BitOperations.LeadingZeroCount(uint32 (sI 0)))
+                        resI <- int64 (leadingZeroCount32 (uint32 (sI 0)))
                     elif op = OP_CBIT then
-                        resI <- int64 (BitOperations.PopCount(if szBits = 64 then uint64 (sI 0) else uint64 (uint32 (sI 0))))
+                        resI <- int64 (popCount64 (if szBits = 64 then uint64 (sI 0) else uint64 (uint32 (sI 0))))
                     elif op = OP_FBL then
                         let v = uint32 (sI 0)
-                        resI <- (if v = 0u then 0xFFFFFFFFL else int64 (BitOperations.TrailingZeroCount v))
+                        resI <- (if v = 0u then 0xFFFFFFFFL else int64 (trailingZeroCount32 v))
                     elif op = OP_FBH then
                         let v = uint32 (sI 0)
                         let v = if Ty.isSInt inst.Src0.Type && int32 v < 0 then ~~~v else v
-                        resI <- (if v = 0u then 0xFFFFFFFFL else int64 (BitOperations.LeadingZeroCount v))
+                        resI <- (if v = 0u then 0xFFFFFFFFL else int64 (leadingZeroCount32 v))
                     elif op = OP_BFREV then
                         let mutable v = uint32 (sI 0)
                         let mutable r = 0u
@@ -925,7 +958,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         // BFI2 shifts the insert value to the mask's lowest set bit
                         // (NIR's bfi semantics, which brw maps 1:1 onto BFI2).
                         let m = uint32 (sI 0)
-                        let sh = if m = 0u then 0 else BitOperations.TrailingZeroCount m
+                        let sh = if m = 0u then 0 else trailingZeroCount32 m
                         resI <- int64 (((uint32 (sI 1) <<< sh) &&& m) ||| (uint32 (sI 2) &&& ~~~m))
                     elif op = OP_DP4A then
                         let a = sI 0
@@ -966,7 +999,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     else
                         g.DstI dst i inst.Saturate resI
                 if g.IsAcc dst && not isF then
+#if RBT
+                    cur.AccWide.[g.AccLane dst i] <- (match wide with ValueSome w -> w | ValueNone -> WideInt.OfInt64 (Group.TruncI dst.Type resI))
+#else
                     cur.AccWide.[g.AccLane dst i] <- (match wide with ValueSome w -> w | ValueNone -> Int128.op_Implicit (Group.TruncI dst.Type resI))
+#endif
                 match wide with
                 | ValueSome w when op = OP_MACH -> cur.AccWide.[i] <- w
                 | _ -> ()
@@ -979,10 +1016,10 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         | Some r -> r
                         | None ->
                             if isF then
-                                let v = if inst.Saturate then (if Single.IsNaN resF then 0.0f else MathF.Min(1.0f, MathF.Max(0.0f, resF))) else resF
+                                let v = if inst.Saturate then (if singleIsNaN resF then 0.0f else mathFMin 1.0f (mathFMax 0.0f resF)) else resF
                                 g.CondTrue cmod true v 0L
                             else
-                                let v = if inst.Saturate then (let (lo, hi) = intRange dst.Type in Math.Clamp(resI, lo, hi)) else resI
+                                let v = if inst.Saturate then (let (lo, hi) = intRange dst.Type in clampInt64 resI lo hi) else resI
                                 let v = Group.TruncI dst.Type v
                                 if dstUnsigned then (match cmod with Cond.G -> uint64 v > 0UL | Cond.L -> false | _ -> g.CondTrue cmod false 0.0f v)
                                 else g.CondTrue cmod false 0.0f v
@@ -1054,7 +1091,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     member g.ReadSurfaceStateAt (va: uint64) : Surface =
         let b = Array.zeroCreate 64
         g.MemRead va b 0 64
-        let dw k = BitConverter.ToUInt32(b, 4 * k)
+        let dw k = readU32LE b (4 * k)
         let d0 = dw 0
         let ty = int (d0 >>> 29)
         let width = int (dw 2 &&& 0x3FFFu)
@@ -1100,7 +1137,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         if g.DstHasReg inst then
             let r = inst.Dst.Nr + reg + lane / 8
             if r >= 128 then unsupported "send response out of range"
-            BitConverter.TryWriteBytes(Span<byte>(cur.Grf, r * 32 + (lane % 8) * 4, 4), v) |> ignore
+            writeU32LE cur.Grf (r * 32 + (lane % 8) * 4) v
 
     // Typed/untyped element access with bounds checks. Returns false if OOB.
     member g.SurfRead (s: Surface) (offset: uint64) (buf: byte[]) (len: int) : bool =
@@ -1175,11 +1212,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         | _ -> unsupported "atomic op"
 
     static member AtomicF (aop: int) (old: uint32) (s0: uint32) (s1: uint32) : uint32 =
-        let f (x: uint32) = BitConverter.Int32BitsToSingle(int x)
-        let b (x: float32) = uint32 (BitConverter.SingleToInt32Bits x)
+        let f (x: uint32) = int32BitsToSingle (int x)
+        let b (x: float32) = uint32 (singleToInt32Bits x)
         match aop with
-        | 1 -> b (MathF.Max(f old, f s0))
-        | 2 -> b (MathF.Min(f old, f s0))
+        | 1 -> b (mathFMax (f old) (f s0))
+        | 2 -> b (mathFMin (f old) (f s0))
         | 3 -> if f old = f s0 then s1 else old
         | 4 -> b (f old + f s0)
         | _ -> unsupported "float atomic op"
@@ -1189,9 +1226,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     member g.ExecSend (inst: Inst) : bool =
         // returns true if the thread ended
         let desc =
-            if inst.DescIsReg then BitConverter.ToUInt32(cur.Arf, 1 * 128) else inst.DescImm
+            if inst.DescIsReg then readU32LE cur.Arf (1 * 128) else inst.DescImm
         let exDesc =
-            if inst.ExDescIsReg then BitConverter.ToUInt32(cur.Arf, 1 * 128 + inst.ExDescSubNr) else inst.ExDescImm
+            if inst.ExDescIsReg then readU32LE cur.Arf (1 * 128 + inst.ExDescSubNr) else inst.ExDescImm
         let mlen = int ((desc >>> 25) &&& 0xFu)
         let rlen = int ((desc >>> 20) &&& 0x1Fu)
         let header = (desc >>> 19) &&& 1u <> 0u
@@ -1223,7 +1260,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
             true
         else
             let p = g.Payload inst mlen exMlen
-            let pdw (reg: int) (lane: int) = BitConverter.ToUInt32(p, reg * 32 + lane * 4)
+            let pdw (reg: int) (lane: int) = readU32LE p (reg * 32 + lane * 4)
             let hdr = if header then 1 else 0
             let hdrBase = if header then uint64 (pdw 0 5 &&& 0xFFFFFC00u) else 0UL
             let laneOn lane = lane < inst.ExecSize && (mask >>> lane) &&& 1u <> 0u
@@ -1259,11 +1296,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                             if laneOn lane then
                                 let addr = uint64 (pdw (hdr + lane / 8) (lane % 8)) + uint64 (4 * c)
                                 if read then
-                                    let v = if g.A32Read bti exDesc hdrBase addr buf 4 then BitConverter.ToUInt32(buf, 0) else 0u
+                                    let v = if g.A32Read bti exDesc hdrBase addr buf 4 then readU32LE buf 0 else 0u
                                     g.WriteResp32 inst (k * rpc) lane v
                                 else
                                     let d = pdw (hdr + addrRegs + k * rpc + lane / 8) (lane % 8)
-                                    BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), d) |> ignore
+                                    writeU32LE buf 0 d
                                     g.A32Write bti exDesc hdrBase addr buf 4
                         k <- k + 1
                 let a64Rw (read: bool) (lanes: int) =
@@ -1275,13 +1312,13 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                         for lane in 0 .. lanes - 1 do
                             if laneOn lane then
                                 let ab = hdr * 32 + lane * 8
-                                let addr = BitConverter.ToUInt64(p, ab) + uint64 (4 * c)
+                                let addr = readU64LE p ab + uint64 (4 * c)
                                 if read then
                                     g.MemRead addr buf 0 4
-                                    g.WriteResp32 inst (k * rpc) lane (BitConverter.ToUInt32(buf, 0))
+                                    g.WriteResp32 inst (k * rpc) lane (readU32LE buf 0)
                                 else
                                     let d = pdw (hdr + addrRegs + k * rpc + lane / 8) (lane % 8)
-                                    BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), d) |> ignore
+                                    writeU32LE buf 0 d
                                     g.MemWrite addr buf 0 4
                         k <- k + 1
                 let untypedAtomic (lanes: int) (aop: int) (isFloat: bool) (ret: bool) =
@@ -1292,9 +1329,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                             let addr = uint64 (pdw (hdr + lane / 8) (lane % 8))
                             let s0 = if nsrc >= 1 then pdw (hdr + rpc + lane / 8) (lane % 8) else 0u
                             let s1 = if nsrc >= 2 then pdw (hdr + 2 * rpc + lane / 8) (lane % 8) else 0u
-                            let old = if g.A32Read bti exDesc hdrBase addr buf 4 then BitConverter.ToUInt32(buf, 0) else 0u
+                            let old = if g.A32Read bti exDesc hdrBase addr buf 4 then readU32LE buf 0 else 0u
                             let nv = if isFloat then Group.AtomicF aop old s0 s1 else Group.Atomic aop old s0 s1
-                            BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), nv) |> ignore
+                            writeU32LE buf 0 nv
                             g.A32Write bti exDesc hdrBase addr buf 4
                             if ret && rlen > 0 then g.WriteResp32 inst 0 lane old
                 let a64Atomic (aop: int) (isFloat: bool) (is64: bool) (ret: bool) =
@@ -1304,24 +1341,24 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     let nsrc = if isFloat then (if aop = 3 then 2 else 1) else (match aop with 5 | 6 | 15 -> 0 | 14 -> 2 | _ -> 1)
                     for lane in 0 .. lanes - 1 do
                         if laneOn lane then
-                            let addr = BitConverter.ToUInt64(p, hdr * 32 + lane * 8)
+                            let addr = readU64LE p (hdr * 32 + lane * 8)
                             let sz = if is64 then 8 else 4
                             let src k =
                                 if k >= nsrc then 0UL
-                                elif is64 then BitConverter.ToUInt64(p, (hdr + 2 + k * dataRegs) * 32 + lane * 8)
+                                elif is64 then readU64LE p ((hdr + 2 + k * dataRegs) * 32 + lane * 8)
                                 else uint64 (pdw (hdr + 2 + k) lane)
                             g.MemRead addr buf 0 sz
                             if is64 then
-                                let old = BitConverter.ToUInt64(buf, 0)
+                                let old = readU64LE buf 0
                                 let nv = Group.Atomic64 aop old (src 0) (src 1)
-                                BitConverter.TryWriteBytes(Span<byte>(buf, 0, 8), nv) |> ignore
+                                writeU64LE buf 0 nv
                                 g.MemWrite addr buf 0 8
                                 if ret && rlen > 0 && g.DstHasReg inst then
-                                    BitConverter.TryWriteBytes(Span<byte>(cur.Grf, inst.Dst.Nr * 32 + lane * 8, 8), old) |> ignore
+                                    writeU64LE cur.Grf (inst.Dst.Nr * 32 + lane * 8) old
                             else
-                                let old = BitConverter.ToUInt32(buf, 0)
+                                let old = readU32LE buf 0
                                 let nv = if isFloat then Group.AtomicF aop old (uint32 (src 0)) (uint32 (src 1)) else Group.Atomic aop old (uint32 (src 0)) (uint32 (src 1))
-                                BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), nv) |> ignore
+                                writeU32LE buf 0 nv
                                 g.MemWrite addr buf 0 4
                                 if ret && rlen > 0 then g.WriteResp32 inst 0 lane old
                 let scattered (read: bool) (lanes: int) (size: int) (a64: bool) =
@@ -1331,18 +1368,18 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                             if read then
                                 let v =
                                     if a64 then
-                                        let addr = BitConverter.ToUInt64(p, hdr * 32 + lane * 8)
+                                        let addr = readU64LE p (hdr * 32 + lane * 8)
                                         g.MemRead addr buf 0 size
                                         true
                                     else
                                         let addr = uint64 (pdw (hdr + lane / 8) (lane % 8))
                                         g.A32Read bti exDesc hdrBase addr buf size
-                                let x = if not v then 0u else (match size with 1 -> uint32 buf.[0] | 2 -> uint32 (BitConverter.ToUInt16(buf, 0)) | _ -> BitConverter.ToUInt32(buf, 0))
+                                let x = if not v then 0u else (match size with 1 -> uint32 buf.[0] | 2 -> uint32 (readU16LE buf 0) | _ -> readU32LE buf 0)
                                 g.WriteResp32 inst 0 lane x
                             else
                                 let d = pdw (hdr + addrRegs + lane / 8) (lane % 8)
-                                BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), d) |> ignore
-                                if a64 then g.MemWrite (BitConverter.ToUInt64(p, hdr * 32 + lane * 8)) buf 0 size
+                                writeU32LE buf 0 d
+                                if a64 then g.MemWrite (readU64LE p (hdr * 32 + lane * 8)) buf 0 size
                                 else g.A32Write bti exDesc hdrBase (uint64 (pdw (hdr + lane / 8) (lane % 8))) buf size
                 let owordBlock (read: bool) (aligned: bool) (a64: bool) =
                     let bytes =
@@ -1351,7 +1388,7 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     let dstOff = if (mc &&& 7) = 1 then 16 else 0
                     let data = Array.zeroCreate bytes
                     if a64 then
-                        let addr = BitConverter.ToUInt64(p, 0)
+                        let addr = readU64LE p 0
                         if read then g.MemRead addr data 0 bytes
                         else
                             Array.blit p 32 data 0 bytes
@@ -1421,17 +1458,17 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                                     let one = if formatIsFloat f then 0x3F800000u else 1u
                                     vals.[3] <- one
                                     if f = Fmt.R8G8B8A8_UNORM then
-                                        for c in 0 .. 3 do vals.[c] <- uint32 (BitConverter.SingleToInt32Bits(float32 eb.[c] / 255.0f))
+                                        for c in 0 .. 3 do vals.[c] <- uint32 (singleToInt32Bits (float32 eb.[c] / 255.0f))
                                     elif f = Fmt.R8G8B8A8_UINT then
                                         for c in 0 .. 3 do vals.[c] <- uint32 eb.[c]
                                     elif f = Fmt.R16G16B16A16_FLOAT then
-                                        for c in 0 .. 3 do vals.[c] <- uint32 (BitConverter.SingleToInt32Bits(float32 (BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(eb, 2 * c)))))
+                                        for c in 0 .. 3 do vals.[c] <- uint32 (singleToInt32Bits (halfBitsToSingle (readU16LE eb (2 * c))))
                                     elif f = Fmt.R16_FLOAT then
-                                        vals.[0] <- uint32 (BitConverter.SingleToInt32Bits(float32 (BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(eb, 0)))))
-                                    elif f = Fmt.R16_UINT then vals.[0] <- uint32 (BitConverter.ToUInt16(eb, 0))
+                                        vals.[0] <- uint32 (singleToInt32Bits (halfBitsToSingle (readU16LE eb 0)))
+                                    elif f = Fmt.R16_UINT then vals.[0] <- uint32 (readU16LE eb 0)
                                     elif f = Fmt.R8_UINT || f = Fmt.RAW then vals.[0] <- uint32 eb.[0]
                                     else
-                                        for c in 0 .. ncomp - 1 do vals.[c] <- BitConverter.ToUInt32(eb, 4 * c)
+                                        for c in 0 .. ncomp - 1 do vals.[c] <- readU32LE eb (4 * c)
                                 let mutable k = 0
                                 for c in comps do
                                     g.WriteResp32 inst k lane vals.[c]
@@ -1456,27 +1493,27 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                                     if f = Fmt.R8G8B8A8_UNORM then
                                         for c in 0 .. 3 do
                                             if present c then
-                                                let x = BitConverter.Int32BitsToSingle(int vals.[c])
-                                                let x = if Single.IsNaN x then 0.0f else MathF.Min(1.0f, MathF.Max(0.0f, x))
-                                                eb.[c] <- byte (MathF.Round(x * 255.0f, MidpointRounding.ToEven))
+                                                let x = int32BitsToSingle (int vals.[c])
+                                                let x = if singleIsNaN x then 0.0f else mathFMin 1.0f (mathFMax 0.0f x)
+                                                eb.[c] <- byte (mathFRoundToEven (x * 255.0f))
                                     elif f = Fmt.R8G8B8A8_UINT then
                                         for c in 0 .. 3 do if present c then eb.[c] <- byte vals.[c]
                                     elif f = Fmt.R16G16B16A16_FLOAT then
                                         for c in 0 .. 3 do
                                             if present c then
-                                                let h = BitConverter.HalfToUInt16Bits(Half.op_Explicit (BitConverter.Int32BitsToSingle(int vals.[c])))
-                                                BitConverter.TryWriteBytes(Span<byte>(eb, 2 * c, 2), h) |> ignore
+                                                let h = singleToHalfBits (int32BitsToSingle (int vals.[c]))
+                                                writeU16LE eb (2 * c) h
                                     elif f = Fmt.R16_FLOAT then
                                         if present 0 then
-                                            let h = BitConverter.HalfToUInt16Bits(Half.op_Explicit (BitConverter.Int32BitsToSingle(int vals.[0])))
-                                            BitConverter.TryWriteBytes(Span<byte>(eb, 0, 2), h) |> ignore
+                                            let h = singleToHalfBits (int32BitsToSingle (int vals.[0]))
+                                            writeU16LE eb 0 h
                                     elif f = Fmt.R16_UINT then
-                                        if present 0 then BitConverter.TryWriteBytes(Span<byte>(eb, 0, 2), uint16 vals.[0]) |> ignore
+                                        if present 0 then writeU16LE eb 0 (uint16 vals.[0])
                                     elif f = Fmt.R8_UINT || f = Fmt.RAW then
                                         if present 0 then eb.[0] <- byte vals.[0]
                                     else
                                         for c in 0 .. ncomp - 1 do
-                                            if present c then BitConverter.TryWriteBytes(Span<byte>(eb, 4 * c, 4), vals.[c]) |> ignore
+                                            if present c then writeU32LE eb (4 * c) vals.[c]
                                     g.MemWrite a eb 0 bpe
                     else
                         let aop = mc &&& 0xF
@@ -1490,11 +1527,11 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                                 | Some a ->
                                     if bpe <> 4 then unsupported "typed atomic on non-32-bit format"
                                     g.MemRead a buf 0 4
-                                    let old = BitConverter.ToUInt32(buf, 0)
+                                    let old = readU32LE buf 0
                                     let s0 = if nsrc >= 1 then pdw exBase lane else 0u
                                     let s1 = if nsrc >= 2 then pdw (exBase + 1) lane else 0u
                                     let nv = Group.Atomic aop old s0 s1
-                                    BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), nv) |> ignore
+                                    writeU32LE buf 0 nv
                                     g.MemWrite a buf 0 4
                                     if ret then g.WriteResp32 inst 0 lane old
                 let simdLanes () =
@@ -1536,7 +1573,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                     | 7 ->
                         // memory fence: everything is already globally visible
                         if g.DstHasReg inst then
-                            for r in 0 .. rlen - 1 do Array.Clear(cur.Grf, (inst.Dst.Nr + r) * 32, 32)
+                            for r in 0 .. rlen - 1 do
+                                let b = (inst.Dst.Nr + r) * 32
+                                for k = 0 to 31 do cur.Grf.[b + k] <- 0uy
                     | _ -> unsupported ("HDC0 message type " + string mt)
                 else
                     match mt with
@@ -1570,9 +1609,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
     // SWSB there).
 
     member g.SendLens (inst: Inst) : struct (int * int * int) =
-        let desc = if inst.DescIsReg then BitConverter.ToUInt32(cur.Arf, 1 * 128) else inst.DescImm
+        let desc = if inst.DescIsReg then readU32LE cur.Arf (1 * 128) else inst.DescImm
         let exDesc =
-            if inst.ExDescIsReg then BitConverter.ToUInt32(cur.Arf, 1 * 128 + inst.ExDescSubNr) else inst.ExDescImm
+            if inst.ExDescIsReg then readU32LE cur.Arf (1 * 128 + inst.ExDescSubNr) else inst.ExDescImm
         struct (int ((desc >>> 25) &&& 0xFu), int ((exDesc >>> 6) &&& 0x1Fu), int ((desc >>> 20) &&& 0x1Fu))
 
     member g.SwsbFootprint (inst: Inst) (reads: HashSet<int>) (writes: HashSet<int>) =
@@ -1691,8 +1730,13 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                 for r in writes do
                     s.WKind.[r] <- 2uy; s.WTok.[r] <- tok; s.WSeq.[r] <- seq; s.WIp.[r] <- curIp
                 for r in reads do
-                    s.RUnord.[r].RemoveAll(fun (struct (tk, sq, _)) -> srcDone tk sq) |> ignore
-                    s.RUnord.[r].Add(struct (tok, seq, curIp))
+                    let lst = s.RUnord.[r]
+                    let mutable idx = lst.Count - 1
+                    while idx >= 0 do
+                        let struct (tk, sq, _) = lst.[idx]
+                        if srcDone tk sq then lst.RemoveAt idx
+                        idx <- idx - 1
+                    lst.Add(struct (tok, seq, curIp))
             elif inOrder then
                 for r in writes do
                     s.WKind.[r] <- 1uy; s.WJp.[r] <- c; s.WIp.[r] <- curIp
@@ -1714,12 +1758,14 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
         let ci = g.Fetch ip
         let inst = ci.Inst
         curInst <- inst
+#if !RBT
         if not (isNull traceHook) then traceHook.Invoke(t.Index, ip, inst)
+#endif
         let op = inst.Op
         if op = Ops.SYNC && inst.SyncFunc = 0xe && t.BarrierGen >= barrierGen then
             false // sync.bar: wait for the barrier to complete
         else
-            if st.StrictSwsb && isNull decodeLegacy then g.SwsbCheck t inst
+            if st.StrictSwsb && decodeLegacy.IsNone then g.SwsbCheck t inst
             t.Instrs <- t.Instrs + 1L
             let fmt = Ops.format op
             match fmt with
@@ -1739,7 +1785,9 @@ type private Group(mem: IEuMemory, st: EuState, threads: Thread[], cache: Dictio
                 elif op = Ops.DPAS then unsupported "dpas"
                 else g.ExecAlu inst
                 t.Ip <- ip + uint64 ci.Size
+#if !RBT
             if not (isNull grfHook) then grfHook.Invoke(t.Index, t.Grf)
+#endif
             true
 
     member g.Run (maxSteps: int64) : EuResult =
@@ -1777,13 +1825,14 @@ let private runGroup cache decodeLegacy mem (st: EuState) (threads: EuThreadInit
     g.Run maxSteps
 
 /// Share the execution engine, never the Xe instruction cache or decoder.
-let internal runLegacyGroup decodeLegacy mem st threads maxSteps =
-    runGroup (Dictionary()) decodeLegacy mem st threads maxSteps
+let internal runLegacyGroup (decodeLegacy: uint64 -> uint64 -> Inst) mem st threads maxSteps =
+    runGroup (Dictionary()) (Some decodeLegacy) mem st threads maxSteps
 
 /// Run one thread group to completion (or fault / step limit). Threads run
 /// in order, interleaved at bursts and barriers; SLM is fresh per call.
 let runThreadGroup (mem: IEuMemory) (st: EuState) (threads: EuThreadInit[]) (maxSteps: int64) : EuResult =
-    if st.InstructionBase <> icacheBase then
+    if not icacheValid || st.InstructionBase <> icacheBase then
         icache.Clear()
         icacheBase <- st.InstructionBase
-    runGroup icache null mem st threads maxSteps
+        icacheValid <- true
+    runGroup icache None mem st threads maxSteps

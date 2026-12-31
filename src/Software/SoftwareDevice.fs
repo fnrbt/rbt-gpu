@@ -2,7 +2,10 @@ module Rbt.Gpu.Software.SoftwareDevice
 
 open System
 open System.Collections.Generic
+#if !RBT
 open System.Numerics
+#endif
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 open Rbt.Gpu.Software.Memory
 open Rbt.Gpu.Software.Shader
@@ -22,10 +25,83 @@ type private Commands = { Dependencies: HashSet<uint64>; Steps: ResizeArray<unit
 type private Group = { Layout: GpuBindGroupLayout; Values: BindGroupEntry[] }
 type private Texels = Plane of Image | Layers of Image[] | Faces of Image[]
 
+type private SoftwareComputePass
+    (
+        setPipeline: GpuComputePipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        dispatchWorkgroups: uint32 -> uint32 -> uint32 -> unit,
+        endPass: unit -> unit
+    ) =
+    interface IGpuComputePass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(i, g) = setBindGroup i g
+        member _.DispatchWorkgroups(x, y, z) = dispatchWorkgroups x y z
+        member _.End() = endPass ()
+
+type private SoftwareRenderPass
+    (
+        setPipeline: GpuRenderPipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        setVertexBuffer: uint32 -> GpuBuffer -> uint64 -> unit,
+        setIndexBuffer: GpuBuffer -> IndexFormat -> uint64 -> unit,
+        setViewport: float32 -> float32 -> float32 -> float32 -> float32 -> float32 -> unit,
+        setScissorRect: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        setBlendConstant: Color4 -> unit,
+        setStencilReference: uint32 -> unit,
+        setStencilReferences: byte -> byte -> unit,
+        setDepthBias: float32 -> float32 -> unit,
+        draw: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        drawIndexed: uint32 -> uint32 -> uint32 -> int32 -> uint32 -> unit,
+        endPass: unit -> unit
+    ) =
+    interface IGpuRenderPass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(i, g) = setBindGroup i g
+        member _.SetVertexBuffer(i, b, off) = setVertexBuffer i b off
+        member _.SetIndexBuffer(b, fmt, off) = setIndexBuffer b fmt off
+        member _.SetViewport(x, y, vw, vh, n, f) = setViewport x y vw vh n f
+        member _.SetScissorRect(x, y, sw, sh) = setScissorRect x y sw sh
+        member _.SetBlendConstant c = setBlendConstant c
+        member _.SetStencilReference r = setStencilReference r
+        member _.Draw(n, m, v, i) = draw n m v i
+        member _.DrawIndexed(n, m, v, b, i) = drawIndexed n m v b i
+        member _.End() = endPass ()
+    interface IStencilRenderPass with
+        member _.SetStencilReferences(front, back) = setStencilReferences front back
+    interface IDepthBiasRenderPass with
+        member _.SetDepthBias(constantFactor, slopeFactor) = setDepthBias constantFactor slopeFactor
+
+type private SoftwareCommandEncoder
+    (
+        beginComputePass: string -> IGpuComputePass,
+        beginRenderPass: RenderPassDescriptor -> IGpuRenderPass,
+        prepareSampledTexture: GpuTexture -> unit,
+        copyBufferToBuffer: GpuBuffer -> uint64 -> GpuBuffer -> uint64 -> uint64 -> unit,
+        copyBufferToTexture: GpuBuffer -> uint64 -> uint32 -> GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        copyTextureToBuffer: GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> GpuBuffer -> uint64 -> uint32 -> unit,
+        copyTextureToTexture: GpuTexture -> GpuTexture -> uint32 -> uint32 -> unit,
+        finish: unit -> GpuCommandBuffer
+    ) =
+    interface IGpuCommandEncoder with
+        member _.BeginComputePass s = beginComputePass s
+        member _.BeginRenderPass d = beginRenderPass d
+        member _.PrepareSampledTexture t = prepareSampledTexture t
+        member _.CopyBufferToBuffer(src, a, dst, b, n) = copyBufferToBuffer src a dst b n
+        member _.CopyBufferToTexture(src, off, pitch, dst, x, y, w, h) = copyBufferToTexture src off pitch dst x y w h
+        member _.CopyTextureToBuffer(src, x, y, w, h, dst, off, pitch) = copyTextureToBuffer src x y w h dst off pitch
+        member _.CopyTextureToTexture(src, dst, w, h) = copyTextureToTexture src dst w h
+        member _.Finish() = finish ()
+
 // Handles are device-specific. Destroying a buffer/image invalidates all outstanding references,
 // including those reached indirectly through views and bind groups.
 type private Device() =
+#if RBT
+    let prefix =
+        nextDevice <- nextDevice + 1L
+        uint64 nextDevice <<< 32
+#else
     let prefix = uint64 (Threading.Interlocked.Increment(&nextDevice)) <<< 32
+#endif
     let mutable serial = 0u
     let mutable fence = 0u
     let mutable disposed = false
@@ -145,14 +221,14 @@ type private Device() =
             let image = plane t usage
             track t.Id
             image
-        { new IGpuCommandEncoder with
-            member _.BeginComputePass _ =
+        SoftwareCommandEncoder(
+            (fun _ ->
                 let active,finish,bind,resources = start ()
                 let mutable current = Option.None
-                { new IGpuComputePass with
-                    member _.SetPipeline p = active (); current <- Some (get compute p.Id)
-                    member _.SetBindGroup(i,g) = bind (i,g)
-                    member _.DispatchWorkgroups(x,y,z) =
+                SoftwareComputePass(
+                    (fun p -> active (); current <- Some (get compute p.Id)),
+                    (fun i g -> bind (i,g)),
+                    (fun x y z ->
                         active ()
                         require (max x (max y z) <= 65535u) "Dispatch dimensions too large"
                         match current with
@@ -160,9 +236,9 @@ type private Device() =
                         | Some (ls,p) ->
                             let b = resources ls
                             validateTextures p b
-                            if x <> 0u && y <> 0u && z <> 0u then cmd.Steps.Add(fun () -> Execution.dispatch p b (int x) (int y) (int z))
-                    member _.End() = finish () }
-            member _.BeginRenderPass desc =
+                            if x <> 0u && y <> 0u && z <> 0u then cmd.Steps.Add(fun () -> Execution.dispatch p b (int x) (int y) (int z))),
+                    (fun () -> finish ())) :> IGpuComputePass),
+            (fun desc ->
                 idle ()
                 let attachments = HashSet<uint64>()
                 let attach depth (v:GpuTextureView) =
@@ -184,7 +260,7 @@ type private Device() =
                 for i = 0 to colors.Length-1 do
                     let t,c = colors[i],desc.ColorAttachments[i]
                     if c.LoadOp = Clear then cmd.Steps.Add(fun () -> t.Clear(color c.ClearValue))
-                    if c.StoreOp = Discard then discard.Add(fun () -> Array.Clear t.Data)
+                    if c.StoreOp = Discard then discard.Add(fun () -> for di = 0 to t.Data.Length - 1 do t.Data.[di] <- 0uy)
                 match depth,desc.DepthStencilAttachment with
                 | Some t,Some a ->
                     let stencil value = for i in 3 .. 4 .. t.Data.Length-1 do t.Data[i] <- byte value
@@ -241,76 +317,74 @@ type private Device() =
                               DepthBiasConstant=depthBiasConstant; DepthBiasSlope=depthBiasSlope
                               Count=int count; Instances=int instances; First=first; Base=baseVertex; FirstInstance=firstInstance; Bindings=bindings }
                     if count <> 0u && instances <> 0u then cmd.Steps.Add(fun () -> draw target d)
-                { new IGpuRenderPass with
-                    member _.SetPipeline p =
+                SoftwareRenderPass(
+                    (fun p ->
                         active ()
                         let pipeline = get graphics p.Id
                         compatible pipeline target
-                        current <- Some pipeline
-                    member _.SetBindGroup(i,g) = bind (i,g)
-                    member _.SetVertexBuffer(i,b,off) = active (); vertices[i] <- slice b off BufferUsage.Vertex
-                    member _.SetIndexBuffer(b,fmt,off) =
+                        current <- Some pipeline),
+                    (fun i g -> bind (i,g)),
+                    (fun i b off -> active (); vertices[i] <- slice b off BufferUsage.Vertex),
+                    (fun b fmt off ->
                         active ()
                         require (off % (if fmt = IndexFormat.Uint16 then 2UL else 4UL) = 0UL) "Misaligned index offset"
-                        indices <- Some(fmt,slice b off BufferUsage.Index)
-                    member _.SetViewport(x,y,vw,vh,n,f) =
+                        indices <- Some(fmt,slice b off BufferUsage.Index)),
+                    (fun x y vw vh n f ->
                         active ()
                         require (abs x <= 1e8f && abs y <= 1e8f && vw >= 0f && vw <= 1e8f && vh >= 0f && vh <= 1e8f && n >= 0f && n <= 1f && f >= 0f && f <= 1f) "Invalid viewport"
-                        viewport <- { X=x; Y=y; W=vw; H=vh; Near=n; Far=f }
-                    member _.SetScissorRect(x,y,sw,sh) =
+                        viewport <- { X=x; Y=y; W=vw; H=vh; Near=n; Far=f }),
+                    (fun x y sw sh ->
                         active ()
                         require (uint64 x+uint64 sw <= uint64 w && uint64 y+uint64 sh <= uint64 h) "Invalid scissor"
-                        scissor <- { Left=int x; Top=int y; Right=int (x+sw); Bottom=int (y+sh) }
-                    member _.SetBlendConstant c = active (); blend <- color c
-                    member _.SetStencilReference r = active (); let b = byte (r &&& 0xFFu) in stencilRefFront <- b; stencilRefBack <- b
-                    member _.Draw(n,m,v,i) = record false n m v 0 i
-                    member _.DrawIndexed(n,m,v,b,i) = record true n m v b i
-                    member _.End() = finish (); cmd.Steps.AddRange discard
-                  interface IStencilRenderPass with
-                    member _.SetStencilReferences(front, back) = active (); stencilRefFront <- front; stencilRefBack <- back
-                  interface IDepthBiasRenderPass with
-                    member _.SetDepthBias(constantFactor, slopeFactor) = active (); depthBiasConstant <- constantFactor; depthBiasSlope <- slopeFactor }
-            member _.PrepareSampledTexture t =
+                        scissor <- { Left=int x; Top=int y; Right=int (x+sw); Bottom=int (y+sh) }),
+                    (fun c -> active (); blend <- color c),
+                    (fun r -> active (); let b = byte (r &&& 0xFFu) in stencilRefFront <- b; stencilRefBack <- b),
+                    (fun front back -> active (); stencilRefFront <- front; stencilRefBack <- back),
+                    (fun constantFactor slopeFactor -> active (); depthBiasConstant <- constantFactor; depthBiasSlope <- slopeFactor),
+                    (fun n m v i -> record false n m v 0 i),
+                    (fun n m v b i -> record true n m v b i),
+                    (fun () -> finish (); cmd.Steps.AddRange discard)) :> IGpuRenderPass),
+            (fun t ->
                 idle ()
                 texture t TextureUsage.TextureBinding |> ignore
-                track t.Id
-            member _.CopyBufferToBuffer(src,a,dst,b,n) =
+                track t.Id),
+            (fun src a dst b n ->
                 let s,d = copyBuffer src BufferUsage.CopySrc,copyBuffer dst BufferUsage.CopyDst
                 range s.Length a n
                 range d.Length b n
                 require (src <> dst || a+n <= b || b+n <= a) "Overlapping buffer copy"
-                cmd.Steps.Add(fun () -> Buffer.BlockCopy(s,int a,d,int b,int n))
-            member _.CopyBufferToTexture(src,off,pitch,dst,x,y,w,h) =
+                cmd.Steps.Add(fun () -> Array.blit s (int a) d (int b) (int n))),
+            (fun src off pitch dst x y w h ->
                 let s,d = copyBuffer src BufferUsage.CopySrc,copyTexture dst TextureUsage.CopyDst
-                cmd.Steps.Add(transfer true d x y w h s off pitch)
-            member _.CopyTextureToBuffer(src,x,y,w,h,dst,off,pitch) =
+                cmd.Steps.Add(transfer true d x y w h s off pitch)),
+            (fun src x y w h dst off pitch ->
                 let s,d = copyTexture src TextureUsage.CopySrc,copyBuffer dst BufferUsage.CopyDst
-                cmd.Steps.Add(transfer false s x y w h d off pitch)
-            member _.CopyTextureToTexture(src,dst,w,h) =
+                cmd.Steps.Add(transfer false s x y w h d off pitch)),
+            (fun src dst w h ->
                 let s,d = copyTexture src TextureUsage.CopySrc,copyTexture dst TextureUsage.CopyDst
                 require (s.Format = d.Format && src <> dst) "Incompatible texture copy"
                 region s 0u 0u w h
-                cmd.Steps.Add(transfer true d 0u 0u w h s.Data 0UL (uint32 (s.Width*pixelBytes s.Format)))
-            member _.Finish() =
+                cmd.Steps.Add(transfer true d 0u 0u w h s.Data 0UL (uint32 (s.Width*pixelBytes s.Format)))),
+            (fun () ->
                 idle ()
                 finished <- true
-                { Id=add commands cmd } }
+                { Id=add commands cmd })) :> IGpuCommandEncoder
 
     interface IGpuDevice with
         member _.DeviceName = "Rbt Software (CPU)"
         member _.CreateBuffer d =
             check ()
-            require (d.Size > 0UL && d.Size <= uint64 Array.MaxLength && d.Usage <> BufferUsage.None && uint32 d.Usage <= 127u) "Invalid buffer descriptor"
+            require (d.Size > 0UL && d.Size <= uint64 maxArrayLength && d.Usage <> BufferUsage.None && uint32 d.Usage <= 127u) "Invalid buffer descriptor"
             { Id=add buffers (d.Usage,Array.zeroCreate (int d.Size)) }
         member _.DestroyBuffer b = remove buffers b.Id
         member _.WriteBuffer(b,off,data) =
             let dst = buffer b BufferUsage.CopyDst
             range dst.Length off (uint64 data.Length)
-            Buffer.BlockCopy(data,0,dst,int off,data.Length)
+            Array.blit data 0 dst (int off) data.Length
         member _.ReadBuffer(b,off,data) =
             let src = buffer b BufferUsage.None
             range src.Length off (uint64 data.Length)
-            Buffer.BlockCopy(src,int off,data,0,data.Length)
+            Array.blit src (int off) data 0 data.Length
         member _.CreateTexture d =
             check ()
             require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u) "Invalid texture usage"
@@ -342,7 +416,7 @@ type private Device() =
         member _.DestroySampler s = remove samplers s.Id
         member _.CreateShaderModule d =
             let k = match d.Source with IrKernel kernel -> Ok kernel | IrBytes bytes -> Gpu.IrBinary.decode bytes
-            k |> Result.bind (fun kernel -> result (fun () -> { Id=add shaders (compile kernel) } : GpuShaderModule))
+            k |> resultBind (fun kernel -> result (fun () -> { Id=add shaders (compile kernel) } : GpuShaderModule))
         member _.DestroyShaderModule s = remove shaders s.Id
         member _.CreateBindGroupLayout d =
             let seen = HashSet<uint32>()
@@ -378,7 +452,10 @@ type private Device() =
             let seen = HashSet<uint64>()
             let work = batch |> Array.map (fun c ->
                 let cmd = get commands c.Id
-                require (seen.Add c.Id && cmd.Dependencies.IsSubsetOf alive) "Repeated command buffer or destroyed dependency"
+                let mutable allAlive = true
+                for dep in cmd.Dependencies do
+                    if not (alive.Contains dep) then allAlive <- false
+                require (seen.Add c.Id && allAlive) "Repeated command buffer or destroyed dependency"
                 cmd)
             for c in batch do remove commands c.Id
             for cmd in work do
@@ -421,6 +498,7 @@ type private Device() =
                 transfer true ls[int layer] x y w h data offset pitch ()
             | _ -> invalidOp "Expected a cube or array texture"
 
+#if !RBT
     interface ISliceTransferDevice with
         member _.WriteBufferMemory(b, off, data) =
             let dst = buffer b BufferUsage.CopyDst
@@ -443,5 +521,6 @@ type private Device() =
                 else
                     transfer true faces[int layer] x y w h (data.ToArray()) offset pitch ()
             | _ -> invalidOp "Expected a cube texture"
+#endif
 
 let create () : Result<IGpuDevice,string> = Ok (new Device() :> IGpuDevice)

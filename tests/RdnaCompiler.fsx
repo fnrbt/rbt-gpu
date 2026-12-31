@@ -1,5 +1,5 @@
 // dotnet fsi tests/RdnaCompiler.fsx  (LLVM 21.1, AMDGPU target)
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Backends/AmdGcn3.fs"
 #load "../src/Backends/Rdna.fs"
 

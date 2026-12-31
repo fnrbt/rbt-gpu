@@ -1,8 +1,11 @@
 module Gpu.Mobile
 
 open System
+#if !RBT
 open System.Runtime.InteropServices
+#endif
 open Gpu.Ir
+open Gpu.RbtCompat
 
 /// Mali product number (or GPU_ID with revision), or decimal Adreno model.
 type Target = Mali of uint32 | Adreno of uint32
@@ -18,6 +21,10 @@ type Program = {
     PreloadMask: uint64
 }
 
+#if RBT
+let private emit (_target: Target) (_size: int * int * int) (_words: uint32[]) : Result<Program, string> =
+    Error "Mobile native ISA compiler requires host librbt_mobile; SPIR-V output is available directly"
+#else
 // rbt_binary's fixed prefix. A 256-byte diagnostic follows the prefix.
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type private Binary =
@@ -56,6 +63,7 @@ let private emit target size (words: uint32[]) =
         with
         | :? DllNotFoundException as e -> Error ("Build src/Mobile/build.sh and load librbt_mobile: " + e.Message)
     finally Marshal.FreeHGlobal output
+#endif
 
 /// Compile a buffer compute kernel offline without opening a DRM device.
 let compile target (kernel: Kernel) =
@@ -65,6 +73,6 @@ let compile target (kernel: Kernel) =
         if not kernel.Textures.IsEmpty || not kernel.Uniforms.IsEmpty then Error "mobile compute supports storage buffers only"
         elif kernel.Buffers |> List.exists (fun b -> b.Binding < 0 || b.Binding >= limit) then Error "mobile storage binding out of range"
         elif kernel.SharedBytes < 0 || kernel.SharedBytes > 32768 then Error "mobile shared memory exceeds 32 KiB"
-        else SpirV.emit kernel |> Result.bind (emit target (x,y,z))
+        else SpirV.emit kernel |> resultBind (emit target (x,y,z))
     | Compute _ -> Error "unsupported mobile workgroup size"
     | _ -> Error "mobile ISA generation supports compute only"

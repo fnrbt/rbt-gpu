@@ -210,7 +210,7 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
         | 0x0A -> Instr.SBarrier, 1
         | 0x0C ->
             let vmcnt = (simm16 &&& 15) ||| ((simm16 >>> 10) &&& 0x30)
-            if vmcnt > maxVmcnt target then failwithf "Invalid vmcnt for %A" target
+            if vmcnt > maxVmcnt target then failwith "Invalid vmcnt for target"
             let expcnt   = (simm16 >>> 4) &&& 0x7
             let lgkmcnt  = (simm16 >>> 8) &&& 0xF
             Instr.SWaitcnt(vmcnt, expcnt, lgkmcnt), 1
@@ -354,7 +354,7 @@ let private decodeOneFor target (words: uint32 []) (i: int) : Instr * int =
             | 0x14 when data = 0 -> Instr.GlobalLoadDword(vdst, addr, baseS), 2
             | 0x1C when vdst = 0 -> Instr.GlobalStoreDword(addr, data, baseS), 2
             | _ -> failwithf "Unsupported GLOBAL at +0x%x" (i*4)
-        | _ -> failwithf "Unsupported FLAT encoding for %A at +0x%x" target (i*4)
+        | _ -> failwithf "Unsupported FLAT encoding at +0x%x" (i*4)
     elif top7 = 0x3F then
         // VOP1: src0[8:0], op[16:9], vdst[24:17]
         let src0f = bits w0 8 0
@@ -424,7 +424,7 @@ let private opStr =
     | OpInlineFloat f   ->
         // Format with a decimal point so it matches LLVM's disasm
         // ("1.0", not "1").
-        let s = sprintf "%g" f
+        let s = Gpu.RbtCompat.formatFloat32 f
         if s.Contains "." || s.Contains "e" then s else s + ".0"
     | OpLiteral u       -> sprintf "0x%x" u
     | OpVgpr v          -> sprintf "v%d" v
@@ -537,7 +537,7 @@ let printInstr i = printInstrFor Target.Gcn3 i
 let disassemble (p: Program) : string =
     let sb = System.Text.StringBuilder()
     for k in 0 .. p.Instrs.Length - 1 do
-        sb.AppendLine(sprintf "%04x: %s" p.Offsets.[k] (printInstr p.Instrs.[k])) |> ignore
+        sb.Append(sprintf "%04x: %s" p.Offsets.[k] (printInstr p.Instrs.[k])).Append('\n') |> ignore
     sb.ToString()
 
 // --- encoder ----------------------------------------------------------------
@@ -564,7 +564,7 @@ let private encodeOperand (o: Operand) : int * uint32 option =
     | OpInlineFloat f when f = -4.0f -> 247, None
     | OpLiteral u -> 255, Some u
     | OpVgpr v when v >= 0 && v <= 255 -> 256 + v, None
-    | _ -> failwithf "encodeOperand: cannot encode %A" o
+    | _ -> failwith "encodeOperand: cannot encode operand"
 
 /// Encode one decoded instruction back to its 1- or 2-word native form.
 let private encodeInstrFor target (instr: Instr) : uint32 list =

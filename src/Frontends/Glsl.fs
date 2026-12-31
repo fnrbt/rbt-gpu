@@ -13,10 +13,9 @@ module Gpu.Glsl
 
 open System
 open System.Collections.Generic
-open System.Globalization
 open System.Text
-open System.Text.RegularExpressions
 open Gpu.Ir
+open Gpu.RbtCompat
 
 // --- Public API types -------------------------------------------------------
 
@@ -155,28 +154,74 @@ let private stripComments (src: string) : string =
             i <- i + 1
     sb.ToString()
 
+let private isIdentStart (c: char) = isAsciiLetter c || c = '_'
+let private isIdentPart (c: char) = isAsciiLetter c || isAsciiDigit c || c = '_'
+
+let private replaceDefined (macros: Dictionary<string, MacroDef>) (expr: string) : string =
+    let sb = StringBuilder(expr.Length)
+    let mutable i = 0
+    while i < expr.Length do
+        if i + 7 <= expr.Length && compareOrdinalSlice expr i "defined" 0 7 = 0 &&
+           (i = 0 || not (isIdentPart expr.[i - 1])) &&
+           (i + 7 = expr.Length || not (isIdentPart expr.[i + 7])) then
+            let mutable j = i + 7
+            while j < expr.Length && isAsciiSpace expr.[j] do j <- j + 1
+            let hasParen = j < expr.Length && expr.[j] = '('
+            if hasParen then
+                j <- j + 1
+                while j < expr.Length && isAsciiSpace expr.[j] do j <- j + 1
+            let s = j
+            if j < expr.Length && isIdentStart expr.[j] then
+                while j < expr.Length && isIdentPart expr.[j] do j <- j + 1
+                let name = expr.Substring(s, j - s)
+                let mutable k = j
+                if hasParen then
+                    while k < expr.Length && isAsciiSpace expr.[k] do k <- k + 1
+                    if k < expr.Length && expr.[k] = ')' then k <- k + 1
+                sb.Append(if macros.ContainsKey name then "1" else "0") |> ignore
+                i <- k
+            else
+                sb.Append(expr.[i]) |> ignore
+                i <- i + 1
+        else
+            sb.Append(expr.[i]) |> ignore
+            i <- i + 1
+    sb.ToString()
+
+let private replaceWordMap (body: string) (pMap: Dictionary<string, string>) : string =
+    let sb = StringBuilder(body.Length)
+    let mutable i = 0
+    while i < body.Length do
+        if isIdentStart body.[i] then
+            let s = i
+            while i < body.Length && isIdentPart body.[i] do i <- i + 1
+            let w = body.Substring(s, i - s)
+            match pMap.TryGetValue w with
+            | true, v -> sb.Append(v) |> ignore
+            | _ -> sb.Append(w) |> ignore
+        else
+            sb.Append(body.[i]) |> ignore
+            i <- i + 1
+    sb.ToString()
+
 let private evalPpExpr (macros: Dictionary<string, MacroDef>) (expr: string) : bool =
-    let expanded =
-        Regex.Replace(expr, @"defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|defined\s+([A-Za-z_][A-Za-z0-9_]*)",
-            fun m ->
-                let name = if m.Groups.[1].Success then m.Groups.[1].Value else m.Groups.[2].Value
-                if macros.ContainsKey name then "1" else "0")
+    let expanded = replaceDefined macros expr
     // Tokenize simple integer expression
     let toks = List<string>()
     let mutable i = 0
     while i < expanded.Length do
         let c = expanded.[i]
-        if Char.IsWhiteSpace c then i <- i + 1
-        elif Char.IsDigit c then
+        if isAsciiSpace c then i <- i + 1
+        elif isAsciiDigit c then
             let s = i
-            while i < expanded.Length && (Char.IsLetterOrDigit expanded.[i]) do i <- i + 1
+            while i < expanded.Length && isAsciiAlphaNum expanded.[i] do i <- i + 1
             toks.Add(expanded.Substring(s, i - s))
-        elif Char.IsLetter c || c = '_' then
+        elif isAsciiLetter c || c = '_' then
             let s = i
-            while i < expanded.Length && (Char.IsLetterOrDigit expanded.[i] || expanded.[i] = '_') do i <- i + 1
+            while i < expanded.Length && (isAsciiAlphaNum expanded.[i] || expanded.[i] = '_') do i <- i + 1
             let id = expanded.Substring(s, i - s)
             match macros.TryGetValue id with
-            | true, md when md.Params.IsNone && not (String.IsNullOrWhiteSpace md.Body) -> toks.Add(md.Body.Trim())
+            | true, md when md.Params.IsNone && not (isNullOrWs md.Body) -> toks.Add(trimWs md.Body)
             | _ -> toks.Add("0")
         elif i + 1 < expanded.Length &&
              (expanded.Substring(i, 2) = "&&" || expanded.Substring(i, 2) = "||" ||
@@ -191,8 +236,8 @@ let private evalPpExpr (macros: Dictionary<string, MacroDef>) (expr: string) : b
     let eat () = let t = peek () in p <- p + 1; t
     let parseInt (s: string) =
         try
-            if s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) then Convert.ToInt64(s.Substring 2, 16)
-            else Int64.Parse(s.TrimEnd('u', 'U', 'l', 'L'))
+            if s.Length >= 2 && s.[0] = '0' && (s.[1] = 'x' || s.[1] = 'X') then int64 (parseHexUInt64 (s.Substring 2))
+            else parseInt64Invariant (trimEndChars "uUlL" s)
         with _ -> 0L
     let rec pOr () =
         let mutable v = pAnd ()
@@ -279,9 +324,9 @@ let private expandMacros (macros: Dictionary<string, MacroDef>) (line: string) :
         let mutable i = 0
         while i < cur.Length do
             let c = cur.[i]
-            if Char.IsLetter c || c = '_' then
+            if isAsciiLetter c || c = '_' then
                 let s = i
-                while i < cur.Length && (Char.IsLetterOrDigit cur.[i] || cur.[i] = '_') do i <- i + 1
+                while i < cur.Length && (isAsciiAlphaNum cur.[i] || cur.[i] = '_') do i <- i + 1
                 let name = cur.Substring(s, i - s)
                 match macros.TryGetValue name with
                 | true, md ->
@@ -291,7 +336,7 @@ let private expandMacros (macros: Dictionary<string, MacroDef>) (line: string) :
                         changed <- true
                     | Some ps ->
                         let mutable j = i
-                        while j < cur.Length && Char.IsWhiteSpace cur.[j] do j <- j + 1
+                        while j < cur.Length && isAsciiSpace cur.[j] do j <- j + 1
                         if j < cur.Length && cur.[j] = '(' then
                             let args = List<string>()
                             let argSb = StringBuilder()
@@ -302,10 +347,10 @@ let private expandMacros (macros: Dictionary<string, MacroDef>) (line: string) :
                                 if ch = '(' then depth <- depth + 1; argSb.Append(ch) |> ignore
                                 elif ch = ')' then
                                     depth <- depth - 1
-                                    if depth = 0 then args.Add(argSb.ToString().Trim())
+                                    if depth = 0 then args.Add(trimWs (argSb.ToString()))
                                     else argSb.Append(ch) |> ignore
                                 elif ch = ',' && depth = 1 then
-                                    args.Add(argSb.ToString().Trim())
+                                    args.Add(trimWs (argSb.ToString()))
                                     argSb.Clear() |> ignore
                                 else
                                     argSb.Append(ch) |> ignore
@@ -314,11 +359,7 @@ let private expandMacros (macros: Dictionary<string, MacroDef>) (line: string) :
                                 let pMap = Dictionary<string, string>()
                                 for k in 0 .. ps.Length - 1 do
                                     pMap.[ps.[k]] <- if k < args.Count then args.[k] else ""
-                                let repl =
-                                    Regex.Replace(md.Body, @"\b([A-Za-z_][A-Za-z0-9_]*)\b", fun m ->
-                                        match pMap.TryGetValue m.Value with
-                                        | true, v -> v
-                                        | _ -> m.Value)
+                                let repl = replaceWordMap md.Body pMap
                                 sb.Append(repl) |> ignore
                                 i <- j
                                 changed <- true
@@ -337,7 +378,7 @@ let private preprocess (source: string) : string * int =
     // Join backslash-newline continuations first
     let joined = source.Replace("\r\n", "\n").Replace("\\\n", " ")
     let cleaned = stripComments joined
-    let lines = cleaned.Split('\n')
+    let lines = splitChar '\n' cleaned
     let macros = Dictionary<string, MacroDef>()
     macros.["GL_ES"] <- { Params = None; Body = "1" }
     let mutable version = 100
@@ -347,25 +388,28 @@ let private preprocess (source: string) : string * int =
         stack |> Seq.forall (fun (p, a) -> p && a)
     let out = StringBuilder(cleaned.Length)
     for rawLine in lines do
-        let trimmed = rawLine.TrimStart()
+        let trimmed = trimStartWs rawLine
         if trimmed.StartsWith("#") then
-            let dir = trimmed.Substring(1).TrimStart()
-            let m = Regex.Match(dir, @"^([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$")
-            let kw = if m.Success then m.Groups.[1].Value else ""
-            let rest = if m.Success then m.Groups.[2].Value.Trim() else ""
+            let dir = trimStartWs (trimmed.Substring(1))
+            let mutable di = 0
+            if dir.Length > 0 && isIdentStart dir.[0] then
+                while di < dir.Length && isIdentPart dir.[di] do di <- di + 1
+            let kw = dir.Substring(0, di)
+            let rest = if di < dir.Length then trimWs (dir.Substring(di)) else ""
             match kw with
             | "version" ->
-                let vm = Regex.Match(rest, @"^(\d+)")
-                if vm.Success then
-                    version <- int vm.Groups.[1].Value
+                let mutable vi = 0
+                while vi < rest.Length && isAsciiDigit rest.[vi] do vi <- vi + 1
+                if vi > 0 then
+                    version <- int (parseInt64Invariant (rest.Substring(0, vi)))
                     macros.["__VERSION__"] <- { Params = None; Body = string version }
             | "ifdef" ->
                 let parent = isActive ()
-                let cond = parent && macros.ContainsKey(rest.Split([|' '; '\t'|]).[0])
+                let cond = parent && macros.ContainsKey((splitSpaceTab rest).[0])
                 stack.Push(parent, cond)
             | "ifndef" ->
                 let parent = isActive ()
-                let cond = parent && not (macros.ContainsKey(rest.Split([|' '; '\t'|]).[0]))
+                let cond = parent && not (macros.ContainsKey((splitSpaceTab rest).[0]))
                 stack.Push(parent, cond)
             | "if" ->
                 let parent = isActive ()
@@ -383,16 +427,24 @@ let private preprocess (source: string) : string * int =
             | "endif" ->
                 if stack.Count > 0 then stack.Pop() |> ignore
             | "define" when isActive () ->
-                let fm = Regex.Match(rest, @"^([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)\s*(.*)$")
-                if fm.Success then
-                    let ps = fm.Groups.[2].Value.Split(',') |> Array.map (fun s -> s.Trim()) |> Array.filter (fun s -> s <> "") |> Array.toList
-                    macros.[fm.Groups.[1].Value] <- { Params = Some ps; Body = fm.Groups.[3].Value }
-                else
-                    let om = Regex.Match(rest, @"^([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$")
-                    if om.Success then
-                        macros.[om.Groups.[1].Value] <- { Params = None; Body = if om.Groups.[2].Success then om.Groups.[2].Value else "" }
+                let mutable ni = 0
+                if rest.Length > 0 && isIdentStart rest.[0] then
+                    while ni < rest.Length && isIdentPart rest.[ni] do ni <- ni + 1
+                if ni > 0 then
+                    let mname = rest.Substring(0, ni)
+                    if ni < rest.Length && rest.[ni] = '(' then
+                        let closeIdx = rest.IndexOf(')', ni + 1)
+                        if closeIdx > ni then
+                            let pText = rest.Substring(ni + 1, closeIdx - ni - 1)
+                            let ps = splitChar ',' pText |> Array.map trimWs |> Array.filter (fun s -> s <> "") |> Array.toList
+                            let body = if closeIdx + 1 < rest.Length then trimStartWs (rest.Substring(closeIdx + 1)) else ""
+                            macros.[mname] <- { Params = Some ps; Body = body }
+                    elif ni = rest.Length then
+                        macros.[mname] <- { Params = None; Body = "" }
+                    elif isAsciiSpace rest.[ni] then
+                        macros.[mname] <- { Params = None; Body = trimStartWs (rest.Substring(ni)) }
             | "undef" when isActive () ->
-                macros.Remove(rest.Split([|' '; '\t'|]).[0]) |> ignore
+                macros.Remove((splitSpaceTab rest).[0]) |> ignore
             | _ -> ()
             out.Append('\n') |> ignore
         elif isActive () then
@@ -419,15 +471,15 @@ let private tokenize (src: string) : Tok[] =
     let twoChar = set [ "++"; "--"; "+="; "-="; "*="; "/="; "%="; "=="; "!="; "<="; ">="; "&&"; "||"; "^^"; "<<"; ">>"; "&="; "|="; "^=" ]
     while i < n do
         let c = src.[i]
-        if Char.IsWhiteSpace c then i <- i + 1
-        elif Char.IsLetter c || c = '_' then
+        if isAsciiSpace c then i <- i + 1
+        elif isAsciiLetter c || c = '_' then
             let s = i
-            while i < n && (Char.IsLetterOrDigit src.[i] || src.[i] = '_') do i <- i + 1
+            while i < n && (isAsciiAlphaNum src.[i] || src.[i] = '_') do i <- i + 1
             let w = src.Substring(s, i - s)
             if w = "true" then toks.Add(TBool true)
             elif w = "false" then toks.Add(TBool false)
             else toks.Add(TIdent w)
-        elif Char.IsDigit c || (c = '.' && i + 1 < n && Char.IsDigit src.[i + 1]) then
+        elif isAsciiDigit c || (c = '.' && i + 1 < n && isAsciiDigit src.[i + 1]) then
             let s = i
             let mutable isFloat = false
             let mutable isHex = false
@@ -436,33 +488,33 @@ let private tokenize (src: string) : Tok[] =
                 i <- i + 2
                 while i < n && ((src.[i] >= '0' && src.[i] <= '9') || (src.[i] >= 'a' && src.[i] <= 'f') || (src.[i] >= 'A' && src.[i] <= 'F')) do i <- i + 1
             else
-                while i < n && Char.IsDigit src.[i] do i <- i + 1
+                while i < n && isAsciiDigit src.[i] do i <- i + 1
                 if i < n && src.[i] = '.' then
                     isFloat <- true
                     i <- i + 1
-                    while i < n && Char.IsDigit src.[i] do i <- i + 1
+                    while i < n && isAsciiDigit src.[i] do i <- i + 1
                 if i < n && (src.[i] = 'e' || src.[i] = 'E') then
                     isFloat <- true
                     i <- i + 1
                     if i < n && (src.[i] = '+' || src.[i] = '-') then i <- i + 1
-                    while i < n && Char.IsDigit src.[i] do i <- i + 1
+                    while i < n && isAsciiDigit src.[i] do i <- i + 1
             let mutable isUint = false
             if not isHex && i < n && (src.[i] = 'f' || src.[i] = 'F') then
                 isFloat <- true; i <- i + 1
             elif i < n && (src.[i] = 'u' || src.[i] = 'U') then
                 isUint <- true; i <- i + 1
             let raw =
-                if isHex then src.Substring(s, i - s).TrimEnd('u', 'U')
-                else src.Substring(s, i - s).TrimEnd('f', 'F', 'u', 'U')
+                if isHex then trimEndChars "uU" (src.Substring(s, i - s))
+                else trimEndChars "fFuU" (src.Substring(s, i - s))
             if isFloat then
-                toks.Add(TFloat (Single.Parse(raw, CultureInfo.InvariantCulture)))
+                toks.Add(TFloat (parseSingleInvariant raw))
             elif isHex then
-                let u = Convert.ToUInt32(raw.Substring 2, 16)
+                let u = parseHexUInt32 (raw.Substring 2)
                 if isUint then toks.Add(TUint u) else toks.Add(TInt (int32 u))
             elif isUint then
-                toks.Add(TUint (UInt32.Parse(raw, CultureInfo.InvariantCulture)))
+                toks.Add(TUint (parseUInt32Invariant raw))
             else
-                let v = Int64.Parse(raw, CultureInfo.InvariantCulture)
+                let v = parseInt64Invariant raw
                 toks.Add(TInt (int32 v))
         elif i + 2 < n && (src.Substring(i, 3) = "<<=" || src.Substring(i, 3) = ">>=") then
             toks.Add(TPunct (src.Substring(i, 3))); i <- i + 3
@@ -572,11 +624,11 @@ let private parse (toks: Tok[]) : TopDecl list =
     let expectPunct s =
         match eat () with
         | TPunct x when x = s -> ()
-        | t -> fail (sprintf "expected '%s', got %A" s t)
+        | _ -> fail (sprintf "expected '%s'" s)
     let expectIdent () =
         match eat () with
         | TIdent s -> s
-        | t -> fail (sprintf "expected identifier, got %A" t)
+        | _ -> fail "expected identifier"
     let skipQuals () =
         while (match peek () with TIdent w -> qualifierKeywords.Contains w | _ -> false) do
             p <- p + 1
@@ -590,7 +642,7 @@ let private parse (toks: Tok[]) : TopDecl list =
             | EBinary("-", a, b) -> ev a - ev b
             | EBinary("*", a, b) -> ev a * ev b
             | EBinary("/", a, b) -> ev a / ev b
-            | other -> fail (sprintf "expected constant integer array size, got %A" other)
+            | _ -> fail "expected constant integer array size"
         ev e
 
     // Expressions
@@ -666,7 +718,7 @@ let private parse (toks: Tok[]) : TopDecl list =
                 match e with
                 | EIdent name -> e <- ECall(name, args)
                 | EIndex (EIdent name, _) -> e <- ECall(name + "[]", args)
-                | _ -> fail (sprintf "invalid call target %A" e)
+                | _ -> fail "invalid call target"
             | _ -> cont <- false
         e
     and parseArgList () =
@@ -688,7 +740,7 @@ let private parse (toks: Tok[]) : TopDecl list =
             let e = parseExpr ()
             expectPunct ")"
             e
-        | t -> fail (sprintf "unexpected token in expression: %A" t)
+        | _ -> fail "unexpected token in expression"
 
     let parseOptArray () : int option =
         if tryPunct "[" then
@@ -1116,7 +1168,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let irTy =
                     match irTyOfScalarOrVec gty with
                     | Some t -> t
-                    | None -> fail (sprintf "unsupported input type %A for '%s'" gty g.Name)
+                    | None -> fail (sprintf "unsupported input type for '%s'" g.Name)
                 let locMap = if isVertex then opts.ExplicitAttribLocations else opts.VaryingLocations
                 let loc = allocLoc g.LayoutLoc locMap g.Name usedInLocs
                 inputs.Add { Name = g.Name; Location = loc; GlslTy = gty; IrTy = irTy }
@@ -1125,7 +1177,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let irTy =
                     match irTyOfScalarOrVec gty with
                     | Some t -> t
-                    | None -> fail (sprintf "unsupported output type %A for '%s'" gty g.Name)
+                    | None -> fail (sprintf "unsupported output type for '%s'" g.Name)
                 let locMap = if isVertex then opts.VaryingLocations else Map.empty
                 let loc = allocLoc g.LayoutLoc locMap g.Name usedOutLocs
                 outputs.Add { Name = g.Name; Location = loc; GlslTy = gty; IrTy = irTy }
@@ -1256,7 +1308,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | _ ->
                 match irTyOfScalarOrVec gty with
                 | Some t -> SLocal(emitAlloc t, t)
-                | None -> fail (sprintf "cannot allocate local of type %A" gty)
+                | None -> fail "cannot allocate local of unsupported type"
 
         let rec defaultRVal (gty: GlslType) : RVal =
             match gty with
@@ -1266,11 +1318,11 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | GBool -> RVal(constBool false, Scalar Bool)
             | GVec (s, n) ->
                 let z = zeroOf s
-                RVal(emitCompose (Vec(s, n)) (List.replicate n z), Vec(s, n))
+                RVal(emitCompose (Vec(s, n)) (List.init n (fun _ -> z)), Vec(s, n))
             | GMat (cols, rows) ->
                 let z = constF32 0.0f
-                let col = emitCompose (Vec(F32, rows)) (List.replicate rows z)
-                RMat (List.replicate cols (col, rows))
+                let col = emitCompose (Vec(F32, rows)) (List.init rows (fun _ -> z))
+                RMat (List.init cols (fun _ -> (col, rows)))
             | GArray (el, n) ->
                 RArray (Array.init n (fun _ -> defaultRVal el))
             | GStruct (n, fs) ->
@@ -1309,7 +1361,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                     let vid = b.Fresh()
                     b.Emit(Instr.LoadUniformOffset(vid, t, 0, binding, byteOffId))
                     RVal(vid, t)
-                | None -> fail (sprintf "cannot read uniform of type %A" gty)
+                | None -> fail "cannot read uniform of unsupported type"
 
         let outputShadows = Dictionary<int, ValueId>()
         let builtinOutShadows = Dictionary<Builtin, ValueId>()
@@ -1330,16 +1382,16 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | SBuiltinOut(btn, t) ->
                 match builtinOutShadows.TryGetValue btn with
                 | true, slot -> RVal(emitLoadLocal t slot, t)
-                | _ -> fail (sprintf "cannot read builtin output %A (no shadow slot)" btn)
+                | _ -> fail (sprintf "cannot read builtin output %s (no shadow slot)" (Print.builtin btn))
             | SUniform(binding, baseOff, gty, _) ->
                 readUniformAt binding (constI32 baseOff) gty
             | SSampler(binding, gty) ->
                 RSampler(binding, gty)
-            | _ -> fail (sprintf "cannot read storage %A" st)
+            | _ -> fail "cannot read storage"
 
         let splatScalar (v: ValueId) (s: ScalarTy) (n: int) : ValueId =
             if n = 1 then v
-            else emitCompose (Vec(s, n)) (List.replicate n v)
+            else emitCompose (Vec(s, n)) (List.init n (fun _ -> v))
 
         let castScalar (v: ValueId) (fromS: ScalarTy) (toS: ScalarTy) : ValueId =
             if fromS = toS then v
@@ -1368,7 +1420,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let cs = [ for i in 0 .. n - 1 -> castScalar (emitExtract fs id i) fs ts ]
                 emitCompose (Vec(ts, n)) cs
             | RVal(id, _), _ -> id
-            | _ -> fail (sprintf "cannot coerce %A to %A" rv targetTy)
+            | _ -> fail "cannot coerce value to target type"
 
         let rec storeStorage (st: Storage) (rv: RVal) : unit =
             match st, rv with
@@ -1388,7 +1440,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 | _ -> ()
                 b.Emit(Instr.StoreBuiltin(btn, v))
             | SMat dstCols, RMat srcCols ->
-                List.iter2 (fun (slot, _) (vid, _) -> emitStoreLocal slot vid) dstCols srcCols
+                listIter2 (fun (slot, _) (vid, _) -> emitStoreLocal slot vid) dstCols srcCols
             | SArray dstEls, RArray srcEls ->
                 for i in 0 .. min dstEls.Length srcEls.Length - 1 do
                     storeStorage dstEls.[i] srcEls.[i]
@@ -1397,7 +1449,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                     match srcFs |> List.tryFind (fun (sn, _) -> sn = fn) with
                     | Some (_, srv) -> storeStorage dstS srv
                     | None -> ()
-            | _ -> fail (sprintf "cannot store %A into %A" rv st)
+            | _ -> fail "cannot store value into target storage"
 
         let extractComponents (rv: RVal) : (ValueId * ScalarTy) list =
             match rv with
@@ -1406,7 +1458,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | RMat cols ->
                 [ for (vid, rows) in cols do
                     for i in 0 .. rows - 1 -> emitExtract F32 vid i, F32 ]
-            | _ -> fail (sprintf "cannot extract scalar components from %A" rv)
+            | _ -> fail "cannot extract scalar components"
 
         let applyBinary (op: string) (lhs: RVal) (rhs: RVal) : RVal =
             // Matrix multiplication & ops
@@ -1450,7 +1502,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 RMat [ for (c, r) in cols -> emitBin (Vec(F32, r)) bop sv c, r ]
             | ("+" | "-"), RMat aCols, RMat bCols ->
                 let bop = if op = "+" then BinOp.Add else BinOp.Sub
-                RMat (List.map2 (fun (a, r) (c, _) -> emitBin (Vec(F32, r)) bop a c, r) aCols bCols)
+                RMat (listMap2 (fun (a, r) (c, _) -> emitBin (Vec(F32, r)) bop a c, r) aCols bCols)
             | _, RVal(lv, lt), RVal(rv, rt) ->
                 if op = "," then rhs
                 else
@@ -1511,7 +1563,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                             RVal(acc, Scalar Bool)
                         else RVal(res, bTy)
                 | _ -> fail (sprintf "unsupported binary op '%s'" op)
-            | _ -> fail (sprintf "unsupported binary op '%s' on %A and %A" op lhs rhs)
+            | _ -> fail (sprintf "unsupported binary op '%s'" op)
 
         let constructType (name: string) (args: RVal list) : RVal option =
             match name with
@@ -1530,7 +1582,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let vals =
                     if comps.Length = 1 then
                         let (v, fs) = comps.Head
-                        List.replicate n (castScalar v fs ts)
+                        List.init n (fun _ -> castScalar v fs ts)
                     elif comps.Length >= n then
                         comps |> List.take n |> List.map (fun (v, fs) -> castScalar v fs ts)
                     else
@@ -1570,7 +1622,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 match structDefs.TryGetValue other with
                 | true, fields ->
                     if args.Length <> fields.Length then fail (sprintf "struct %s expects %d args" other fields.Length)
-                    Some (RStruct(other, List.map2 (fun (fn, _) v -> fn, v) fields args))
+                    Some (RStruct(other, listMap2 (fun (fn, _) v -> fn, v) fields args))
                 | _ -> None
 
         let matTranspose (cols: (ValueId * int) list) : RVal =
@@ -1646,7 +1698,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                     else
                         let cs = [ for ch in m -> emitExtract s id (swizzleIdx ch) ]
                         RVal(emitCompose (Vec(s, m.Length)) cs, Vec(s, m.Length))
-                | other -> fail (sprintf "cannot access member '.%s' on %A" m other)
+                | _ -> fail (sprintf "cannot access member '.%s'" m)
             | EIndex (target, idxE) ->
                 let idxV = evalExpr idxE
                 let idxI = coerceTy idxV (Scalar I32)
@@ -1684,7 +1736,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                             let eq = emitBin (Scalar Bool) BinOp.Eq idxI (constI32 i)
                             acc <- emitSelect (Scalar s) eq (emitExtract s vid i) acc
                         RVal(acc, Scalar s)
-                | other -> fail (sprintf "cannot index %A" other)
+                | _ -> fail "cannot index value"
             | EUnary (op, inner) ->
                 match op with
                 | "++" | "--" ->
@@ -1722,7 +1774,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 | RVal(_, tt), RVal(_, _) ->
                     RVal(emitSelect tt cv (coerceTy tv tt) (coerceTy fv tt), tt)
                 | RMat tcs, RMat fcs ->
-                    RMat (List.map2 (fun (tc, r) (fc, _) -> emitSelect (Vec(F32, r)) cv tc fc, r) tcs fcs)
+                    RMat (listMap2 (fun (tc, r) (fc, _) -> emitSelect (Vec(F32, r)) cv tc fc, r) tcs fcs)
                 | _ -> fail "ternary operands must have compatible types"
             | EAssign (op, lhs, rhs) ->
                 let rv = evalExpr rhs
@@ -1750,7 +1802,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 let argVals = argExprs |> List.map evalExpr
                 pushScope ()
                 let outBindings = List<Expr * Storage>()
-                List.iter2 (fun (pq, ptyName, pname, parr) (aExpr, aVal) ->
+                listIter2 (fun (pq, ptyName, pname, parr) (aExpr, aVal) ->
                     let baseT = resolveTyName structDefs ptyName
                     let pt = match parr with Some n when n > 0 -> GArray(baseT, n) | _ -> baseT
                     if isSampler pt then
@@ -1762,7 +1814,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                         if pq <> POut then storeStorage slot aVal
                         defineVar pname slot
                         if pq = POut || pq = PInOut then outBindings.Add(aExpr, slot)
-                ) fn.Params (List.zip argExprs argVals)
+                ) fn.Params (listZip argExprs argVals)
                 returnSlotStack.Push(retSlot, Some flagSlot)
                 execStmtList fn.Body
                 returnSlotStack.Pop() |> ignore
@@ -2089,8 +2141,8 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                                 let curC = emitExtract s v i
                                 v <- emitInsert vt v i (emitSelect (Scalar s) eq sv curC)
                             storeStorage st (RVal(v, vt))
-                    | _ -> fail (sprintf "invalid indexed assignment target %A" target)
-            | _ -> fail (sprintf "invalid assignment target %A" lhs)
+                    | _ -> fail "invalid indexed assignment target"
+            | _ -> fail "invalid assignment target"
 
         and resolveLStorage (e: Expr) : Storage =
             match e with
@@ -2110,7 +2162,7 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 | SArray els, EInt i -> els.[i]
                 | SMat cols, EInt i -> SLocal(fst cols.[i], Vec(F32, snd cols.[i]))
                 | _ -> fail "nested dynamic lvalue indexing unsupported"
-            | _ -> fail (sprintf "invalid lvalue %A" e)
+            | _ -> fail "invalid lvalue"
 
         and captureBlock (f: unit -> unit) : Block =
             let outer = b.Take()

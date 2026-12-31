@@ -7,6 +7,7 @@ open System
 open System.Collections.Generic
 open Gpu
 open Gpu.Ir
+open Gpu.RbtCompat
 open Gpu.Intel
 open Gpu.Intel.Gen12Emu
 open Rbt.Gpu.Device
@@ -15,6 +16,76 @@ open Rbt.Gpu.HardwareRender
 // --- Intel raw BO / submit transport ----------------------------------------
 
 type ComputeBo = { Id: uint64; GpuVa: uint64; Size: uint64 }
+
+type private HardwareComputePass
+    (
+        setPipeline: GpuComputePipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        dispatchWorkgroups: uint32 -> uint32 -> uint32 -> unit,
+        endPass: unit -> unit
+    ) =
+    interface IGpuComputePass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(i, g) = setBindGroup i g
+        member _.DispatchWorkgroups(x, y, z) = dispatchWorkgroups x y z
+        member _.End() = endPass ()
+
+type private HardwareRenderPass
+    (
+        setPipeline: GpuRenderPipeline -> unit,
+        setBindGroup: uint32 -> GpuBindGroup -> unit,
+        setVertexBuffer: uint32 -> GpuBuffer -> uint64 -> unit,
+        setIndexBuffer: GpuBuffer -> IndexFormat -> uint64 -> unit,
+        setViewport: float32 -> float32 -> float32 -> float32 -> float32 -> float32 -> unit,
+        setScissorRect: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        setBlendConstant: Color4 -> unit,
+        setStencilReference: uint32 -> unit,
+        draw: uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        drawIndexed: uint32 -> uint32 -> uint32 -> int32 -> uint32 -> unit,
+        endPass: unit -> unit
+    ) =
+    interface IGpuRenderPass with
+        member _.SetPipeline p = setPipeline p
+        member _.SetBindGroup(i, g) = setBindGroup i g
+        member _.SetVertexBuffer(i, b, off) = setVertexBuffer i b off
+        member _.SetIndexBuffer(b, fmt, off) = setIndexBuffer b fmt off
+        member _.SetViewport(x, y, w, h, n, f) = setViewport x y w h n f
+        member _.SetScissorRect(x, y, w, h) = setScissorRect x y w h
+        member _.SetBlendConstant c = setBlendConstant c
+        member _.SetStencilReference r = setStencilReference r
+        member _.Draw(n, m, v, i) = draw n m v i
+        member _.DrawIndexed(n, m, v, b, i) = drawIndexed n m v b i
+        member _.End() = endPass ()
+
+type private HardwareCommandEncoder
+    (
+        beginComputePass: string -> IGpuComputePass,
+        beginRenderPass: RenderPassDescriptor -> IGpuRenderPass,
+        prepareSampledTexture: GpuTexture -> unit,
+        copyBufferToBuffer: GpuBuffer -> uint64 -> GpuBuffer -> uint64 -> uint64 -> unit,
+        copyBufferToTexture: GpuBuffer -> uint64 -> uint32 -> GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> unit,
+        copyTextureToBuffer: GpuTexture -> uint32 -> uint32 -> uint32 -> uint32 -> GpuBuffer -> uint64 -> uint32 -> unit,
+        copyTextureToTexture: GpuTexture -> GpuTexture -> uint32 -> uint32 -> unit,
+        finish: unit -> GpuCommandBuffer
+    ) =
+    interface IGpuCommandEncoder with
+        member _.BeginComputePass s = beginComputePass s
+        member _.BeginRenderPass d = beginRenderPass d
+        member _.PrepareSampledTexture t = prepareSampledTexture t
+        member _.CopyBufferToBuffer(src, so, dst, dest, size) = copyBufferToBuffer src so dst dest size
+        member _.CopyBufferToTexture(src, off, pitch, dst, x, y, w, h) = copyBufferToTexture src off pitch dst x y w h
+        member _.CopyTextureToBuffer(src, x, y, w, h, dst, off, pitch) = copyTextureToBuffer src x y w h dst off pitch
+        member _.CopyTextureToTexture(src, dst, w, h) = copyTextureToTexture src dst w h
+        member _.Finish() = finish ()
+
+type private DelegateEuMemory
+    (
+        readFn: uint64 -> byte[] -> int -> int -> bool,
+        writeFn: uint64 -> byte[] -> int -> int -> bool
+    ) =
+    interface IEuMemory with
+        member _.Read(va, buf, off, len) = readFn va buf off len
+        member _.Write(va, buf, off, len) = writeFn va buf off len
 
 type IntelDispatchDesc = {
     GfxVersion: int
@@ -97,15 +168,14 @@ let private promoteLocals (k: Kernel) : Kernel =
                 | true, cur when cur >= 0 -> remap.[v] <- cur
                 | _ -> out.Add(Instr.LoadLocal(v, t, slot))
             | Instr.If(c, t, e) ->
-                let saved = Dictionary<ValueId, ValueId>(slotVal)
+                let saved = Dictionary<ValueId, ValueId>()
+                for kv in slotVal do saved.[kv.Key] <- kv.Value
                 let t' = rwBlock t
-                let tEnd = Dictionary<ValueId, ValueId>(slotVal)
                 slotVal.Clear()
                 for kv in saved do slotVal.[kv.Key] <- kv.Value
                 let e' = rwBlock e
                 out.Add(Instr.If(mapV c, t', e'))
                 // Keep slots unchanged across branches for straight-line code
-                let _ = tEnd
                 slotVal.Clear()
                 for kv in saved do slotVal.[kv.Key] <- kv.Value
             | Instr.Loop bd ->
@@ -263,7 +333,13 @@ let private result f =
 type BufferComputeDevice<'Kernel,'Dispatch> internal
     (transport: IComputeTransport<'Dispatch>, name: string, compile: Kernel -> Result<'Kernel, string>,
      pack: 'Kernel -> int * int * int -> BindingMap -> 'Dispatch, render: bool) =
+#if RBT
+    let prefix =
+        deviceId <- deviceId + 1L
+        uint64 deviceId <<< 32
+#else
     let prefix = uint64 (Threading.Interlocked.Increment(&deviceId)) <<< 32
+#endif
     let mutable nextId = 0u
     let mutable disposed = false
     let check () = if disposed then raise (ObjectDisposedException name)
@@ -399,21 +475,21 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                     pixels kernel (int (bytes/4UL)*int rows) bindings
                 else
                     // Byte-granular copies and pointwise-only devices use BO transfers.
-                    require (bytes <= uint64 Array.MaxLength) "Transfer row too large"
+                    require (bytes <= uint64 maxArrayLength) "Transfer row too large"
                     cmd.Steps.Add(fun () ->
                         wait ()
                         let row = Array.zeroCreate<byte> (int bytes)
                         for y = 0 to int rows-1 do
                             transport.ReadBo(src.Bo,so+uint64 y*srcPitch,row)
                             transport.WriteBo(dst.Bo,dest+uint64 y*dstPitch,row))
-        { new IGpuCommandEncoder with
-            member _.BeginComputePass _ =
+        HardwareCommandEncoder(
+            (fun _ ->
                 let active,finish,bind,resources = start ()
                 let mutable current = Option.None
-                { new IGpuComputePass with
-                    member _.SetPipeline p = active (); current <- Some (get pipes p.Id)
-                    member _.SetBindGroup(i,g) = bind (i,g)
-                    member _.DispatchWorkgroups(x,y,z) =
+                HardwareComputePass(
+                    (fun p -> active (); current <- Some (get pipes p.Id)),
+                    (fun i g -> bind (i,g)),
+                    (fun x y z ->
                         active ()
                         let kernel,expected,entries = match current with Some p -> p | _ -> invalidOp "Missing compute pipeline"
                         require (max x (max y z) <= uint32 Int32.MaxValue) "Workgroup count overflow"
@@ -425,9 +501,9 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                                 let length = if size = 0UL then memory.Size-off else size
                                 bindings.Add(struct (set,binding),struct (memory.Bo.GpuVa+off,length))
                             | _ -> invalidOp "Compute requires buffer bindings")
-                        if x <> 0u && y <> 0u && z <> 0u then dispatch kernel (int x,int y,int z) bindings
-                    member _.End() = finish () }
-            member _.BeginRenderPass desc =
+                        if x <> 0u && y <> 0u && z <> 0u then dispatch kernel (int x,int y,int z) bindings),
+                    (fun () -> finish ())) :> IGpuComputePass),
+            (fun desc ->
                 graphics ()
                 idle ()
                 require (desc.ColorAttachments.Length <= 1) "Multiple color attachments are unsupported"
@@ -452,7 +528,7 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                     if a.LoadOp = LoadOp.Clear then clear image (packedColor image.Desc.Format a.ClearValue)
                 | _ -> ()
                 match depth,desc.DepthStencilAttachment with
-                | Some image,Some a when a.DepthLoadOp = LoadOp.Clear -> clear image (BitConverter.SingleToUInt32Bits a.DepthClearValue)
+                | Some image,Some a when a.DepthLoadOp = LoadOp.Clear -> clear image (singleToUInt32Bits a.DepthClearValue)
                 | _ -> ()
                 let mutable current = Option.None
                 let mutable viewport = 0.f,0.f,single width,single height,0.f,1.f
@@ -524,69 +600,69 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                               First = int first; BaseVertex = baseVertex; FirstInstance = int firstInstance }
                         let kernel = cache pipeline.Variants state (ShaderRaster.drawKernel >> compileKernel)
                         pixels kernel (width*height) bindings
-                { new IGpuRenderPass with
-                    member _.SetPipeline p =
+                HardwareRenderPass(
+                    (fun p ->
                         active ()
                         let pipeline = get renders p.Id
                         let d = pipeline.Desc
                         require (d.Targets.Length = Option.count color && Option.forall (fun (t: Image) -> d.Targets[0].Format = t.Desc.Format) color) "Mismatched color attachment"
                         require (d.DepthStencil.IsNone || depth.IsSome) "Missing depth attachment"
-                        current <- Some pipeline
-                    member _.SetBindGroup(i,g) = bind (i,g)
-                    member _.SetVertexBuffer(i,b,off) =
+                        current <- Some pipeline),
+                    (fun i g -> bind (i,g)),
+                    (fun i b off ->
                         active ()
                         require (off % 4UL = 0UL) "Misaligned vertex offset"
-                        vertices[i] <- slice b off BufferUsage.Vertex
-                    member _.SetIndexBuffer(b,fmt,off) =
+                        vertices[i] <- slice b off BufferUsage.Vertex),
+                    (fun b fmt off ->
                         active ()
                         require (off % indexSize fmt = 0UL) "Misaligned index offset"
-                        indices <- Some(fmt,slice b off BufferUsage.Index)
-                    member _.SetViewport(x,y,w,h,n,f) =
+                        indices <- Some(fmt,slice b off BufferUsage.Index)),
+                    (fun x y w h n f ->
                         active ()
-                        require (Single.IsFinite x && Single.IsFinite y && Single.IsFinite w && Single.IsFinite h && w > 0.f && h > 0.f && n >= 0.f && n <= 1.f && f >= 0.f && f <= 1.f) "Invalid viewport"
-                        viewport <- x,y,w,h,n,f
-                    member _.SetScissorRect(x,y,w,h) =
+                        require (singleIsFinite x && singleIsFinite y && singleIsFinite w && singleIsFinite h && w > 0.f && h > 0.f && n >= 0.f && n <= 1.f && f >= 0.f && f <= 1.f) "Invalid viewport"
+                        viewport <- x,y,w,h,n,f),
+                    (fun x y w h ->
                         active ()
                         region target x y w h |> ignore
-                        scissor <- int x,int y,int w,int h
-                    member _.SetBlendConstant c = active (); blend <- c
+                        scissor <- int x,int y,int w,int h),
+                    (fun c -> active (); blend <- c),
                     // No stencil format or stencil test is enabled by these pipelines.
-                    member _.SetStencilReference _ = active ()
-                    member _.Draw(n,m,v,i) = draw false n m v 0 i
-                    member _.DrawIndexed(n,m,v,b,i) = draw true n m v b i
-                    member _.End() = finish () }
-            member _.PrepareSampledTexture t =
+                    (fun _ -> active ()),
+                    (fun n m v i -> draw false n m v 0 i),
+                    (fun n m v b i -> draw true n m v b i),
+                    (fun () -> finish ())) :> IGpuRenderPass),
+            (fun t ->
                 // Linear BOs require no image-layout transition on this ordered queue.
                 idle ()
-                useTexture t TextureUsage.TextureBinding |> ignore
-            member _.CopyBufferToBuffer(src,so,dst,dest,size) =
+                useTexture t TextureUsage.TextureBinding |> ignore),
+            (fun src so dst dest size ->
                 idle ()
                 let s,d = useBuffer src BufferUsage.CopySrc,useBuffer dst BufferUsage.CopyDst
                 range s so size
                 range d dest size
                 require (src <> dst || so+size <= dest || dest+size <= so) "Overlapping buffer copy"
-                copy s so size d dest size size 1u
-            member _.CopyBufferToTexture(src,off,pitch,dst,x,y,w,h) =
+                copy s so size d dest size size 1u),
+            (fun src off pitch dst x y w h ->
                 idle ()
                 let s,d = useBuffer src BufferUsage.CopySrc,useTexture dst TextureUsage.CopyDst
                 let dest,dp = region d.Desc x y w h
-                copy s off (uint64 pitch) d.Memory dest dp (uint64 w*4UL) h
-            member _.CopyTextureToBuffer(src,x,y,w,h,dst,off,pitch) =
+                copy s off (uint64 pitch) d.Memory dest dp (uint64 w*4UL) h),
+            (fun src x y w h dst off pitch ->
                 idle ()
                 let s,d = useTexture src TextureUsage.CopySrc,useBuffer dst BufferUsage.CopyDst
                 let so,sp = region s.Desc x y w h
-                copy s.Memory so sp d off (uint64 pitch) (uint64 w*4UL) h
-            member _.CopyTextureToTexture(src,dst,w,h) =
+                copy s.Memory so sp d off (uint64 pitch) (uint64 w*4UL) h),
+            (fun src dst w h ->
                 idle ()
                 let s,d = useTexture src TextureUsage.CopySrc,useTexture dst TextureUsage.CopyDst
                 require (src <> dst && s.Desc.Format = d.Desc.Format) "Incompatible texture copy"
                 let so,sp = region s.Desc 0u 0u w h
                 let dest,dp = region d.Desc 0u 0u w h
-                copy s.Memory so sp d.Memory dest dp (uint64 w*4UL) h
-            member _.Finish() =
+                copy s.Memory so sp d.Memory dest dp (uint64 w*4UL) h),
+            (fun () ->
                 idle ()
                 finished <- true
-                { Id = add cmdBufs cmd } }
+                { Id = add cmdBufs cmd })) :> IGpuCommandEncoder
 
     interface IGpuDevice with
         member _.DeviceName = sprintf "%s (%s)" name transport.DeviceName
@@ -594,8 +670,11 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
             require (d.Usage <> BufferUsage.None && uint32 d.Usage <= 127u) "Invalid buffer usage"
             { Id = add buffers (d.Usage,allocate d.Size) }
         member _.DestroyBuffer b =
-            let mutable removed = Unchecked.defaultof<BufferUsage * Allocation>
-            if buffers.Remove(b.Id,&removed) then transport.FreeBo (snd removed).Bo
+            match buffers.TryGetValue b.Id with
+            | true, removed ->
+                buffers.Remove b.Id |> ignore
+                transport.FreeBo (snd removed).Bo
+            | _ -> ()
         member _.WriteBuffer(b,off,data) =
             let memory = buffer b BufferUsage.CopyDst
             range memory off (uint64 data.Length)
@@ -615,8 +694,11 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
             require (d.Usage <> TextureUsage.None && uint32 d.Usage <= 31u && d.Usage &&& TextureUsage.StorageBinding = TextureUsage.None) "Invalid texture usage"
             { Id = add images { Memory = allocate (uint64 d.Width*uint64 d.Height*4UL); Desc = d } }
         member _.DestroyTexture t =
-            let mutable image = Unchecked.defaultof<Image>
-            if images.Remove(t.Id,&image) then transport.FreeBo image.Memory.Bo
+            match images.TryGetValue t.Id with
+            | true, image ->
+                images.Remove t.Id |> ignore
+                transport.FreeBo image.Memory.Bo
+            | _ -> ()
         member _.WriteTexture(t,data,pitch,w,h) =
             let image = texture t TextureUsage.CopyDst
             let _,dp = region image.Desc 0u 0u w h
@@ -643,9 +725,9 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
         member _.CreateShaderModule d =
             let decoded =
                 match d.Source with
-                | IrKernel k -> Validate.kernel k |> Result.map (fun () -> k)
+                | IrKernel k -> Validate.kernel k |> resultMap (fun () -> k)
                 | IrBytes bytes -> IrBinary.decode bytes
-            decoded |> Result.map (fun k -> { Id = add shaders k } : GpuShaderModule)
+            decoded |> resultMap (fun k -> { Id = add shaders k } : GpuShaderModule)
         member _.DestroyShaderModule s = shaders.Remove s.Id |> ignore
         member _.CreateBindGroupLayout d =
             let seen = HashSet<uint32>()
@@ -759,19 +841,18 @@ type IntelGen12Device(transport: IComputeTransport<IntelDispatchDesc>, ?options:
     inherit IntelComputeDevice(transport, "IntelGen12", IntelBackend.compileKernelWith (defaultArg options IntelBackend.defaultOptions))
 
 let private amdDispatch (g: AmdBackend.CompiledKernel) groups buffers =
-    let bindings = groupZero buffers
-    Array.sortInPlaceBy (fun (binding, _, _) -> binding) bindings
+    let bindings = groupZero buffers |> Array.sortBy (fun (binding, _, _) -> binding)
     match AmdBackend.validateDispatch g.Metadata groups bindings with
     | Error e -> invalidArg "dispatch" e
     | Ok () ->
         let args = Array.zeroCreate<byte> g.Metadata.KernargBytes
         for binding, va, _ in bindings do
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(args.AsSpan(8 * binding), va)
+            writeU64LE args (8 * binding) va
         { Kernel = g; Workgroups = groups; Kernargs = args; Buffers = bindings }
 
 type AmdGcnDevice(target, transport) =
     inherit BufferComputeDevice<AmdBackend.CompiledKernel,AmdDispatchDesc>(
-        transport, sprintf "AMD %A" target, normalizeAmdKernel >> AmdBackend.compile target, amdDispatch, false)
+        transport, (match target with AmdGcn3.Target.Gcn3 -> "AMD Gcn3" | AmdGcn3.Target.Gcn4 -> "AMD Gcn4" | AmdGcn3.Target.Gcn5 -> "AMD Gcn5"), normalizeAmdKernel >> AmdBackend.compile target, amdDispatch, false)
 
 let private rdnaDispatch (program: Rdna.Program) groups (buffers: BindingMap) =
     let resolve resource =
@@ -850,10 +931,7 @@ type IntelEmuTransport internal (gfxVersion: int, strict: bool) =
             | _ -> ok <- false
         ok
 
-    let euMem =
-        { new IEuMemory with
-            member _.Read(va, buf, off, len) = memRead va buf off len
-            member _.Write(va, buf, off, len) = memWrite va buf off len }
+    let euMem = DelegateEuMemory(memRead, memWrite) :> IEuMemory
 
     interface IComputeTransport<IntelDispatchDesc> with
         member _.DeviceName = name
@@ -892,16 +970,16 @@ type IntelEmuTransport internal (gfxVersion: int, strict: bool) =
             let rss = Array.zeroCreate<byte> 64
             mapPages ssBase 0x5000
             for (bti, va, size) in desc.Buffers do
-                Array.Clear rss
+                for k = 0 to rss.Length - 1 do rss.[k] <- 0uy
                 let n = uint32 (max 1UL size) - 1u
-                let put k (v: uint32) = BitConverter.TryWriteBytes(Span<byte>(rss, 4 * k, 4), v) |> ignore
+                let put k (v: uint32) = writeU32LE rss (4 * k) v
                 put 0 ((4u <<< 29) ||| (511u <<< 18)) // SURFTYPE_BUFFER, RAW
                 put 2 ((n &&& 0x7Fu) ||| (((n >>> 7) &&& 0x3FFFu) <<< 16))
                 put 3 (((n >>> 21) &&& 0x7FFu) <<< 21)
                 put 8 (uint32 va); put 9 (uint32 (va >>> 32))
                 let ssOff = 0x1000 + 64 * bti
                 memWrite (ssBase + uint64 ssOff) rss 0 64 |> ignore
-                BitConverter.TryWriteBytes(Span<byte>(bt, 4 * bti, 4), uint32 ssOff) |> ignore
+                writeU32LE bt (4 * bti) (uint32 ssOff)
             memWrite ssBase bt 0 bt.Length |> ignore
 
             let (lx, ly, lz) = desc.LocalSize
@@ -939,7 +1017,7 @@ type IntelEmuTransport internal (gfxVersion: int, strict: bool) =
                 for t in 0 .. nThreads - 1 do
                     let off = desc.CrossThreadRegs * 32 + t * desc.PerThreadRegs * 32 + 4 * desc.SubgroupIdIndex
                     if off + 4 <= curbe.Length then
-                        BitConverter.TryWriteBytes(Span<byte>(curbe, off, 4), uint32 t) |> ignore
+                        writeU32LE curbe off (uint32 t)
 
             let (gx, gy, gz) = desc.Workgroups
             for z in 0 .. gz - 1 do
@@ -950,7 +1028,7 @@ type IntelEmuTransport internal (gfxVersion: int, strict: bool) =
                                 let grf = Gen12Payload.computeThreadGrf st (uint32 x) (uint32 y) (uint32 z) t curbe
                                 if desc.GenerateLocalX then
                                     for lane = 0 to desc.Simd - 1 do
-                                        BitConverter.TryWriteBytes(grf.AsSpan(32 + 2 * lane, 2), uint16 (t * desc.Simd + lane)) |> ignore
+                                        writeU16LE grf (32 + 2 * lane) (uint16 (t * desc.Simd + lane))
                                 { Grf = grf
                                   ChannelMask = Gen12Payload.channelMask desc.Simd groupSize t })
                         match execute euMem st threads 50_000_000L with
@@ -1008,11 +1086,11 @@ type AmdEmuTransport(?arenaBytes: int) =
 
         member _.WriteBo(bo, offset, data) =
             let off = int (bo.GpuVa - mem.Base + offset)
-            Buffer.BlockCopy(data, 0, mem.Bytes, off, data.Length)
+            Array.blit data 0 mem.Bytes off data.Length
 
         member _.ReadBo(bo, offset, dst) =
             let off = int (bo.GpuVa - mem.Base + offset)
-            Buffer.BlockCopy(mem.Bytes, off, dst, 0, dst.Length)
+            Array.blit mem.Bytes off dst 0 dst.Length
 
         member _.SubmitDispatch(desc) =
             let prog = AmdGcn3.decodeFor desc.Kernel.Metadata.Target desc.Kernel.Words

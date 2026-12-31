@@ -1,7 +1,7 @@
 // Stencil state and references on the VirGL wire. Expected words are literals worked out
 // from virgl_protocol.h and p_defines.h. No binaries, driver, renderer or VM required.
 // dotnet fsi --exec tests/VirglStencilEncoding.fsx
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Core/IrBinary.fs"
 #load "../src/Core/Device.fs"
 #load "../src/Backends/Virgl.fs"

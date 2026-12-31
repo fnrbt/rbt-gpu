@@ -35,9 +35,9 @@ module Rbt.Gpu.Frontends.VirglWorker
 // refuse it. SUBMIT never reports it as a target.
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
 open System.Diagnostics
+open Gpu.RbtCompat
 open Rbt.Gpu.Render
 open Rbt.Gpu.Frontends.VirglState
 
@@ -89,10 +89,10 @@ let private Invalid = 1u
 let private Terminal = 2u
 
 let private word (bytes: byte[]) (at: int) : uint32 =
-    BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, at, 4))
+    readU32LE bytes at
 
 let private put (bytes: byte[]) (at: int) (value: uint32) : unit =
-    BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(bytes, at, 4), value)
+    writeU32LE bytes at value
 
 let private ofWords (words: uint32[]) : byte[] =
     let bytes = Array.zeroCreate<byte> (4 * words.Length)
@@ -142,7 +142,7 @@ type private Slot =
 [<Sealed>]
 type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let mutable nextSequence = 2UL // OPEN was the first
-    let mutable started = Stopwatch.GetTimestamp()
+    let mutable started = getTimestamp ()
     let mutable pushed = 0UL
     let mutable waited = 0UL
 
@@ -160,8 +160,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let wait (serial: uint64) (_: uint64) : Result<Service.Output, string> option =
         if serial <> waited + 1UL || serial > pushed then Some(Error "Render completion out of order")
         else
-            let elapsed = Stopwatch.GetElapsedTime started
-            let spent = uint64 elapsed.Ticks * 100UL
+            let spent = elapsedNs started
             match lane.Wait serial (if spent >= DeadlineNs then 0UL else DeadlineNs - spent) with
             | None -> Some(Error "Render lane timed out")
             | completion ->
@@ -393,7 +392,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         let expected = (uint64 sequence = nextSequence)
         if expected then
             nextSequence <- nextSequence + 1UL // Never matches again after the last one.
-            started <- Stopwatch.GetTimestamp()
+            started <- getTimestamp ()
         expected
 
     /// Run an admitted request, other than a valid CLOSE of the last context.
@@ -413,7 +412,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     /// Dispose the contexts and the presenter, release every lease and close the lane, in that
     /// order and whatever fails. False if the lane failed. Other exceptions propagate.
     member _.Retire() : bool =
-        started <- Stopwatch.GetTimestamp()
+        started <- getTimestamp ()
         let mutable released = false
         let mutable idled = false
         let mutable unleased = true
@@ -423,7 +422,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
             finally
                 // All that this can raise is a failure to idle.
                 try
-                    (presenter :> IDisposable).Dispose()
+                    presenter.Close()
                     idled <- true
                 with :? InvalidOperationException -> ()
         finally

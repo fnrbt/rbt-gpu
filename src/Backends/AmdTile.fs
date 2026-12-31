@@ -3,14 +3,14 @@
 module Gpu.AmdTile
 
 open System
-open System.Buffers.Binary
+open Gpu.RbtCompat
 open Gpu.AmdGcn3
 
 exception private Unsupported of string
 let private reject reason = raise (Unsupported reason)
 
 let private export (p: Rdna.Program) =
-    let words = Runtime.InteropServices.MemoryMarshal.Cast<byte,uint32>(p.Code.AsSpan()).ToArray()
+    let words = bytesToUInt32Array p.Code
     let program =
         try decodeFor Target.Gcn5 words
         with Failure message -> reject message
@@ -27,7 +27,7 @@ let private export (p: Rdna.Program) =
             | OpVgpr v -> reg v, 0u
             | OpLiteral x -> 255u, x
             | OpInlineInt x -> 255u, uint32 x
-            | OpInlineFloat x -> 255u, BitConverter.SingleToUInt32Bits x
+            | OpInlineFloat x -> 255u, singleToUInt32Bits x
             | _ -> reject "scalar register in pixel arithmetic"
         let rhs = if op = 1u then 0u else reg b
         ops.Add(struct (op ||| (uint32 d <<< 8) ||| (src <<< 16) ||| (rhs <<< 24), literal))
@@ -60,13 +60,13 @@ let private export (p: Rdna.Program) =
         | Instr.VMulF32(d,a,b) -> emit 9u d a b
         | Instr.VMinF32(d,a,b) -> emit 10u d a b
         | Instr.VMaxF32(d,a,b) -> emit 11u d a b
-        | _ -> reject $"unsupported tile instruction {ins}"
+        | _ -> reject "unsupported tile instruction"
     if not ended then reject "incomplete tile program"
     // Verify the compiler's address expression over the entire domain, not a
     // sample. Replacing it with the driver's fixed address must be equivalent.
     let mem: AmdEmu.Memory = { Base = 0x100000000UL; Bytes = Array.zeroCreate 1280 }
     let args = Rdna.packKernargs p (1,1,1) (fun _ -> mem.Base + 256UL)
-    args.CopyTo(mem.Bytes,0)
+    Array.blit args 0 mem.Bytes 0 args.Length
     let mutable hash = 0x811c9dc5u
     let wave = AmdEmu.initWave()
     for group = 0 to 3 do
@@ -75,13 +75,13 @@ let private export (p: Rdna.Program) =
         for lane = 0 to 63 do
             wave.Vgpr[lane,0] <- uint32 (lane % 16)
             wave.Vgpr[lane,1] <- uint32 (group*4 + lane/16)
-        AmdEmu.run wave mem program program.Instrs.Length |> Result.defaultWith reject |> ignore
+        AmdEmu.run wave mem program program.Instrs.Length |> resultDefaultWith reject |> ignore
         for lane = 0 to 63 do
             let offset = (group*64 + lane)*4
             if wave.Vgpr[lane,address] <> uint32 offset then reject "expected row-major one-pixel-per-lane output"
-            hash <- (hash ^^^ BitConverter.ToUInt32(mem.Bytes,256+offset)) * 16777619u
+            hash <- (hash ^^^ readU32LE mem.Bytes (256+offset)) * 16777619u
     let packet = Array.zeroCreate<byte> (12 + ops.Count*8)
-    let put (at: int) value = BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(at),value)
+    let put (at: int) value = writeU32LE packet at value
     put 0 0x31544756u // VGT1: magic, result VGPR, FNV32, pairs of op/dst/src/rhs and immediate
     put 4 (uint32 result)
     put 8 hash
@@ -97,5 +97,5 @@ let compile (kernel: Ir.Kernel) =
     if kernel.Stage <> Ir.Compute(16,16,1) || kernel.SharedBytes <> 0 || kernel.Buffers.Length <> 1 || not kernel.Uniforms.IsEmpty then
         Error "expected one output buffer, 16x16 local size, no LDS or uniforms"
     else
-        Rdna.compile Rdna.Gfx902 kernel |> Result.bind (fun program ->
+        Rdna.compile Rdna.Gfx902 kernel |> resultBind (fun program ->
             try Ok (export program) with Unsupported reason -> Error reason)

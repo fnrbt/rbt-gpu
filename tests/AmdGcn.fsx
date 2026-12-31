@@ -1,5 +1,5 @@
 // dotnet fsi tests/AmdGcn.fsx
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "Rbt.Gpu.Tests/IrKernels.fs"
 #load "../src/Backends/AmdGcn3.fs"
 #load "../src/Backends/AmdEmu.fs"

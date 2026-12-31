@@ -1,10 +1,13 @@
 module internal Rbt.Gpu.Software.Raster
 
 open System
+#if !RBT
 open System.Numerics
+#endif
 open System.Collections.Generic
 open Rbt.Gpu.Device
 open Gpu.Ir
+open Gpu.RbtCompat
 open Rbt.Gpu.Software.Memory
 open Rbt.Gpu.Software.Shader
 open Rbt.Gpu.Software.Execution
@@ -44,7 +47,7 @@ let pipeline (desc:RenderPipelineDescriptor) (stencil:StencilState option) layou
     let buffers = desc.VertexBuffers |> Array.map (fun b ->
         require (b.ArrayStride <= uint64 Int32.MaxValue) "Invalid vertex stride"
         for a in b.Attributes do
-            require (a.ShaderLocation < 64u && a.Offset <= uint64 Int32.MaxValue && attrs.TryAdd(a.ShaderLocation,attributeType a.Format)) "Invalid vertex attribute"
+            require (a.ShaderLocation < 64u && a.Offset <= uint64 Int32.MaxValue && dictTryAdd attrs a.ShaderLocation (attributeType a.Format)) "Invalid vertex attribute"
         { b with Attributes=Array.copy b.Attributes })
     for i in vs.Kernel.Inputs do
         match attrs.TryGetValue(uint32 i.Index) with
@@ -70,7 +73,7 @@ let pipeline (desc:RenderPipelineDescriptor) (stencil:StencilState option) layou
     { VS=vs; FS=fs; Stencil=stencil; Desc={desc with VertexBuffers=buffers; Targets=Array.copy desc.Targets; BindGroupLayouts=Array.copy desc.BindGroupLayouts} }
 
 let compatible (p:Pipeline) (target:Target) =
-    require (p.Desc.Targets.Length = target.Colors.Length && Array.forall2 (fun (a:ColorTargetState) (b:Image) -> a.Format = b.Format) p.Desc.Targets target.Colors) "Mismatched color attachments"
+    require (p.Desc.Targets.Length = target.Colors.Length && arrayForall2 (fun (a:ColorTargetState) (b:Image) -> a.Format = b.Format) p.Desc.Targets target.Colors) "Mismatched color attachments"
     match p.Desc.DepthStencil,target.Depth with
     | Some d,Some t when d.Format = t.Format -> ()
     | Option.None,_ -> ()
@@ -85,11 +88,11 @@ let private compareDepth op a b =
 let private factor f (one:Vector4) (src:Vector4) (dst:Vector4) (constant:Vector4) =
     match f with
     | Zero -> Vector4.Zero | One -> one
-    | Src -> src | OneMinusSrc -> one-src
-    | Dst -> dst | OneMinusDst -> one-dst
-    | SrcAlpha -> Vector4(src.W) | OneMinusSrcAlpha -> one-Vector4(src.W)
-    | DstAlpha -> Vector4(dst.W) | OneMinusDstAlpha -> one-Vector4(dst.W)
-    | Constant -> constant | OneMinusConstant -> one-constant
+    | Src -> src | OneMinusSrc -> Vector4.Subtract(one, src)
+    | Dst -> dst | OneMinusDst -> Vector4.Subtract(one, dst)
+    | SrcAlpha -> Vector4(src.W) | OneMinusSrcAlpha -> Vector4.Subtract(one, Vector4(src.W))
+    | DstAlpha -> Vector4(dst.W) | OneMinusDstAlpha -> Vector4.Subtract(one, Vector4(dst.W))
+    | Constant -> constant | OneMinusConstant -> Vector4.Subtract(one, constant)
 
 // Fixed-point operands are integers in 0..255. Each product is rounded back to that range
 // before the add or subtract; Image.Write clamps the final result.
@@ -99,15 +102,15 @@ let private blendComponent (state:BlendComponent) fixedPoint (src:Vector4) (dst:
     | BlendOperation.Max -> Vector4.Max(src,dst)
     | op ->
         let one = if fixedPoint then Vector4(255f) else Vector4.One
-        let mutable a = src * factor state.SrcFactor one src dst constant
-        let mutable b = dst * factor state.DstFactor one src dst constant
+        let mutable a = Vector4.Multiply(src, factor state.SrcFactor one src dst constant)
+        let mutable b = Vector4.Multiply(dst, factor state.DstFactor one src dst constant)
         if fixedPoint then
-            a <- Vector4.Round(a/255f)
-            b <- Vector4.Round(b/255f)
+            a <- Vector4.Round(Vector4.Divide(a, 255f))
+            b <- Vector4.Round(Vector4.Divide(b, 255f))
         match op with
-        | BlendOperation.Add -> a+b
-        | BlendOperation.Subtract -> a-b
-        | _ -> b-a
+        | BlendOperation.Add -> Vector4.Add(a, b)
+        | BlendOperation.Subtract -> Vector4.Subtract(a, b)
+        | _ -> Vector4.Subtract(b, a)
 
 let private blend (state:BlendState) fixedPoint (src:Vector4) (dst:Vector4) (constant:Vector4) =
     let mutable result = blendComponent state.Color fixedPoint src dst constant
@@ -117,7 +120,7 @@ let private blend (state:BlendState) fixedPoint (src:Vector4) (dst:Vector4) (con
 
 // Normalized targets clamp blend inputs to 0..1; NaN becomes 0.
 let private saturate (v:Vector4) = Vector4.MinNumber(Vector4.MaxNumber(v,Vector4.Zero),Vector4.One)
-let private toUnorm8 v = Vector4.Round(saturate v*255f)
+let private toUnorm8 v = Vector4.Round(Vector4.Multiply(saturate v, 255f))
 
 let private compareStencil op (refVal:byte) (curVal:byte) =
     match op with
@@ -148,7 +151,7 @@ let private store (d:Draw) (target:Target) x y z (front:bool) (maxSlope:float32)
                         | Depth24Plus | Depth24PlusStencil8 -> 1f / 16777215f
                         | _ -> 1e-6f
                     z + d.DepthBiasConstant * r + d.DepthBiasSlope * maxSlope
-            let depth = Math.Clamp(biasedZ,0f,1f)
+            let depth = mathFClamp biasedZ 0f 1f
             let rounded =
                 match t.Format with
                 | Depth16Unorm -> round (depth*65535f)/65535f
@@ -194,7 +197,7 @@ let private store (d:Draw) (target:Target) x y z (front:bool) (maxSlope:float32)
                     match state.Blend with
                     | Option.None -> src
                     | Some b when unorm8 t.Format ->
-                        blend b true (toUnorm8 src) (t.ReadUnorm8(x,y)) (toUnorm8 d.Blend) * unorm8Scale
+                        Vector4.Multiply(blend b true (toUnorm8 src) (t.ReadUnorm8(x,y)) (toUnorm8 d.Blend), unorm8Scale)
                     | Some b when srgb t.Format ->
                         blend b false (saturate src) (t.Read(x,y)) (saturate d.Blend)
                     | Some b -> blend b false src (t.Read(x,y)) d.Blend
@@ -230,7 +233,7 @@ let private vertex (d:Draw) (lanes:Lane[]) instance index =
                 let v =
                     if a.Format = Unorm8x4 then
                         let j = b.Start+int offset
-                        Vector4(float32 b.Bytes[j],float32 b.Bytes[j+1],float32 b.Bytes[j+2],float32 b.Bytes[j+3])*unorm8Scale
+                        Vector4.Multiply(Vector4(float32 b.Bytes[j],float32 b.Bytes[j+1],float32 b.Bytes[j+2],float32 b.Bytes[j+3]), unorm8Scale)
                     else b.Read(int offset,n)
                 lane.Inputs[int a.ShaderLocation] <- v
     run p.VS d.Bindings Unchecked.defaultof<Slice> lanes
@@ -244,7 +247,7 @@ let private distance (v:Vertex) plane =
 
 let private intersect a b (da:float32) (db:float32) =
     let t = da/(da-db)
-    { Pos=Vector4.Lerp(a.Pos,b.Pos,t); Vary=Array.map2 (fun x y -> Vector4.Lerp(x,y,t)) a.Vary b.Vary }
+    { Pos=Vector4.Lerp(a.Pos,b.Pos,t); Vary=arrayMap2 (fun x y -> Vector4.Lerp(x,y,t)) a.Vary b.Vary }
 
 let private project (vp:Viewport) v =
     let p = v.Pos
@@ -267,8 +270,8 @@ type private SnappedEdge =
     // Exact sign of DX*(y-AY)-DY*(x-AX). `narrow` promises every difference is below 2^31, so the
     // products fit in int64. The largest viewports need 128-bit products.
     member e.Side(narrow:bool,x:int64,y:int64) : int =
-        if narrow then (e.DX*(y-e.AY)).CompareTo(e.DY*(x-e.AX))
-        else Math.BigMul(e.DX,y-e.AY).CompareTo(Math.BigMul(e.DY,x-e.AX))
+        if narrow then compare (e.DX*(y-e.AY)) (e.DY*(x-e.AX))
+        else compareMul128 e.DX (y-e.AY) e.DY (x-e.AX)
     member e.Covers(narrow:bool,x:int64,y:int64) =
         let side = e.Side(narrow,x,y)
         side > 0 || (side = 0 && e.Inclusive)
@@ -296,26 +299,26 @@ let private determinant (a:Vector4) (b:Vector4) (c:Vector4) = (a.X-b.X)*(c.Y-a.Y
 // Its pixels must still be covered, so its planes are constant at vertex a.
 let private planeSetup (a:Vector4) (b:Vector4) (c:Vector4) : PlaneSetup =
     let reciprocal = 1f/determinant a b c
-    let scale = if Single.IsFinite reciprocal then reciprocal else 0f
+    let scale = if singleIsFinite reciprocal then reciprocal else 0f
     { OriginX=a.X-0.5f; OriginY=a.Y-0.5f
       DX01=(a.X-b.X)*scale; DY01=(a.Y-b.Y)*scale
       DX20=(c.X-a.X)*scale; DY20=(c.Y-a.Y)*scale }
 
 let private plane (s:PlaneSetup) (a:Vector4) (b:Vector4) (c:Vector4) : Plane =
-    let ab = a-b
-    let ca = c-a
-    let stepX = ab*s.DY20-ca*s.DY01
-    let stepY = ca*s.DX01-ab*s.DX20
-    { Intercept=a-(stepX*s.OriginX+stepY*s.OriginY); StepX=stepX; StepY=stepY }
+    let ab = Vector4.Subtract(a, b)
+    let ca = Vector4.Subtract(c, a)
+    let stepX = Vector4.Subtract(Vector4.Multiply(ab, s.DY20), Vector4.Multiply(ca, s.DY01))
+    let stepY = Vector4.Subtract(Vector4.Multiply(ca, s.DX01), Vector4.Multiply(ab, s.DX20))
+    { Intercept=Vector4.Subtract(a, Vector4.Add(Vector4.Multiply(stepX, s.OriginX), Vector4.Multiply(stepY, s.OriginY))); StepX=stepX; StepY=stepY }
 
 let private projectTriangle (vp:Viewport) (v:Vertex) =
     let mutable p = project vp v
     let halfW,halfH = vp.W*0.5f,vp.H*0.5f
-    p.X <- MathF.FusedMultiplyAdd(v.Pos.X*p.W,halfW,vp.X+halfW)
-    p.Y <- MathF.FusedMultiplyAdd(v.Pos.Y*p.W,halfH,vp.Y+halfH)
+    p.X <- mathFFma (v.Pos.X*p.W) halfW (vp.X+halfW)
+    p.Y <- mathFFma (v.Pos.Y*p.W) halfH (vp.Y+halfH)
     p
 
-let private drawable (p:Vector4) = p.W > 0f && Single.IsFinite p.W && Single.IsFinite p.X && Single.IsFinite p.Y
+let private drawable (p:Vector4) = p.W > 0f && singleIsFinite p.W && singleIsFinite p.X && singleIsFinite p.Y
 
 // Pixel centers, positive-height viewport, Vulkan clip volume (-w..w, -w..w, 0..w).
 // Coverage, facing and culling use snapped positions; interpolation uses unsnapped ones.
@@ -361,7 +364,7 @@ let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Pl
                 for input in f.Kernel.Inputs do
                     if kind input.Ty = F32 then
                         let j = input.Index
-                        planes[j] <- plane setup (a.Vary[j]*pa.W) (v1.Vary[j]*p1.W) (v2.Vary[j]*p2.W)
+                        planes[j] <- plane setup (Vector4.Multiply(a.Vary[j], pa.W)) (Vector4.Multiply(v1.Vary[j], p1.W)) (Vector4.Multiply(v2.Vary[j], p2.W))
             | Option.None -> ()
             let step = if lanes.Length = 4 then 2 else 1
             for y in minY/step*step .. step .. maxY-1 do
@@ -391,7 +394,7 @@ let private rasterizeTriangle (target:Target) (d:Draw) (lanes:Lane[]) (planes:Pl
                                     let j = input.Index
                                     lane.Inputs[j] <-
                                         if kind input.Ty <> F32 then provoking.Vary[j]
-                                        else evaluate planes[j] px py*w
+                                        else Vector4.Multiply(evaluate planes[j] px py, w)
                     if any then shade target d lanes x y maxSlope
 
 // Points (count 1, a = b) and lines (count 2), using perspective weights.
@@ -436,7 +439,7 @@ let private rasterize (target:Target) (d:Draw) (lanes:Lane[]) provoking count a 
                                 let j = input.Index
                                 lane.Inputs[j] <-
                                     if kind input.Ty <> F32 then provoking.Vary[j]
-                                    else (a.Vary[j]*l+b.Vary[j]*m)/invW
+                                    else Vector4.Divide(Vector4.Add(Vector4.Multiply(a.Vary[j], l), Vector4.Multiply(b.Vary[j], m)), invW)
                 if any then shade target d lanes x y 0f
 
 let draw target (d:Draw) =
@@ -448,7 +451,7 @@ let draw target (d:Draw) =
         for plane = 0 to 5 do
             if polygon |> Array.exists (fun p -> distance p plane < 0f) then
                 let clipped = ResizeArray<Vertex>()
-                let mutable prev = Array.last polygon
+                let mutable prev = polygon.[polygon.Length - 1]
                 for v in polygon do
                     let d0,d1 = distance prev plane,distance v plane
                     // Always from the inside vertex, so triangles sharing an edge get the same point.

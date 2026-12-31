@@ -410,7 +410,7 @@ let topologyToPipe (t: PrimitiveTopology) : uint32 =
 
 // --- VirGL3D command-stream encoder -----------------------------------------
 
-let private f32Bits (f: float32) : uint32 = BitConverter.SingleToUInt32Bits f
+let private f32Bits (f: float32) : uint32 = Gpu.RbtCompat.singleToUInt32Bits f
 
 let private packBytesToWords (data: byte[]) : uint32[] =
     let nWords = (data.Length + 3) / 4
@@ -527,7 +527,9 @@ type VirglCommandBuffer() =
     member this.CreateShader(handle: uint32, pipeShaderType: uint32, tgsiText: string, reqLocalMem: uint32) =
         let totalLen = tgsiText.Length + 1
         let words = Array.zeroCreate<uint32> ((totalLen + 3) / 4)
-        Encoding.ASCII.GetBytes(tgsiText.AsSpan(), Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())) |> ignore
+        let bytes = Array.zeroCreate<byte> (words.Length * 4)
+        for ci = 0 to tgsiText.Length - 1 do bytes.[ci] <- byte (int tgsiText.[ci] &&& 0x7F)
+        for wi = 0 to words.Length - 1 do words.[wi] <- Gpu.RbtCompat.readU32LE bytes (wi * 4)
         let maxChunkBytes = (Pipe.Cmd0MaxDwords - 6) * 4
         let lineCount =
             let mutable c = 1
@@ -958,11 +960,11 @@ let private tyScalar = function
     | Ptr _ -> U32
 
 let private fmtF32 (f: float32) : string =
-    if Single.IsNaN f then "0.0"
-    elif Single.IsPositiveInfinity f then "3.4028235e+38"
-    elif Single.IsNegativeInfinity f then "-3.4028235e+38"
+    if Gpu.RbtCompat.singleIsNaN f then "0.0"
+    elif Gpu.RbtCompat.singleIsInfinity f && f > 0.0f then "3.4028235e+38"
+    elif Gpu.RbtCompat.singleIsInfinity f then "-3.4028235e+38"
     else
-        let s = f.ToString("R", Globalization.CultureInfo.InvariantCulture)
+        let s = Gpu.RbtCompat.formatFloat32 f
         if s.Contains(".") || s.Contains("E") || s.Contains("e") then s
         else s + ".0"
 
@@ -1006,7 +1008,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         let mutable usesPosOut = false
         let mutable usesDepthOut = false
         let mutable usesShared = false
-        let usedSamplers = SortedSet<int * int>()
+        let usedSamplers = HashSet<int * int>()
         // Texture bindings sampled as cubes or 2D arrays.
         let cubeTextures = HashSet<int>()
         let arrayTextures = HashSet<int>()
@@ -1195,7 +1197,8 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         // Emitting the loads finds each slot's extent; its declaration is then
         // inserted here.
         let uniDeclIndex = decls.Count
-        let uniBytes = List<int>([ 0 ])
+        let uniBytes = List<int>()
+        uniBytes.Add 0
         for u in k.Uniforms |> List.sortBy (fun u -> u.Set, u.Binding) do
             let key = (u.Set, u.Binding)
             if not (uniMap.ContainsKey key) then
@@ -1218,7 +1221,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
 
         // Textures & samplers (dense remapping)
         let texMap = Dictionary<int * int, int>()
-        for pair in usedSamplers do
+        for pair in (usedSamplers |> Seq.sort) do
             let slot = texMap.Count
             texMap.[pair] <- slot
             decls.Add("DCL SAMP[" + string slot + "]")
@@ -1257,8 +1260,8 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 name
 
         let immF (f: float32) =
-            if Single.IsFinite f then getImm ImmF32 [ fmtF32 f ]
-            else getImm ImmU32 [ string (BitConverter.SingleToUInt32Bits f) ]
+            if Gpu.RbtCompat.singleIsFinite f then getImm ImmF32 [ fmtF32 f ]
+            else getImm ImmU32 [ string (Gpu.RbtCompat.singleToUInt32Bits f) ]
         let immI (i: int32) = getImm ImmI32 [ string i ]
         let immU (u: uint32) = getImm ImmU32 [ string u ]
 
@@ -1359,10 +1362,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     let dst = allocTemp ()
                     let sty = tyScalar t
                     let nonFiniteFloat =
-                        sty = F32 && cs |> List.exists (function CF32 f -> not (Single.IsFinite f) | _ -> false)
+                        sty = F32 && cs |> List.exists (function CF32 f -> not (Gpu.RbtCompat.singleIsFinite f) | _ -> false)
                     let parts =
                         cs |> List.map (function
-                            | CF32 f when nonFiniteFloat -> string (BitConverter.SingleToUInt32Bits f)
+                            | CF32 f when nonFiniteFloat -> string (Gpu.RbtCompat.singleToUInt32Bits f)
                             | CF32 f -> fmtF32 f
                             | CI32 i -> string i
                             | CU32 u -> string u
@@ -1417,7 +1420,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 emit ("MOV OUT[" + string depthOutSlot + "].z, " + vr + ".xxxx")
 
             | Instr.StoreBuiltin(b, _) ->
-                failwith ("Virgl.TGSI: unsupported StoreBuiltin " + string b)
+                failwith ("Virgl.TGSI: unsupported StoreBuiltin " + Print.builtin b)
 
             | Instr.LoadBuiltin(v, t, btn) ->
                 let dst = allocTemp ()
@@ -1450,7 +1453,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     let tid = ensureSv "THREAD_ID"
                     let lane = String.replicate 4 comp
                     emit ("UMAD " + dst + ".x, SV[" + string bid + "]." + lane + ", " + (immU (uint32 sz)) + ".xxxx, SV[" + string tid + "]." + lane)
-                | other -> failwith ("Virgl.TGSI: unsupported LoadBuiltin " + string other)
+                | other -> failwith ("Virgl.TGSI: unsupported LoadBuiltin " + Print.builtin other)
                 setVal v dst t
 
             | Instr.LoadUniform(v, t, set, binding) ->
@@ -1958,15 +1961,16 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         emit "END"
 
         if dynamicSlots <> 0UL then decls.Add("DCL ADDR[0]")
-        decls.InsertRange(uniDeclIndex, [|
-            for slot in 1 .. uniBytes.Count - 1 do
-                let last = uniBytes.[slot] / 16 - 1
-                if last >= 0 then
-                    "DCL CONST[" + string slot + "][" + (if last = 0 then "0" else "0.." + string last) + "]" |])
-
         let sb = StringBuilder()
         sb.Append(stageHeader).Append('\n') |> ignore
-        for d in decls do sb.Append(d).Append('\n') |> ignore
+        for idx = 0 to uniDeclIndex - 1 do
+            sb.Append(decls.[idx]).Append('\n') |> ignore
+        for slot in 1 .. uniBytes.Count - 1 do
+            let last = uniBytes.[slot] / 16 - 1
+            if last >= 0 then
+                sb.Append("DCL CONST[" + string slot + "][" + (if last = 0 then "0" else "0.." + string last) + "]\n") |> ignore
+        for idx = uniDeclIndex to decls.Count - 1 do
+            sb.Append(decls.[idx]).Append('\n') |> ignore
         if nextTemp > 0 then
             if nextTemp = 1 then sb.Append("DCL TEMP[0]\n") |> ignore
             else sb.Append("DCL TEMP[0.." + string (nextTemp - 1) + "]\n") |> ignore
@@ -1992,7 +1996,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
 
 /// Lower a validated Gpu.Ir.Kernel into Gallium TGSI text plus binding maps.
 let emitTgsiWithInfo (k: Kernel) : Result<TgsiShader, string> =
-    emitTgsiCore false k |> Result.map (fun (struct (shader, _, _)) -> shader)
+    emitTgsiCore false k |> Gpu.RbtCompat.resultMap (fun (struct (shader, _, _)) -> shader)
 
 /// As emitTgsiWithInfo, but vertex shaders need SetViewportCorrection before drawing.
 /// Also returns the bytes to bind for each CONST slot (slots with zero are unused)
@@ -2001,4 +2005,4 @@ let internal emitTgsiForDevice (k: Kernel) : Result<struct (TgsiShader * int[] *
 
 /// Emit Gallium TGSI text for a Gpu.Ir.Kernel.
 let emitTgsi(k: Kernel) : Result<string, string> =
-    emitTgsiWithInfo k |> Result.map (fun s -> s.Text)
+    emitTgsiWithInfo k |> Gpu.RbtCompat.resultMap (fun s -> s.Text)

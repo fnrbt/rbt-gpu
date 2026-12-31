@@ -1,5 +1,5 @@
 // dotnet fsi tests/AmdTile.fsx [path to write opt/fsc/vega-tile]
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Backends/AmdGcn3.fs"
 #load "../src/Backends/AmdEmu.fs"
 #load "../src/Backends/Rdna.fs"

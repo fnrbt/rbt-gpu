@@ -1,4 +1,4 @@
-#load "../src/Intel/Gen12Types.fs"
+#load "../src/Intel/IntelCompat.fs" "../src/Intel/Gen12Types.fs"
 #load "../src/Intel/Gen12Tables.fs"
 #load "../src/Intel/Gen12Decode.fs"
 #load "../src/Intel/Gen12Math.fs"

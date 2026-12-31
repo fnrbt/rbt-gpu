@@ -3,6 +3,7 @@ module internal Rbt.Gpu.HardwareRender
 open System
 open System.Collections.Generic
 open Gpu.Ir
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 
 let require condition message = if not condition then invalidOp message
@@ -10,7 +11,7 @@ let require condition message = if not condition then invalidOp message
 let colorFormat = function RGBA8Unorm | BGRA8Unorm -> true | _ -> false
 
 let packedColor format (color: Color4) =
-    let channel value = uint32 (MathF.Round(Math.Clamp(value, 0.f, 1.f) * 255.f))
+    let channel value = uint32 (mathFRound (mathFClamp value 0.f 1.f * 255.f))
     let r,b = if format = BGRA8Unorm then color.B,color.R else color.R,color.B
     channel r ||| (channel color.G <<< 8) ||| (channel b <<< 16) ||| (channel color.A <<< 24)
 
@@ -65,7 +66,7 @@ let renderDescriptor (desc: RenderPipelineDescriptor) layouts (vs: Kernel) (ps: 
         require (b.ArrayStride <= uint64 Int32.MaxValue && b.ArrayStride % 4UL = 0UL) "Invalid vertex stride"
         for a in b.Attributes do
             let ty,size = attribute a.Format
-            require (a.ShaderLocation <= uint32 Int32.MaxValue && a.Offset <= uint64 (Int32.MaxValue-size) && a.Offset % 4UL = 0UL && attrs.TryAdd(a.ShaderLocation,ty)) "Invalid vertex attribute"
+            require (a.ShaderLocation <= uint32 Int32.MaxValue && a.Offset <= uint64 (Int32.MaxValue-size) && a.Offset % 4UL = 0UL && dictTryAdd attrs a.ShaderLocation ty) "Invalid vertex attribute"
         { b with Attributes = Array.copy b.Attributes })
     for i in vs.Inputs do
         match attrs.TryGetValue(uint32 i.Index) with

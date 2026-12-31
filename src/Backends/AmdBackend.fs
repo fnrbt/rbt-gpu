@@ -105,18 +105,18 @@ let private recognize (k: Kernel) =
             | BinOp.Mul, (I32 | U32) -> Ok (globalX, PointwiseOp.MulLo)
             | BinOp.Add, F32 -> Ok (globalX, PointwiseOp.AddF32)
             | BinOp.Mul, F32 -> Ok (globalX, PointwiseOp.MulF32)
-            | _ -> Error (sprintf "Unsupported GCN pointwise operation %A on %A" op ty)
+            | _ -> Error (sprintf "Unsupported GCN pointwise operation %s on %s" (Print.binOp op) (Print.scalarTy ty))
         | _ -> Error "Expected a pointwise operation from bindings 0 and 1 to binding 2"
 
-let lowerKernel k = recognize k |> Result.map (fun (globalX, op) -> emit Target.Gcn3 globalX op)
+let lowerKernel k = recognize k |> Gpu.RbtCompat.resultMap (fun (globalX, op) -> emit Target.Gcn3 globalX op)
 
 let compile target k =
     k |> Optimize.cse |> recognize
-    |> Result.map (fun (globalX, op) ->
+    |> Gpu.RbtCompat.resultMap (fun (globalX, op) ->
         { Words = emit target globalX op |> encodeFor target
           Metadata = metadata target globalX })
 
-let lowerKernelBytes k = compile Target.Gcn3 k |> Result.map (fun kernel -> kernel.Words)
+let lowerKernelBytes k = compile Target.Gcn3 k |> Gpu.RbtCompat.resultMap (fun kernel -> kernel.Words)
 
 /// Validate before submitting unguarded wave64 accesses. Exact in-place
 /// binding is safe; partially overlapping output would race across lanes.

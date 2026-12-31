@@ -1,5 +1,5 @@
 // dotnet fsi tests/MatrixSpv.fsx
-#load "../src/Core/Ir.fs" "../src/Backends/SpirV.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Backends/SpirV.fs"
 
 open System
 open Gpu

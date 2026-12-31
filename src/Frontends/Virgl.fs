@@ -13,8 +13,8 @@ module Rbt.Gpu.Frontends.Virgl
 // so none outlives what it refers to.
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 open Rbt.Gpu.Frontends.VirglState
 
@@ -95,7 +95,7 @@ let private beginPass
             { View = view
               LoadOp = loadOp color.IsSome
               StoreOp = StoreOp.Store
-              ClearValue = ValueOption.defaultValue transparent color })
+              ClearValue = match color with ValueSome c -> c | ValueNone -> transparent })
     encoder.BeginRenderPass { ColorAttachments = attachments; DepthStencilAttachment = depthStencil; Label = "virgl" }
 
 /// Whether draws can share a pass: they have the same attachments, and either all have a
@@ -165,7 +165,7 @@ let private pack (data: byte[]) (pitch: uint64) (row: int) (rows: int) : byte[] 
     if data.Length = row * rows then data
     else
         let packed = Array.zeroCreate<byte> (row * rows)
-        for y in 0 .. rows - 1 do Array.Copy(data, int64 y * int64 pitch, packed, int64 y * int64 row, int64 row)
+        for y in 0 .. rows - 1 do Array.blit data (y * int pitch) packed (y * row) row
         packed
 
 /// Like pack, but from a texture's guest format to RGBA8. Never changes data.
@@ -194,8 +194,8 @@ let private indexBounds (size: int) (data: byte[]) (start: int) (finish: int) : 
     let mutable at = start
     while at < finish do
         let index =
-            if size = 2 then uint32 (BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan<byte>(data, at, 2)))
-            else BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(data, at, 4))
+            if size = 2 then uint32 (readU16LE data at)
+            else readU32LE data at
         least <- min least index
         greatest <- max greatest index
         at <- at + size
@@ -305,7 +305,11 @@ let private depthStencilDescriptor (width: uint32) (height: uint32) : TextureDes
 /// the peers created from it, can attach each other's resources. Peers share its profile.
 [<Sealed>]
 type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
+#if RBT
+    do if isNull (box device) then invalidArg "device" "null device"
+#else
     do if isNull (box device) then nullArg "device"
+#endif
 
     let resources = Dictionary<uint32, Resource>()
     /// Each pipeline owns its specialized modules. Others are shared in Shader.Modules.
@@ -530,8 +534,13 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         match key.Stencil with
         | Some state ->
             check key.HasDepth "Stencil test without a depth-stencil buffer"
+#if RBT
+            ignore state
+            invalidOp "Depth-stencil pipelines require IStencilDevice"
+#else
             // Only an IStencilDevice has depth-stencil resources to attach.
             accept ((box device :?> IStencilDevice).CreateStencilRenderPipeline(description, state))
+#endif
         | Option.None -> accept (device.CreateRenderPipeline description)
 
     /// A different layout or view mapping can require a private module in either stage.
@@ -578,7 +587,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
                 else
                     let packed = Array.zeroCreate<byte> (int size)
                     for KeyValue(block, offset) in blocks do
-                        Array.Copy(block.Bytes, 0, packed, int offset, block.Bytes.Length)
+                        Array.blit block.Bytes 0 packed (int offset) block.Bytes.Length
                     packed
             device.WriteBuffer(buffer, 0UL, data)
 
@@ -627,7 +636,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         if count > 0u then
             let data = Array.zeroCreate<byte> (int (fanIndexBytes count))
             let put (index: int) (vertex: int) =
-                BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(data, 4 * index, 4), uint32 vertex)
+                writeU32LE data (4 * index) (uint32 vertex)
             // Triangle i is (0, i + 1, i + 2). Its first index is already zero.
             for i in 0 .. int count - 3 do
                 put (3 * i + 1) (i + 1)
@@ -651,8 +660,8 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
                 uniforms <- ValueNone
                 fanIndices <- ValueNone
                 blocks.Clear()
-                try buffer |> ValueOption.iter device.DestroyBuffer
-                finally indices |> ValueOption.iter device.DestroyBuffer
+                try match buffer with ValueSome b -> device.DestroyBuffer b | ValueNone -> ()
+                finally match indices with ValueSome b -> device.DestroyBuffer b | ValueNone -> ()
 
     // --- indices ---
 
@@ -736,10 +745,10 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
                 { View = target.View
                   DepthLoadOp = loadOp (first || clearDepth.IsSome)
                   DepthStoreOp = StoreOp.Store
-                  DepthClearValue = ValueOption.defaultValue 0f clearDepth
+                  DepthClearValue = match clearDepth with ValueSome d -> d | ValueNone -> 0f
                   StencilLoadOp = loadOp (first || clearStencil.IsSome)
                   StencilStoreOp = StoreOp.Store
-                  StencilClearValue = ValueOption.defaultValue 0u clearStencil }
+                  StencilClearValue = match clearStencil with ValueSome s -> s | ValueNone -> 0u }
             Some attachment
 
     /// Prepare each distinct texture that the draws of the pass starting here sample.
@@ -867,8 +876,12 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             let bytes =
                 resourceBytes (target, format, bind, width, height, depth, arraySize, lastLevel, nrSamples, flags)
             let isDepthStencil = isDepthStencilFormat format
+#if RBT
+            check (not isDepthStencil) "Depth-stencil textures are not supported by this device"
+#else
             check (not isDepthStencil || (profile.Stencil && (box device :? IStencilDevice)))
                 "Depth-stencil textures are not supported by this device"
+#endif
             checkMemory bytes
             let indexable = target = 0u && (bind &&& BindIndex) <> 0u
             let indexCache: IndexCache option =
@@ -926,7 +939,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
                 writeTexture texture x y width height (packTexels resource.Format data pitch (int row) (int height)))
 
     /// Execute one command stream, all of it or, if any part is invalid, none of it.
-    member this.Submit(words: uint32[]) : Result<unit, string> = this.SubmitTracked words |> Result.map ignore
+    member this.Submit(words: uint32[]) : Result<unit, string> = this.SubmitTracked words |> resultMap ignore
 
     /// Submit, returning the distinct IDs of the resources it cleared or drew to.
     member internal _.SubmitTracked(words: uint32[]) : Result<uint32[], string> =

@@ -4,7 +4,7 @@ module Gpu.Intel.LegacyEu
 // Decode the original bytes at their GPU VA. Only semantic operands and
 // execution are shared with Xe; opcodes, regions and messages are pre-Xe.
 open System
-open System.Numerics
+open Gpu.Intel.Compat
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
 open Gpu.Intel.Gen12Emu
@@ -171,7 +171,7 @@ let private validateHdc (i: Inst) =
     match mt with
     | 1 | 9 ->
         if mc >>> 4 <> 3 - regs then unsupported "untyped SIMD mode"
-        let components = 4 - BitOperations.PopCount(uint32 mc &&& 15u)
+        let components = 4 - popCount32 (uint32 mc &&& 15u)
         if mt = 1 then check 0 components else check components 0
     | 2 ->
         if (mc >>> 4) &&& 1 <> 2 - regs then unsupported "atomic SIMD mode"
@@ -264,15 +264,12 @@ let private decode gfx (lo: uint64) (hi: uint64) =
     i
 
 let decodeInst lo hi = decode 900 lo hi
-let private decoder = Func<uint64, uint64, Inst>(decodeInst)
-let private bdwDecoder = Func<uint64, uint64, Inst>(decode 800)
-let private iclDecoder = Func<uint64, uint64, Inst>(decode 1100)
 let runBroadwellGroup (mem: IEuMemory) (st: EuState) threads maxSteps =
-    runLegacyGroup bdwDecoder mem st threads maxSteps
+    runLegacyGroup (decode 800) mem st threads maxSteps
 
 let runIceLakeGroup (mem: IEuMemory) (st: EuState) threads maxSteps =
-    runLegacyGroup iclDecoder mem st threads maxSteps
+    runLegacyGroup (decode 1100) mem st threads maxSteps
 
 /// Execute directly from guest memory. The decoded cache lives for this group only.
 let runThreadGroup (mem: IEuMemory) (st: EuState) (threads: EuThreadInit[]) (maxSteps: int64) : EuResult =
-    runLegacyGroup decoder mem st threads maxSteps
+    runLegacyGroup decodeInst mem st threads maxSteps

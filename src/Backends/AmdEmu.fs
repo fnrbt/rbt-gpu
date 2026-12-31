@@ -66,7 +66,7 @@ let private readOperand (w: Wave) (lane: int) (o: Operand) : uint32 =
     | OpExecHi       -> uint32 (w.Exec >>> 32)
     | OpM0           -> w.Sgpr.[124]
     | OpInlineInt i  -> uint32 i
-    | OpInlineFloat f -> System.BitConverter.SingleToUInt32Bits(f)
+    | OpInlineFloat f -> Gpu.RbtCompat.singleToUInt32Bits f
     | OpLiteral u    -> u
     | OpVgpr v       -> w.Vgpr.[lane, v]
 
@@ -120,14 +120,14 @@ let private read32 (m: Memory) (addr: uint64) : uint32 =
     if off > uint64 m.Bytes.Length || off + 4UL > uint64 m.Bytes.Length then
         failwithf "flat read out of bounds: addr=0x%016x base=0x%016x size=%d"
             addr m.Base m.Bytes.Length
-    System.BitConverter.ToUInt32(m.Bytes, int off)
+    Gpu.RbtCompat.readU32LE m.Bytes (int off)
 
 let private write32 (m: Memory) (addr: uint64) (v: uint32) =
     let off = addr - m.Base
     if off > uint64 m.Bytes.Length || off + 4UL > uint64 m.Bytes.Length then
         failwithf "flat write out of bounds: addr=0x%016x base=0x%016x size=%d"
             addr m.Base m.Bytes.Length
-    System.BitConverter.TryWriteBytes(System.Span<byte>(m.Bytes, int off, 4), v) |> ignore
+    Gpu.RbtCompat.writeU32LE m.Bytes (int off) v
 
 /// Execute one instruction. Advances PC. Returns false when s_endpgm is hit.
 let private step (w: Wave) (mem: Memory) (p: Program) : bool =
@@ -250,17 +250,17 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
     | Instr.VAddF32(d, s0, v1) ->
         for lane in 0 .. waveSize - 1 do
             if (w.Exec >>> lane) &&& 1uL = 1uL then
-                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
-                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
-                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(a + b)
+                let a = Gpu.RbtCompat.uint32BitsToSingle (readOperand w lane s0)
+                let b = Gpu.RbtCompat.uint32BitsToSingle w.Vgpr.[lane, v1]
+                w.Vgpr.[lane, d] <- Gpu.RbtCompat.singleToUInt32Bits (a + b)
         w.Pc <- w.Pc + 1; true
 
     | Instr.VMulF32(d, s0, v1) ->
         for lane in 0 .. waveSize - 1 do
             if (w.Exec >>> lane) &&& 1uL = 1uL then
-                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
-                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
-                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(a * b)
+                let a = Gpu.RbtCompat.uint32BitsToSingle (readOperand w lane s0)
+                let b = Gpu.RbtCompat.uint32BitsToSingle w.Vgpr.[lane, v1]
+                w.Vgpr.[lane, d] <- Gpu.RbtCompat.singleToUInt32Bits (a * b)
         w.Pc <- w.Pc + 1; true
 
     | Instr.VSubU32(d, s0, v1) ->
@@ -286,17 +286,17 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
     | Instr.VMaxF32(d, s0, v1) ->
         for lane in 0 .. waveSize - 1 do
             if (w.Exec >>> lane) &&& 1uL = 1uL then
-                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
-                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
-                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(max a b)
+                let a = Gpu.RbtCompat.uint32BitsToSingle (readOperand w lane s0)
+                let b = Gpu.RbtCompat.uint32BitsToSingle w.Vgpr.[lane, v1]
+                w.Vgpr.[lane, d] <- Gpu.RbtCompat.singleToUInt32Bits (max a b)
         w.Pc <- w.Pc + 1; true
 
     | Instr.VMinF32(d, s0, v1) ->
         for lane in 0 .. waveSize - 1 do
             if (w.Exec >>> lane) &&& 1uL = 1uL then
-                let a = System.BitConverter.UInt32BitsToSingle(readOperand w lane s0)
-                let b = System.BitConverter.UInt32BitsToSingle(w.Vgpr.[lane, v1])
-                w.Vgpr.[lane, d] <- System.BitConverter.SingleToUInt32Bits(min a b)
+                let a = Gpu.RbtCompat.uint32BitsToSingle (readOperand w lane s0)
+                let b = Gpu.RbtCompat.uint32BitsToSingle w.Vgpr.[lane, v1]
+                w.Vgpr.[lane, d] <- Gpu.RbtCompat.singleToUInt32Bits (min a b)
         w.Pc <- w.Pc + 1; true
 
     | Instr.VCmpGtI32(s0, v1) ->
@@ -444,8 +444,7 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 if addr < 0 || addr + 4 > w.Lds.Length then
                     failwithf "ds_write_b32 OOB: addr=%d lds_size=%d" addr w.Lds.Length
                 let v = w.Vgpr.[lane, dataV]
-                let bs = System.BitConverter.GetBytes(v)
-                System.Buffer.BlockCopy(bs, 0, w.Lds, addr, 4)
+                Gpu.RbtCompat.writeU32LE w.Lds addr v
         w.Pc <- w.Pc + 1; true
 
     | Instr.DsReadB32(vdst, addrV, off) ->
@@ -454,7 +453,7 @@ let private step (w: Wave) (mem: Memory) (p: Program) : bool =
                 let addr = int w.Vgpr.[lane, addrV] + off
                 if addr < 0 || addr + 4 > w.Lds.Length then
                     failwithf "ds_read_b32 OOB: addr=%d lds_size=%d" addr w.Lds.Length
-                w.Vgpr.[lane, vdst] <- System.BitConverter.ToUInt32(w.Lds, addr)
+                w.Vgpr.[lane, vdst] <- Gpu.RbtCompat.readU32LE w.Lds addr
         w.Pc <- w.Pc + 1; true
 
     | Instr.SCBranchExecz simm16 ->

@@ -27,14 +27,15 @@
 module Gpu.Intel.Gen12Math
 
 open System
+open Gpu.Intel.Compat
 
-let FMax = Single.MaxValue
+let FMax = singleMaxVal
 
-let private bits (f: float32) = BitConverter.SingleToInt32Bits f
-let private ofBits (b: int) = BitConverter.Int32BitsToSingle b
+let private bits (f: float32) = singleToInt32Bits f
+let private ofBits (b: int) = int32BitsToSingle b
 
 let isDenorm (f: float32) = let b = bits f in b &&& 0x7F800000 = 0 && b &&& 0x007FFFFF <> 0
-let isSNaN (f: float32) = Single.IsNaN f && (bits f &&& 0x00400000 = 0)
+let isSNaN (f: float32) = singleIsNaN f && (bits f &&& 0x00400000 = 0)
 let quiet (f: float32) = ofBits (bits f ||| 0x00400000)
 
 /// Deterministic value in [-1, 1] from the inputs (splitmix64).
@@ -49,17 +50,17 @@ let private jitter (func: int) (a: float32) (b: float32) : float =
 /// of the bound (rounded toward `exact` when rounding would leave the bound).
 let private withinAbs (func: int) (a: float32) (b: float32) (bound: float) (exact: float) : float32 =
     let f = float32 (exact + jitter func a b * bound)
-    if Single.IsInfinity f || abs (float f - exact) <= bound then f
-    elif float f > exact then MathF.BitDecrement f
-    else MathF.BitIncrement f
+    if singleIsInfinity f || abs (float f - exact) <= bound then f
+    elif float f > exact then bitDecrement f
+    else bitIncrement f
 
 /// Within `ulps` ULPs (of the float32 spacing at the exact value).
 let private withinUlps (func: int) (a: float32) (b: float32) (ulps: int) (exact: float) : float32 =
     let f = float32 exact
-    if ulps = 0 || Single.IsInfinity f || f = 0.0f then f
+    if ulps = 0 || singleIsInfinity f || f = 0.0f then f
     else
         let m = abs f
-        let ulp = float (MathF.BitIncrement m - m)
+        let ulp = float (bitIncrement m - m)
         withinAbs func a b (float ulps * ulp) exact
 
 let private sinCos (isCos: bool) (x: float32) (approx: bool) : float32 =
@@ -81,68 +82,68 @@ let rec math (func: int) (a0: float32) (b0: float32) (alt: bool) (approx: bool) 
     let z (f: float32) = if isDenorm f then (if f < 0.0f then -0.0f else 0.0f) else f
     let a = z a0
     let b = z b0
-    let nan = Single.NaN
+    let nan = singleNaN
     let r =
         match func with
         | 1 -> // INV
-            if Single.IsNaN a then a
-            elif a = 0.0f then (if alt then (if bits a < 0 then -FMax else FMax) elif bits a < 0 then Single.NegativeInfinity else Single.PositiveInfinity)
-            elif Single.IsInfinity a then (if a > 0.0f then 0.0f else -0.0f)
+            if singleIsNaN a then a
+            elif a = 0.0f then (if alt then (if bits a < 0 then -FMax else FMax) elif bits a < 0 then singleNegInf else singlePosInf)
+            elif singleIsInfinity a then (if a > 0.0f then 0.0f else -0.0f)
             else withinUlps 1 a 0.0f (if approx then 1 else 0) (1.0 / float a)
         | 2 -> // LOG2
             let a = if alt then abs a else a
-            if Single.IsNaN a then a
-            elif a = 0.0f then (if alt then -FMax else Single.NegativeInfinity)
+            if singleIsNaN a then a
+            elif a = 0.0f then (if alt then -FMax else singleNegInf)
             elif a < 0.0f then nan
-            elif Single.IsPositiveInfinity a then a
+            elif singleIsPosInf a then a
             else
                 let e = Math.Log2(float a)
                 if not approx then float32 e
                 elif a >= 0.5f && a <= 2.0f then withinAbs 2 a 0.0f (Math.Pow(2.0, -21.0)) e
                 else withinAbs 2 a 0.0f (abs e * Math.Pow(2.0, -21.0)) e
         | 3 -> // EXP2
-            if Single.IsNaN a then a
+            if singleIsNaN a then a
             elif a = 0.0f then 1.0f
-            elif Single.IsPositiveInfinity a then a
-            elif Single.IsNegativeInfinity a then 0.0f
+            elif singleIsPosInf a then a
+            elif singleIsNegInf a then 0.0f
             else withinUlps 3 a 0.0f (if approx then 3 else 0) (Math.Pow(2.0, float a))
         | 4 -> // SQRT
             let a = if alt then abs a else a
-            if Single.IsNaN a then a
+            if singleIsNaN a then a
             elif a = 0.0f then (if alt then 0.0f else a)       // sqrt(-0) = -0
             elif a < 0.0f then nan
-            elif Single.IsPositiveInfinity a then a
+            elif singleIsPosInf a then a
             else withinUlps 4 a 0.0f (if approx then 1 else 0) (Math.Sqrt(float a))
         | 5 -> // RSQ
             let a = if alt then abs a else a
-            if Single.IsNaN a then a
-            elif a = 0.0f then (if alt then FMax elif bits a < 0 then Single.NegativeInfinity else Single.PositiveInfinity)
+            if singleIsNaN a then a
+            elif a = 0.0f then (if alt then FMax elif bits a < 0 then singleNegInf else singlePosInf)
             elif a < 0.0f then nan
-            elif Single.IsPositiveInfinity a then 0.0f
+            elif singleIsPosInf a then 0.0f
             else withinUlps 5 a 0.0f (if approx then 3 else 0) (1.0 / Math.Sqrt(float a))
         | 6 | 7 ->
-            if Single.IsNaN a then a
-            elif Single.IsInfinity a then nan
+            if singleIsNaN a then a
+            elif singleIsInfinity a then nan
             elif a = 0.0f then (if func = 6 then a else 1.0f)
             else sinCos (func = 7) a approx
         | 9 -> // FDIV = a * (1/b)
-            if Single.IsNaN a then a
-            elif Single.IsNaN b then b
+            if singleIsNaN a then a
+            elif singleIsNaN b then b
             else a * math 1 b 0.0f alt approx
         | 10 -> // POW = exp2(b * log2(a))
             if a = 1.0f || b = 0.0f then 1.0f
-            elif Single.IsNaN a then a
-            elif Single.IsNaN b then b
-            elif not approx then MathF.Pow(a, b)
+            elif singleIsNaN a then a
+            elif singleIsNaN b then b
+            elif not approx then mathFPow a b
             elif a < 0.0f then
                 // integer exponents keep the sign rule of pow
-                if MathF.Round b = b then
+                if mathFRound b = b then
                     let m = math 10 (-a) b alt approx
                     if (abs (int64 b)) % 2L = 1L then -m else m
                 else nan
             else math 3 (b * math 2 a 0.0f alt approx) 0.0f alt approx
         | _ -> failwithf "math function %d" func
-    if alt && Single.IsInfinity r then (if r > 0.0f then FMax else -FMax) else r
+    if alt && singleIsInfinity r then (if r > 0.0f then FMax else -FMax) else r
 
 /// INT DIV (functions 0xC quotient, 0xD remainder) on 32-bit operands.
 let intDiv (func: int) (signed: bool) (n: int64) (d: int64) : int64 =
@@ -169,17 +170,17 @@ let roundF32 (rm: int) (hi: float) (lo: float) : float32 =
     else
         let exactAbove (f: float32) = (hi - float f) + lo > 0.0
         let exactBelow (f: float32) = (hi - float f) + lo < 0.0
-        if Single.IsInfinity f && not (Double.IsInfinity hi) then
+        if singleIsInfinity f && not (Double.IsInfinity hi) then
             // overflow: +: RU -> +inf, RD/RZ -> +fmax; -: RD -> -inf, RU/RZ -> -fmax
             if hi > 0.0 then (if rm = 1 then f else FMax) else (if rm = 2 then f else -FMax)
-        elif Single.IsInfinity f then f
+        elif singleIsInfinity f then f
         else
             match rm with
-            | 1 -> if exactAbove f then MathF.BitIncrement f else f
-            | 2 -> if exactBelow f then MathF.BitDecrement f else f
+            | 1 -> if exactAbove f then bitIncrement f else f
+            | 2 -> if exactBelow f then bitDecrement f else f
             | _ ->
-                if f > 0.0f && exactBelow f then MathF.BitDecrement f
-                elif f < 0.0f && exactAbove f then MathF.BitIncrement f
+                if f > 0.0f && exactBelow f then bitDecrement f
+                elif f < 0.0f && exactAbove f then bitIncrement f
                 elif f = 0.0f then (if hi + lo < 0.0 then -0.0f else if hi + lo > 0.0 then 0.0f else f)
                 else f
 
@@ -193,11 +194,11 @@ let twoSum (a: float) (b: float) =
 /// that lo breaks).
 let roundPairRne (hi: float) (lo: float) : float32 =
     let f = float32 hi
-    if lo = 0.0 || Single.IsInfinity f || Double.IsNaN hi then f
+    if lo = 0.0 || singleIsInfinity f || Double.IsNaN hi then f
     else
         let d = hi - float f
-        let up = MathF.BitIncrement f
-        let down = MathF.BitDecrement f
+        let up = bitIncrement f
+        let down = bitDecrement f
         // exactly halfway between f and a neighbour, and lo breaks the tie
         if d <> 0.0 && abs d = abs (float (if d > 0.0 then up else down) - float f) / 2.0 then
             if (d > 0.0) = (lo > 0.0) then (if d > 0.0 then up else down) else f
@@ -206,7 +207,7 @@ let roundPairRne (hi: float) (lo: float) : float32 =
 
 let add (rm: int) (a: float32) (b: float32) : float32 =
     if rm = 0 then a + b
-    elif Single.IsNaN a || Single.IsNaN b || Single.IsInfinity a || Single.IsInfinity b then a + b
+    elif singleIsNaN a || singleIsNaN b || singleIsInfinity a || singleIsInfinity b then a + b
     else
         let struct (s, e) = twoSum (float a) (float b)
         if s = 0.0 && e = 0.0 then (if rm = 2 && (bits a < 0 || bits b < 0) then -0.0f elif rm = 2 then 0.0f else a + b)
@@ -214,29 +215,29 @@ let add (rm: int) (a: float32) (b: float32) : float32 =
 
 let mul (rm: int) (a: float32) (b: float32) : float32 =
     if rm = 0 then a * b
-    elif Single.IsNaN a || Single.IsNaN b || Single.IsInfinity a || Single.IsInfinity b then a * b
+    elif singleIsNaN a || singleIsNaN b || singleIsInfinity a || singleIsInfinity b then a * b
     else roundF32 rm (float a * float b) 0.0
 
 /// a * b + c, fused (single rounding).
 let mad (rm: int) (a: float32) (b: float32) (c: float32) : float32 =
-    if rm = 0 then MathF.FusedMultiplyAdd(a, b, c)
-    elif Single.IsNaN a || Single.IsNaN b || Single.IsNaN c || Single.IsInfinity a || Single.IsInfinity b || Single.IsInfinity c then
-        MathF.FusedMultiplyAdd(a, b, c)
+    if rm = 0 then mathFFma a b c
+    elif singleIsNaN a || singleIsNaN b || singleIsNaN c || singleIsInfinity a || singleIsInfinity b || singleIsInfinity c then
+        mathFFma a b c
     else
         let struct (s, e) = twoSum (float a * float b) (float c)
-        if s = 0.0 && e = 0.0 then MathF.FusedMultiplyAdd(a, b, c)
+        if s = 0.0 && e = 0.0 then mathFFma a b c
         else roundF32 rm s e
 
 /// ALT-mode source mapping for F: +/-inf -> +/-fmax, denormal -> 0, NaN -> +0.
 let altSrc (f: float32) =
-    if Single.IsNaN f then 0.0f
-    elif Single.IsPositiveInfinity f then FMax
-    elif Single.IsNegativeInfinity f then -FMax
+    if singleIsNaN f then 0.0f
+    elif singleIsPosInf f then FMax
+    elif singleIsNegInf f then -FMax
     elif isDenorm f then (if f < 0.0f then -0.0f else 0.0f)
     else f
 
 /// ALT-mode result mapping: +/-inf -> +/-fmax.
 let altDst (f: float32) =
-    if Single.IsPositiveInfinity f then FMax
-    elif Single.IsNegativeInfinity f then -FMax
+    if singleIsPosInf f then FMax
+    elif singleIsNegInf f then -FMax
     else f

@@ -30,7 +30,33 @@ let private SEND_DESC_COLUMN = 69
 let private BRANCH_SRC_COLUMN = 46
 let private BRANCH_UIP_COLUMN = 66
 
-let private hex2 (b: byte) = b.ToString("x2")
+let private hexLower (width: int) (v: uint64) : string =
+    let digits = "0123456789abcdef"
+    let chars = Array.zeroCreate<char> width
+    let mutable x = v
+    for i = width - 1 downto 0 do
+        chars.[i] <- digits.[int (x &&& 0xFUL)]
+        x <- x >>> 4
+    System.String(chars)
+
+let private hexUpper (width: int) (v: uint64) : string =
+    let digits = "0123456789ABCDEF"
+    let chars = Array.zeroCreate<char> width
+    let mutable x = v
+    for i = width - 1 downto 0 do
+        chars.[i] <- digits.[int (x &&& 0xFUL)]
+        x <- x >>> 4
+    System.String(chars)
+
+let private hexTrimLower (v: uint32) : string =
+    if v = 0u then "0"
+    else
+        let s = hexLower 8 (uint64 v)
+        let mutable i = 0
+        while i < 7 && s.[i] = '0' do i <- i + 1
+        s.Substring(i)
+
+let private hex2 (b: byte) = hexLower 2 (uint64 b)
 
 let arfName (arf: int) : string =
     match arf with
@@ -130,18 +156,18 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
     let mutable idx = 0
     let mutable fmt = Format.Illegal
 
-    let verbose () = flags.HasFlag PrintFlags.Verbose
+    let verbose () = (flags &&& PrintFlags.Verbose) <> PrintFlags.None
 
     let text (s: string) =
         let s = if isNull s then "UNKNOWN" else s
         sb.Append(s) |> ignore
         for ch in s do
             column <- if ch = '\n' then 0 else column + 1
-    let uint (n: int) = text ((uint32 n).ToString())
+    let uint (n: int) = text (string (uint32 n))
     let pad (col: int) = while column < col do text " "
     let fieldSep (col: int) = if column < col then pad col else text " "
     let newline () = sb.Append('\n') |> ignore; column <- 0
-    let hexPad0 (n: uint32) = text ("0x" + n.ToString("X8"))
+    let hexPad0 (n: uint32) = text ("0x" + hexUpper 8 (uint64 n))
     let unknown () = text "?"
 
     let findLabel (target: int) =
@@ -217,14 +243,14 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
         let v = s.Imm
         let ok =
             match s.Type with
-            | Ty.UQ | Ty.Q | Ty.DF -> text ("0x" + v.ToString("x16")); true
-            | Ty.UD | Ty.UV | Ty.V | Ty.VF | Ty.F -> text ("0x" + (uint32 v).ToString("x8")); true
-            | Ty.D -> text ((int32 (uint32 v)).ToString()); true
-            | Ty.UW -> text ((uint16 v).ToString()); true
-            | Ty.W -> text ((int16 (uint16 v)).ToString()); true
-            | Ty.HF -> text ("0x" + (uint16 v).ToString("x4")); true
-            | Ty.UB -> text ((byte v).ToString()); true
-            | Ty.B -> text ((sbyte (byte v)).ToString()); true
+            | Ty.UQ | Ty.Q | Ty.DF -> text ("0x" + hexLower 16 v); true
+            | Ty.UD | Ty.UV | Ty.V | Ty.VF | Ty.F -> text ("0x" + hexLower 8 (uint64 (uint32 v))); true
+            | Ty.D -> text (string (int32 (uint32 v))); true
+            | Ty.UW -> text (string (uint16 v)); true
+            | Ty.W -> text (string (int16 (uint16 v))); true
+            | Ty.HF -> text ("0x" + hexLower 4 (uint64 (uint16 v))); true
+            | Ty.UB -> text (string (byte v)); true
+            | Ty.B -> text (string (sbyte (byte v))); true
             | _ -> text "<?>:?"; false
         if ok then this.PrintType s.Type
 
@@ -306,7 +332,7 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
         let target = if rel % 16 <> 0 then System.Int32.MinValue else idx + rel / 16
         let l = findLabel target
         if l >= 0 then text ("L" + string l)
-        else text ("0x" + (uint32 rel).ToString("x"))
+        else text ("0x" + hexTrimLower (uint32 rel))
 
     member this.PrintOperands() =
         match fmt with
@@ -562,7 +588,7 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
             match mt with
             | 0u -> "per_message_offset" | 1u -> "sample_position" | 2u -> "centroid" | _ -> "per_slot_offset"
         text (opName + " " + (if linear then "linear" else "persp"))
-        if data <> 0u then text (" data=0x" + data.ToString("x2"))
+        if data <> 0u then text (" data=0x" + hexLower 2 (uint64 data))
         this.ExecTail ()
 
     member this.PrintGateway () =
@@ -607,14 +633,15 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
         inst <- i
         idx <- n
         fmt <- Ops.format i.Op
-        if flags.HasFlag PrintFlags.ByteOffsets && layouts.Length > 0 then
-            sb.Append("0x").Append((addressBase + uint64 layouts.[n].Offset).ToString("x8")).Append(": ") |> ignore
-        if flags.HasFlag PrintFlags.Hex && layouts.Length > 0 then
+        if (flags &&& PrintFlags.ByteOffsets) <> PrintFlags.None && layouts.Length > 0 then
+            sb.Append("0x").Append(hexLower 8 (addressBase + uint64 layouts.[n].Offset)).Append(": ") |> ignore
+        if (flags &&& PrintFlags.Hex) <> PrintFlags.None && layouts.Length > 0 then
             let l = layouts.[n]
             let sz = if l.Compacted then 8 else 16
             for k in 0 .. sz - 1 do
                 sb.Append(hex2 raw.[rawStart + l.Offset + k]).Append(' ') |> ignore
-            if l.Compacted then sb.Append(' ', 24) |> ignore
+            if l.Compacted then
+                for _ = 1 to 24 do sb.Append(' ') |> ignore
         this.PrintPrefix()
         pad OPCODE_COLUMN
         this.PrintOpcode()
@@ -636,7 +663,7 @@ type private Printer(dev: DevInfo, flags: PrintFlags, layouts: Layout[], raw: by
 
 /// gen_printer::collect_labels
 let collectLabels (insts: Inst[]) : (int * int)[] =
-    let targets = System.Collections.Generic.SortedSet<int>()
+    let targets = System.Collections.Generic.HashSet<int>()
     for i in 0 .. insts.Length - 1 do
         let inst = insts.[i]
         let f = Ops.format inst.Op
@@ -648,14 +675,14 @@ let collectLabels (insts: Inst[]) : (int * int)[] =
                         let rel = int32 src.Imm
                         let target = if rel % 16 <> 0 then System.Int32.MinValue else i + rel / 16
                         if target >= 0 && target <= insts.Length then targets.Add target |> ignore
-    targets |> Seq.mapi (fun k t -> (t, k)) |> Array.ofSeq
+    targets |> Seq.sort |> Seq.mapi (fun k t -> (t, k)) |> Array.ofSeq
 
 /// Print a decoded program. `raw`/`rawStart` and `layouts` supply the hex
 /// prefix and {Compacted} annotations (pass empty layouts to omit them).
 let printProgram (dev: DevInfo) (flags: PrintFlags) (insts: Inst[]) (layouts: Layout[])
                  (raw: byte[]) (rawStart: int) : string =
     let p = Printer(dev, flags, layouts, raw, rawStart, 0UL)
-    let labels = if flags.HasFlag PrintFlags.NoLabels then [||] else collectLabels insts
+    let labels = if (flags &&& PrintFlags.NoLabels) <> PrintFlags.None then [||] else collectLabels insts
     p.SetLabels labels
     let mutable next = 0
     for i in 0 .. insts.Length - 1 do
@@ -671,7 +698,7 @@ let printProgram (dev: DevInfo) (flags: PrintFlags) (insts: Inst[]) (layouts: La
 
 /// Decode + print raw bytes as `gentool disasm -p adl [--hex] [-v]` would.
 let disassemble (dev: DevInfo) (flags: PrintFlags) (bytes: byte[]) : string =
-    let (insts, layouts, _) = decodeProgram dev bytes 0 bytes.Length (flags.HasFlag PrintFlags.NoLabels)
+    let (insts, layouts, _) = decodeProgram dev bytes 0 bytes.Length ((flags &&& PrintFlags.NoLabels) <> PrintFlags.None)
     printProgram dev flags insts layouts bytes 0
 
 /// Print a single instruction (no labels, no layout).

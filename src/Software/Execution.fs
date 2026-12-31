@@ -1,8 +1,11 @@
 module internal Rbt.Gpu.Software.Execution
 
 open System
+#if !RBT
 open System.Numerics
+#endif
 open Gpu.Ir
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 open Rbt.Gpu.Software.Memory
 open Rbt.Gpu.Software.Shader
@@ -36,10 +39,10 @@ let private binary ty op x y =
     | BinOp.Le -> boolean (if fp then x<=y elif signed then int a<=int b else a<=b)
     | BinOp.Gt -> boolean (if fp then x>y elif signed then int a>int b else a>b)
     | BinOp.Ge -> boolean (if fp then x>=y elif signed then int a>=int b else a>=b)
-    | BinOp.Min -> if fp then Single.MinNumber(x,y) elif signed then word (uint32 (min (int a) (int b))) else word (min a b)
-    | BinOp.Max -> if fp then Single.MaxNumber(x,y) elif signed then word (uint32 (max (int a) (int b))) else word (max a b)
-    | BinOp.Pow -> MathF.Pow(x,y)
-    | BinOp.Atan2 -> MathF.Atan2(x,y)
+    | BinOp.Min -> if fp then singleMinNumber x y elif signed then word (uint32 (min (int a) (int b))) else word (min a b)
+    | BinOp.Max -> if fp then singleMaxNumber x y elif signed then word (uint32 (max (int a) (int b))) else word (max a b)
+    | BinOp.Pow -> mathFPow x y
+    | BinOp.Atan2 -> mathFAtan2 x y
     | BinOp.Step -> if y < x then 0f else 1f
     | _ -> invalidOp "Expected component-wise operation"
 
@@ -51,11 +54,13 @@ let private unary ty op x =
     | UnOp.Abs -> if ty = F32 then abs x elif ty = I32 && integer x < 0 then word (0u-bits x) else x
     | UnOp.Sign ->
         if ty = F32 then
-            if Single.IsNaN x then Single.NaN
+            if singleIsNaN x then x
             elif x > 0f then 1f
             elif x < 0f then -1f
             else 0f
-        elif ty = I32 then word (uint32 (sign (integer x)))
+        elif ty = I32 then
+            let iv = integer x
+            word (uint32 (if iv > 0 then 1 elif iv < 0 then -1 else 0))
         else word (min 1u (bits x))
     | UnOp.Sqrt -> sqrt x
     | UnOp.Rsqrt -> 1f/sqrt x
@@ -65,8 +70,8 @@ let private unary ty op x =
     | UnOp.Trunc -> truncate x
     | UnOp.Sin -> sin x
     | UnOp.Cos -> cos x
-    | UnOp.Exp2 -> MathF.Pow(2f,x)
-    | UnOp.Log2 -> MathF.Log2 x
+    | UnOp.Exp2 -> mathFPow 2f x
+    | UnOp.Log2 -> mathFLog2 x
     | UnOp.Tan -> tan x
     | UnOp.Asin -> asin x
     | UnOp.Acos -> acos x
@@ -89,8 +94,8 @@ let private bin op t tx ty (x:Vector4) (y:Vector4) =
     let n = width tx
     match op with
     | BinOp.Dot -> scalar (dot n x y)
-    | BinOp.Distance -> scalar (sqrt (dot n (x-y) (x-y)))
-    | BinOp.Reflect -> x - (2f*dot n x y)*y
+    | BinOp.Distance -> let d = Vector4.Subtract(x, y) in scalar (sqrt (dot n d d))
+    | BinOp.Reflect -> Vector4.Subtract(x, Vector4.Multiply(2f * dot n x y, y))
     | BinOp.Cross -> Vector4(x.Y*y.Z-x.Z*y.Y,x.Z*y.X-x.X*y.Z,x.X*y.Y-x.Y*y.X,0f)
     | _ ->
         let mutable v = Vector4.Zero
@@ -101,7 +106,7 @@ let private bin op t tx ty (x:Vector4) (y:Vector4) =
 let private un op t tx (x:Vector4) =
     match op with
     | UnOp.Length -> scalar (sqrt (dot (width tx) x x))
-    | UnOp.Normalize -> x / sqrt (dot (width tx) x x)
+    | UnOp.Normalize -> Vector4.Divide(x, sqrt (dot (width tx) x x))
     | _ ->
         let mutable v = Vector4.Zero
         for i = 0 to width t-1 do v[i] <- unary (kind tx) op x[i]
@@ -164,7 +169,7 @@ let private buffer (bindings:Bindings) s b =
 let private textureLayer (bindings:Bindings) b (layer:int) =
     match bindings[struct(0,b)] with
     | Texture(t,_) -> t
-    | ArrayTexture(ls,_) -> ls[Math.Clamp(layer, 0, ls.Length - 1)]
+    | ArrayTexture(ls,_) -> ls[mathClampInt layer 0 (ls.Length - 1)]
     | _ -> invalidOp "Expected image"
 let private textureDims (bindings:Bindings) b =
     match bindings[struct(0,b)] with
@@ -190,7 +195,8 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
         | Instr.Un(v,t,op,x) -> r[v] <- un op t p.Types[x] r[x]
         | Instr.Extract(v,_,x,j) -> r[v] <- scalar r[x].[j]
         | Instr.Insert(v,_,x,j,y) ->
-            let mutable a = r[x]
+            let src = r[x]
+            let mutable a = Vector4(src.X, src.Y, src.Z, src.W)
             a[j] <- r[y].X
             r[v] <- a
         | Instr.Compose(v,_,xs) ->
@@ -204,7 +210,8 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
         | Instr.Select(v,t,c,x,y) ->
             if width p.Types[c] = 1 then r[v] <- if bits r[c].X <> 0u then r[x] else r[y]
             else
-                let mutable a = r[y]
+                let src = r[y]
+                let mutable a = Vector4(src.X, src.Y, src.Z, src.W)
                 for i = 0 to width t-1 do if bits r[c].[i] <> 0u then a[i] <- r[x].[i]
                 r[v] <- a
         | Instr.AllocLocal(v,_) -> r[v] <- Vector4.Zero
@@ -233,17 +240,17 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
             let tw,th,tl = textureDims bindings b
             r[v] <- Vector4(word (uint32 tw),word (uint32 th),word (uint32 tl),0f)
         | Instr.SampleTextureLod(v,_,b,c,l) ->
-            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            let layer = if width p.Types[c] >= 3 then int (round r[c].Z) else 0
             r[v] <- sample (textureLayer bindings b layer) (sampler bindings b) r[c] r[l].X
         | Instr.SampleTextureLodWithSampler(v,_,b,s,c,l) ->
-            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            let layer = if width p.Types[c] >= 3 then int (round r[c].Z) else 0
             r[v] <- sample (textureLayer bindings b layer) (sampler bindings s) r[c] r[l].X
         | Instr.SampleCubeWithSampler(v,_,b,_,d) -> r[v] <- sampleCube (cube bindings b) r[d]
         | Instr.SampleTexture(v,_,b,c) when not p.Quad ->
-            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            let layer = if width p.Types[c] >= 3 then int (round r[c].Z) else 0
             r[v] <- sample (textureLayer bindings b layer) (sampler bindings b) r[c] 0f
         | Instr.SampleTextureWithSampler(v,_,b,s,c) when not p.Quad ->
-            let layer = if width p.Types[c] >= 3 then int (MathF.Round r[c].Z) else 0
+            let layer = if width p.Types[c] >= 3 then int (round r[c].Z) else 0
             r[v] <- sample (textureLayer bindings b layer) (sampler bindings s) r[c] 0f
         | Instr.SampleTexture _ | Instr.SampleTextureWithSampler _ | Instr.Dfdx _ | Instr.Dfdy _ | Instr.Barrier ->
             pause <- true
@@ -259,13 +266,13 @@ let private runUntilSync (p:Shader) (bindings:Bindings) (shared:Slice) (lane:Lan
 
 let private derivative (lanes:Lane[]) i axis x =
     let lo = i &&& (~~~axis)
-    lanes[lo+axis].Reg[x] - lanes[lo].Reg[x]
+    Vector4.Subtract(lanes[lo+axis].Reg[x], lanes[lo].Reg[x])
 
 let run p bindings shared (lanes:Lane[]) =
     for l in lanes do
         l.PC <- 0
         l.Steps <- 0
-        Array.Clear l.Outputs
+        for oi = 0 to l.Outputs.Length - 1 do l.Outputs.[oi] <- Vector4.Zero
     let mutable running = true
     while running do
         for l in lanes do runUntilSync p bindings shared l
@@ -280,11 +287,11 @@ let run p bindings shared (lanes:Lane[]) =
                 | Instr.Dfdx(v,_,x) -> l.Reg[v] <- derivative lanes i 1 x
                 | Instr.Dfdy(v,_,x) -> l.Reg[v] <- derivative lanes i 2 x
                 | (Instr.SampleTexture(v,_,b,c) | Instr.SampleTextureWithSampler(v,_,b,_,c)) as ins ->
-                    let layer = if width p.Types[c] >= 3 then int (MathF.Round l.Reg[c].Z) else 0
+                    let layer = if width p.Types[c] >= 3 then int (round l.Reg[c].Z) else 0
                     let t = textureLayer bindings b layer
                     let s = sampler bindings (match ins with Instr.SampleTextureWithSampler(_,_,_,sb,_) -> sb | _ -> b)
                     let scale = Vector4(float32 t.Width,float32 t.Height,0f,0f)
-                    let dx,dy = derivative lanes i 1 c * scale, derivative lanes i 2 c * scale
+                    let dx,dy = Vector4.Multiply(derivative lanes i 1 c, scale), Vector4.Multiply(derivative lanes i 2 c, scale)
                     let rho = max (dx.LengthSquared()) (dy.LengthSquared())
                     l.Reg[v] <- sample t s l.Reg[c] (rho-1f)
                 | _ -> invalidOp "Unexpected synchronization point"
@@ -302,6 +309,6 @@ let dispatch (p:Shader) bindings nx ny nz =
     for gz = 0 to nz-1 do
         for gy = 0 to ny-1 do
             for gx = 0 to nx-1 do
-                Array.Clear shared.Bytes
+                for si = 0 to shared.Bytes.Length - 1 do shared.Bytes.[si] <- 0uy
                 for l in lanes do l.Group <- struct(gx,gy,gz)
                 run p bindings shared lanes

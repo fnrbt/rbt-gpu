@@ -224,7 +224,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
         | _ -> fail "only compute kernels are supported"
     let pow2 v = v > 0 && (v &&& (v - 1)) = 0
     if not (pow2 lx && pow2 ly && pow2 lz) then fail "local size must be powers of two"
-    let log2 (v: int) = Numerics.BitOperations.Log2(uint32 v)
+    let log2 (v: int) = Gpu.RbtCompat.log2U32 (uint32 v)
     if lx > 1024 || ly > 1024 || lz > 1024 || lx * ly * lz > 1024 then
         fail "at most 1024 work-items per group"
     if gfx <> 1200 then
@@ -321,7 +321,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                 let lv = builtin li
                 l.Alu OP_SHL d [ cs w 0 Ty.D; k' (immUD (uint32 (log2 sz))) ] |> ignore
                 l.Alu OP_ADD d [ cs r 0 Ty.D; cs lv 0 Ty.D ] |> ignore
-            | _ -> fail (sprintf "unsupported compute builtin: %A" b)
+            | _ -> fail (sprintf "unsupported compute builtin: %s" (Print.builtin b))
             builtinVals.[b] <- r
             r
     for b in usedBuiltins k.Body |> List.distinct do builtin b |> ignore
@@ -516,7 +516,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
             let put (comp: int) (cc: Const) =
                 let d = cd x comp (hwTy sty)
                 match cc with
-                | CF32 f -> l.Alu Ops.MOV d [ k' (imm Ty.F (uint64 (uint32 (BitConverter.SingleToInt32Bits f)))) ] |> ignore
+                | CF32 f -> l.Alu Ops.MOV d [ k' (imm Ty.F (uint64 (uint32 (Gpu.RbtCompat.singleToInt32Bits f)))) ] |> ignore
                 | CI32 i -> l.Alu Ops.MOV d [ k' (immD i) ] |> ignore
                 | CU32 u -> l.Alu Ops.MOV d [ k' (immUD u) ] |> ignore
                 | CBool bv -> l.Alu Ops.MOV d [ k' (immD (if bv then -1 else 0)) ] |> ignore
@@ -598,7 +598,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                     l.Alu OP_MUL (cd r 0 Ty.F) [ cs xa 0 Ty.F; cs xb 0 Ty.F ] |> ignore
                     for cc in 1 .. n - 1 do
                         l.Alu OP_MAD (cd r 0 Ty.F) [ cs r 0 Ty.F; cs xa cc Ty.F; cs xb cc Ty.F ] |> ignore
-                | _ -> fail (sprintf "unsupported binary operation: %A" op)
+                | _ -> fail (sprintf "unsupported binary operation: %s" (Print.binOp op))
         | Instr.Un (v, t, op, a) ->
             let xa = valOf a
             if xa.Comps.Length <> widthOf t then fail "unary operand width mismatch"
@@ -638,7 +638,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
                 | UnOp.Cos -> l.Math 7 d sa none
                 | UnOp.Exp2 -> l.Math 3 d sa none
                 | UnOp.Log2 -> l.Math 2 d sa none
-                | _ -> fail (sprintf "unsupported unary operation: %A" op)
+                | _ -> fail (sprintf "unsupported unary operation: %s" (Print.unOp op))
         | Instr.Extract (v, t, a, idx) ->
             let xa = valOf a
             if idx < 0 || idx >= xa.Comps.Length || widthOf t <> 1 then fail "invalid extract"
@@ -726,7 +726,7 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
             l.Branch Ops.CONT false |> ignore
         | Instr.Return -> ()
         | _ ->
-            fail ("unsupported instruction for compute: " + sprintf "%A" ins)
+            fail "unsupported instruction for compute"
 
     // Return is only allowed as the final top-level instruction.
     let rec checkReturns (b: Block) (top: bool) =
@@ -939,7 +939,7 @@ let private compileFor gfx (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
             let padded = Array.append ra.Code (Array.init 4 (fun _ -> Inst(Op = Ops.NOP, ExecSize = 1)))
             let insts = if gfx = 1255 then Gen12Swsb.scheduleHpg padded else Gen12Swsb.schedule padded
             Gen12Encode.fillJumps insts
-            Gen12Encode.encodeProgram insts
+            Gen12Encode.encodeProgramArray insts
     let (lx, ly, lz) = match k.Stage with Compute s -> s | _ -> (1, 1, 1)
     { GfxVersion = gfx
       Code = code
@@ -1002,7 +1002,7 @@ let lowerKernelWords (k: Kernel) : Result<uint32[], string> =
     match compileKernel k with
     | Error e -> Error e
     | Ok g ->
-        Ok (Array.init (g.Code.Length / 4) (fun i -> BitConverter.ToUInt32(g.Code, 4 * i)))
+        Ok (Array.init (g.Code.Length / 4) (fun i -> Gpu.RbtCompat.readU32LE g.Code (4 * i)))
 
 // --- packaging -------------------------------------------------------------------
 

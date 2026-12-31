@@ -1,5 +1,5 @@
 // PTXAS=/path/to/CUDA-12/bin/ptxas dotnet fsi tests/NvidiaCompiler.fsx
-#load "../src/Core/Ir.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs"
 #load "../src/Frontends/Glsl.fs"
 #load "../src/Frontends/Wgsl.fs"
 #load "../src/Backends/Nvidia.fs"

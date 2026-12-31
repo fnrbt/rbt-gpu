@@ -10,6 +10,7 @@
     <WarnOn>3390;$(WarnOn)</WarnOn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="RbtCompat.fs" />
     <Compile Include="Ir.fs" />
     <Compile Include="IrBinary.fs" />
     <Compile Include="Device.fs" />

@@ -26,8 +26,8 @@ module Rbt.Gpu.Render.Codec
 // Resource existence and encoder/pass state are the provider's concern.
 
 open System
-open System.Buffers.Binary
 open System.Text
+open Gpu.RbtCompat
 open Rbt.Gpu.Device
 open Rbt.Gpu.Render.Protocol
 
@@ -61,16 +61,15 @@ let private bad (msg: string) : 'a = raise (CodecError msg)
 let private badTag (what: string) (tag: byte) : 'a =
     bad ("unknown " + what + " tag " + tag.ToString())
 
-let private strictUtf8 = UTF8Encoding(false, true)
-
-let private utf8Length (s: string) : int =
-    // UTF-8 never uses fewer bytes than UTF-16 code units.
+let private encodeStrictUtf8 (s: string) : byte[] =
     if s.Length > MaxStringBytes then bad "string exceeds max length"
-    let n =
-        try strictUtf8.GetByteCount(s)
-        with :? EncoderFallbackException -> bad "string is not valid Unicode"
-    if n > MaxStringBytes then bad "string exceeds max length"
-    n
+    match utf8BytesStrict s with
+    | Error msg -> bad msg
+    | Ok bs ->
+        if bs.Length > MaxStringBytes then bad "string exceeds max length"
+        bs
+
+let private utf8Length (s: string) : int = (encodeStrictUtf8 s).Length
 
 // --- primitive writer / reader ----------------------------------------------
 
@@ -85,7 +84,7 @@ type private Writer() =
         if needed > buf.Length then
             let size = Math.Min(MaxCommandBytes, Math.Max(needed, buf.Length * 2))
             let grown = Array.zeroCreate<byte> size
-            Buffer.BlockCopy(buf, 0, grown, 0, pos)
+            Array.blit buf 0 grown 0 pos
             buf <- grown
         let at = pos
         pos <- needed
@@ -99,23 +98,23 @@ type private Writer() =
 
     member w.U16(v: uint16) : unit =
         let at = w.Reserve(2)
-        BinaryPrimitives.WriteUInt16LittleEndian(Span<byte>(buf, at, 2), v)
+        writeU16LE buf at v
 
     member w.I32(v: int32) : unit =
         let at = w.Reserve(4)
-        BinaryPrimitives.WriteInt32LittleEndian(Span<byte>(buf, at, 4), v)
+        writeI32LE buf at v
 
     member w.U32(v: uint32) : unit =
         let at = w.Reserve(4)
-        BinaryPrimitives.WriteUInt32LittleEndian(Span<byte>(buf, at, 4), v)
+        writeU32LE buf at v
 
     member w.U64(v: uint64) : unit =
         let at = w.Reserve(8)
-        BinaryPrimitives.WriteUInt64LittleEndian(Span<byte>(buf, at, 8), v)
+        writeU64LE buf at v
 
     member w.F32(v: float32) : unit =
         let at = w.Reserve(4)
-        BinaryPrimitives.WriteSingleLittleEndian(Span<byte>(buf, at, 4), v)
+        writeF32LE buf at v
 
     member w.Bool(v: bool) : unit =
         w.U8(if v then 1uy else 0uy)
@@ -136,19 +135,19 @@ type private Writer() =
     /// A null string is written as the empty string.
     member w.Str(value: string) : unit =
         let s = if isNull value then "" else value
-        let n = utf8Length s
-        w.I32(n)
-        let at = w.Reserve(n)
-        strictUtf8.GetBytes(s, 0, s.Length, buf, at) |> ignore
+        let bs = encodeStrictUtf8 s
+        w.I32(bs.Length)
+        let at = w.Reserve(bs.Length)
+        Array.blit bs 0 buf at bs.Length
 
     member w.Blob(bytes: byte[]) : unit =
         w.I32(bytes.Length)
         let at = w.Reserve(bytes.Length)
-        Buffer.BlockCopy(bytes, 0, buf, at, bytes.Length)
+        Array.blit bytes 0 buf at bytes.Length
 
     member _.ToArray() : byte[] =
         let result = Array.zeroCreate<byte> pos
-        Buffer.BlockCopy(buf, 0, result, 0, pos)
+        Array.blit buf 0 result 0 pos
         result
 
 type private Reader(data: byte[], start: int, length: int) =
@@ -183,23 +182,23 @@ type private Reader(data: byte[], start: int, length: int) =
 
     member r.U16() : uint16 =
         let at = r.Take(2)
-        BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlySpan<byte>(data, at, 2))
+        readU16LE data at
 
     member r.I32() : int32 =
         let at = r.Take(4)
-        BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(data, at, 4))
+        readI32LE data at
 
     member r.U32() : uint32 =
         let at = r.Take(4)
-        BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(data, at, 4))
+        readU32LE data at
 
     member r.U64() : uint64 =
         let at = r.Take(8)
-        BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan<byte>(data, at, 8))
+        readU64LE data at
 
     member r.F32() : float32 =
         let at = r.Take(4)
-        BinaryPrimitives.ReadSingleLittleEndian(ReadOnlySpan<byte>(data, at, 4))
+        readF32LE data at
 
     member r.Bool() : bool =
         match r.U8() with
@@ -232,14 +231,15 @@ type private Reader(data: byte[], start: int, length: int) =
     member r.Str() : string =
         let n = r.Bounded("string length", MaxStringBytes)
         let at = r.Take(n)
-        try strictUtf8.GetString(data, at, n)
-        with :? DecoderFallbackException -> bad "string is not valid UTF-8"
+        match utf8StringStrict data at n with
+        | Ok s -> s
+        | Error msg -> bad msg
 
     member r.Blob() : byte[] =
         let n = r.I32()
         let at = r.Take(n)
         let result = Array.zeroCreate<byte> n
-        Buffer.BlockCopy(data, at, result, 0, n)
+        Array.blit data at result 0 n
         result
 
 let private writeArray (w: Writer) (what: string) (items: 'a array) (item: Writer -> 'a -> unit) : unit =
@@ -849,7 +849,7 @@ let private readShaderSource (decoders: ShaderDecoders) (r: Reader) : ShaderModu
     // Zero matches no format, so a blob too short for a magic is treated as RGIR.
     let leading =
         if bytes.Length < 4 then 0u
-        else BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(bytes, 0, 4))
+        else readU32LE bytes 0
     let canonical =
         match leading with
         | DxbcMagic
@@ -1707,6 +1707,7 @@ let private decodeStream (decoders: ShaderDecoders) (bytes: byte[]) : Result<Com
     if isNull bytes then Error "Render codec: input is null"
     else decodeStreamRange decoders bytes 0 bytes.Length
 
+#if !RBT
 /// Decode an untrusted command stream directly from a ReadOnlyMemory<byte> slice (0 copies when array-backed).
 let decodeMemoryWithShaders
     (decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
@@ -1718,6 +1719,7 @@ let decodeMemoryWithShaders
         decodeStreamRange { Dxbc = decodeDxbc; Spirv = decodeSpirV } seg.Array seg.Offset seg.Count
     else
         decodeStream { Dxbc = decodeDxbc; Spirv = decodeSpirV } (bytes.ToArray())
+#endif
 
 /// Decode an untrusted command stream. Shader modules must be canonical RGIR and
 /// always decode to IrKernel.

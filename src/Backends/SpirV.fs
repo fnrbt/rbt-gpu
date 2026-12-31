@@ -228,10 +228,10 @@ let private UboVec4Count              = 256u // 4 KiB per uniform buffer
 // --- helpers ----------------------------------------------------------------
 
 let private encodeString (s: string) : uint32[] =
-    let bs = System.Text.Encoding.UTF8.GetBytes(s + "\x00")
+    let bs = Gpu.RbtCompat.utf8Bytes (s + "\x00")
     let padded = Array.zeroCreate<byte> (((bs.Length + 3) / 4) * 4)
-    Buffer.BlockCopy(bs, 0, padded, 0, bs.Length)
-    Array.init (padded.Length / 4) (fun i -> BitConverter.ToUInt32(padded, i * 4))
+    Array.blit bs 0 padded 0 bs.Length
+    Array.init (padded.Length / 4) (fun i -> Gpu.RbtCompat.readU32LE padded (i * 4))
 
 let private tyByteSize = function
     | Scalar _ -> 4
@@ -445,7 +445,7 @@ type private SpvBuilder() =
             constPool.[key] <- id; id
 
     member this.ConstF32(f: float32) =
-        this.Const32(this.TypeFloat(32), BitConverter.SingleToUInt32Bits f)
+        this.Const32(this.TypeFloat(32), Gpu.RbtCompat.singleToUInt32Bits f)
 
     member this.ConstI32(i: int32) =
         this.Const32(this.TypeInt(32, true), uint32 i)
@@ -827,7 +827,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
             | Scalar F32, CI32 i -> b.ConstF32 (float32 i)
             | Scalar U32, CI32 i -> b.ConstU32 (uint32 i)
             | Scalar I32, CU32 u -> b.ConstI32 (int32 u)
-            | _ -> failwithf "SpirV: constant %A incompatible with type %A" c t
+            | _ -> failwithf "SpirV: constant %s incompatible with type %s" (Print.constVal c) (Print.ty t)
 
         let elemIndexFromByteOff (offV: ValueId) (elemByteSz: int) : uint32 =
             let offId = getV offV
@@ -836,7 +836,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 match offTy with
                 | Scalar U32 -> offId
                 | Scalar I32 -> b.EmitRes(OpBitcast, tUint, [| offId |])
-                | _ -> failwithf "SpirV: byte offset must be i32/u32, got %A" offTy
+                | _ -> failwithf "SpirV: byte offset must be i32/u32, got %s" (Print.ty offTy)
             if elemByteSz = 1 then offU
             elif isPow2 elemByteSz then
                 let sh = b.ConstU32(uint32 (log2Int elemByteSz))
@@ -1076,7 +1076,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 match resTy with
                 | Scalar I32 -> b.EmitRes(OpBitcast, tInt, [| u |])
                 | Scalar U32 -> u
-                | _ -> failwithf "SpirV: unexpected type %A for builtin %A" resTy btn
+                | _ -> failwithf "SpirV: unexpected type %s for builtin %s" (Print.ty resTy) (Print.builtin btn)
             match btn with
             | Builtin.WorkitemIdX -> loadVec3Comp Builtin.WorkitemIdX 0u
             | Builtin.WorkitemIdY -> loadVec3Comp Builtin.WorkitemIdX 1u
@@ -1104,7 +1104,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 b.EmitRes(OpLoad, tV4F, [| builtinVars.[Builtin.FragCoord] |])
             | Builtin.FrontFacing ->
                 b.EmitRes(OpLoad, tBool, [| builtinVars.[Builtin.FrontFacing] |])
-            | _ -> failwithf "SpirV: builtin %A cannot be loaded" btn
+            | _ -> failwithf "SpirV: builtin %s cannot be loaded" (Print.builtin btn)
 
         let rec emitBlock (blk: Block) =
             for ins in blk.Instrs do
@@ -1161,7 +1161,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                 | Instr.StoreBuiltin(Builtin.FragDepth, x) ->
                     b.Emit(OpStore, [| fragDepthVar.Value; getV x |])
                 | Instr.StoreBuiltin(btn, _) ->
-                    failwithf "SpirV: cannot store builtin %A" btn
+                    failwithf "SpirV: cannot store builtin %s" (Print.builtin btn)
                 | Instr.LoadUniform(v, t, set, binding) ->
                     setV v (emitLoadUniform t set binding kU0) t
                 | Instr.LoadUniformOffset(v, t, set, binding, off) ->
@@ -1169,7 +1169,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                         match getT off with
                         | Scalar U32 -> getV off
                         | Scalar I32 -> b.EmitRes(OpBitcast, tUint, [| getV off |])
-                        | other -> failwithf "SpirV: uniform offset must be i32/u32, got %A" other
+                        | other -> failwithf "SpirV: uniform offset must be i32/u32, got %s" (Print.ty other)
                     setV v (emitLoadUniform t set binding offU) t
                 | Instr.LoadBuffer(v, t, binding, off) ->
                     let bufVar, elemTy = bufVars.[binding]
@@ -1252,7 +1252,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                     let res =
                         match t with
                         | Scalar s -> castWordToScalar s w
-                        | _ -> failwithf "SpirV: LoadShared supports 32-bit scalars, got %A" t
+                        | _ -> failwithf "SpirV: LoadShared supports 32-bit scalars, got %s" (Print.ty t)
                     setV v res t
                 | Instr.StoreShared(off, x) ->
                     let sv = sharedVar.Value
@@ -1263,7 +1263,7 @@ let emit (k: Kernel) : Result<uint32[], string> =
                         match getT x with
                         | Scalar U32 -> getV x
                         | Scalar I32 | Scalar F32 -> b.EmitRes(OpBitcast, tUint, [| getV x |])
-                        | _ -> failwithf "SpirV: StoreShared supports 32-bit scalars, got %A" (getT x)
+                        | _ -> failwithf "SpirV: StoreShared supports 32-bit scalars, got %s" (Print.ty (getT x))
                     b.Emit(OpStore, [| p; xu |])
                 | Instr.AtomicBuffer(v, t, op, binding, off, x) ->
                     let bufVar, elemTy = bufVars.[binding]

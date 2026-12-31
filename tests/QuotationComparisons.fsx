@@ -1,7 +1,7 @@
 // dotnet fsi tests/QuotationComparisons.fsx
 // Comparisons in quoted kernels must yield Bool. The emitted SPIR-V words are inspected directly, then
 // each kernel runs on the software executor, before and after CSE and a SPIR-V round trip.
-#load "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
+#load "../src/Core/RbtCompat.fs" "../src/Core/Ir.fs" "../src/Core/IrBinary.fs" "../src/Core/Device.fs"
 #load "../src/Frontends/Quotation.fs" "../src/Frontends/SpirVReader.fs" "../src/Backends/SpirV.fs"
 #load "../src/Software/Memory.fs" "../src/Software/Shader.fs" "../src/Software/Execution.fs"
 

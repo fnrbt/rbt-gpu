@@ -1,15 +1,15 @@
 module internal Gpu.DxbcFormat
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
 open Gpu.Ir
+open Gpu.RbtCompat
 
 exception InvalidShader of string
 let reject message = raise (InvalidShader message)
 let check condition message = if not condition then reject message
 let bits shift mask (word:uint32) = int (word >>> shift) &&& mask
-let word (bytes:byte[]) offset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset,4))
+let word (bytes:byte[]) offset = readU32LE bytes offset
 
 // Signature records are indexed by register components, not by declaration order.
 // The second mask is read for inputs and never-written for outputs.
@@ -42,7 +42,7 @@ let private signature (bytes:byte[]) start size (tag:string) =
             check (bytes[start+stop] >= 33uy && bytes[start+stop] < 127uy && stop-n < 255) "invalid semantic name"
             stop <- stop+1
         check (stop > n && stop < size) "missing semantic name or terminator"
-        let name = Text.Encoding.ASCII.GetString(bytes,start+n,stop-n)
+        let name = utf8StringSlice bytes (start+n) (stop-n)
         let index,systemValue = get (p+4),get (p+8)
         check (index >= 0 && names.Add(struct(name.ToUpperInvariant(),index))) "invalid or duplicate semantic"
         let kind = match get (p+12) with 1 -> U32 | 2 -> I32 | 3 -> F32 | _ -> reject "invalid signature component type"
@@ -51,7 +51,7 @@ let private signature (bytes:byte[]) start size (tag:string) =
         check (flags &&& ~~~0xf0f = 0 && mask <> 0) "invalid signature mask"
         if reg = depthRegister then
             // FXC leaves the system value zero here; D3D_NAME_DEPTH is 65.
-            check (tag.StartsWith("OSG",StringComparison.Ordinal) && name.Equals("SV_Depth",StringComparison.OrdinalIgnoreCase) &&
+            check (tag.StartsWith("OSG",StringComparison.Ordinal) && equalsIgnoreCaseAscii name "SV_Depth" &&
                    index = 0 && kind = F32 && mask = 1 && (systemValue = 0 || systemValue = 65)) "unsupported signature register"
         else
             check (reg >= 0 && reg < 32) "invalid signature register"
@@ -68,7 +68,7 @@ let container (bytes:byte[]) =
     let count = get 28
     check (count > 0 && count <= 1024 && count <= (bytes.Length-32)/4) "invalid chunk count"
     let offsets = Array.init count (fun i -> get (32+4*i))
-    Array.sortInPlace offsets
+    arraySortInPlaceInt offsets
     let mutable limit = 32+4*count
     let mutable inputs,outputs,code = None,None,None
     for p in offsets do
@@ -76,7 +76,7 @@ let container (bytes:byte[]) =
         let size = get (p+4)
         check (size >= 0 && size <= bytes.Length-p-8) "invalid chunk size"
         limit <- p+8+size
-        match Text.Encoding.ASCII.GetString(bytes,p,4) with
+        match utf8StringSlice bytes p 4 with
         | "ISGN" | "ISG1" as tag ->
             check inputs.IsNone "duplicate input signature"
             inputs <- Some (signature bytes (p+8) size tag)
@@ -176,7 +176,7 @@ type Cursor(bytes:byte[],start:int,finish:int,model:int) =
         if ranged then
             let key = struct(file,id)
             if declaration then
-                check (index <= row && ranges.TryAdd(key,struct(index,row))) "reversed or duplicate descriptor range"
+                check (index <= row && dictTryAdd ranges key (struct(index,row))) "reversed or duplicate descriptor range"
             else
                 match ranges.TryGetValue key with
                 | true,struct(first,last) when index >= first && index <= last -> ()

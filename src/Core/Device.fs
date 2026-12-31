@@ -445,6 +445,7 @@ type ITextureLayerWriter =
         width: uint32 *
         height: uint32 -> unit
 
+#if !RBT
 // --- optional zero-copy slice transfer & ownership-handoff extensions -------
 // Backends opt in by implementing ISliceTransferDevice alongside IGpuDevice so
 // Render/1 can pass ReadOnlyMemory<byte> wire slices straight to device uploads
@@ -462,6 +463,7 @@ type ISliceTransferDevice =
         y: uint32 *
         width: uint32 *
         height: uint32 -> unit
+#endif
 
 /// Optional ownership-transfer writer implemented by Render/1 Client devices:
 /// callers transfer ownership of an already-private/immutable byte[] without
