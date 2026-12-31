@@ -1,4 +1,8 @@
+#if RBT
+module Gpu.NvidiaSass.SassTypes
+#else
 module Gpu.Nvidia.SassTypes
+#endif
 
 // =============================================================================
 // Pure-F# NVIDIA SASS Instruction Model (Turing SM75 -> Ampere SM80/86 ->

@@ -1,4 +1,8 @@
+#if RBT
+module Gpu.NvidiaSass.SassEncode
+#else
 module Gpu.Nvidia.SassEncode
+#endif
 
 // =============================================================================
 // Exact 128-bit NVIDIA SASS Binary Encoder (SM75 / SM80 / SM86 / SM89 / SM120)
@@ -20,7 +24,11 @@ module Gpu.Nvidia.SassEncode
 //   Hi[61:58]  : Ctrl.Reuse (4 bits)
 //   Hi[63:62]  : Ctrl.BatchCtrl (2 bits, SM120+)
 
+#if RBT
+open Gpu.NvidiaSass.SassTypes
+#else
 open Gpu.Nvidia.SassTypes
+#endif
 
 // Authentic SM75..SM120 12-bit opcodes (base + form bits)
 module Opcode =

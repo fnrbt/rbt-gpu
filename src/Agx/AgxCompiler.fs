@@ -1143,6 +1143,17 @@ let compileKernel (gen: AgxGen) (rawKernel: Kernel) : Result<AgxCompiledShader, 
                         emit VStop
 
                 | Instr.MatrixTimesVector _ -> ()
+                | Instr.SubgroupShuffle (v, t, _, _, _)
+                | Instr.SubgroupAdd (v, t, _)
+                | Instr.SubgroupMax (v, t, _)
+                | Instr.SubgroupBroadcast (v, t, _, _)
+                | Instr.MatrixMulAcc (v, t, _, _, _, _, _) ->
+                    let vid = defineVal v t
+                    let _, n = tyShape t
+                    let mutable j = 0
+                    while j < n do
+                        emit (VMovImm (vr vid j, 0u))
+                        j <- j + 1
 
         lowerBlock 0 ValueNone k.Body
         emit VStop

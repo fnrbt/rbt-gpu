@@ -1,4 +1,8 @@
+#if RBT
+module Gpu.NvidiaSass.SassScoreboard
+#else
 module Gpu.Nvidia.SassScoreboard
+#endif
 
 // =============================================================================
 // Software Scoreboard & Stall-Cycle Scheduler + Independent CFG Hazard Verifier
@@ -15,7 +19,11 @@ module Gpu.Nvidia.SassScoreboard
 //    dataflow across fallthrough, taken branches, and back-edges, plus BSSY/BSYNC
 //    convergence barrier balance checking.
 
+#if RBT
+open Gpu.NvidiaSass.SassTypes
+#else
 open Gpu.Nvidia.SassTypes
+#endif
 
 [<Struct>]
 type HazardKind =

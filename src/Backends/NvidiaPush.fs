@@ -16,7 +16,11 @@ module Gpu.NvidiaPush
 //                              DMA     (C5B5/C7B5/C9B5/CBB5)
 //   - HOST_SEMAPHORE Acquire/Release & Compute PCAS Dispatch
 
+#if RBT
+open Gpu.NvidiaSass.SassTypes
+#else
 open Gpu.Nvidia.SassTypes
+#endif
 
 // -----------------------------------------------------------------------------
 // Engine Subchannel Assignments & Hardware Classes

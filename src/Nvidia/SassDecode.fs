@@ -1,4 +1,8 @@
+#if RBT
+module Gpu.NvidiaSass.SassDecode
+#else
 module Gpu.Nvidia.SassDecode
+#endif
 
 // =============================================================================
 // Independent 128-bit NVIDIA SASS Binary Decoder (SM75 / SM80 / SM86 / SM89 / SM120)
@@ -6,8 +10,13 @@ module Gpu.Nvidia.SassDecode
 // Decodes raw (Lo, Hi) 128-bit instruction words into SassInst with strict
 // target validation (SM75 vs SM80+ opcodes, valid enum ranges).
 
+#if RBT
+open Gpu.NvidiaSass.SassTypes
+open Gpu.NvidiaSass.SassEncode
+#else
 open Gpu.Nvidia.SassTypes
 open Gpu.Nvidia.SassEncode
+#endif
 
 [<Struct>]
 type DecodeError =

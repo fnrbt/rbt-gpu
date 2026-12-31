@@ -374,7 +374,10 @@ let private scanKernel (k: Kernel) : ScanInfo =
             | Instr.Select(v, t, _, _, _) | Instr.LoadLocal(v, t, _) | Instr.LoadInput(v, t, _)
             | Instr.LoadUniform(v, t, _, _) | Instr.LoadUniformOffset(v, t, _, _, _)
             | Instr.LoadBuffer(v, t, _, _) | Instr.LoadShared(v, t, _)
-            | Instr.Dfdx(v, t, _) | Instr.Dfdy(v, t, _) | Instr.MatrixTimesVector(v, t, _, _) ->
+            | Instr.Dfdx(v, t, _) | Instr.Dfdy(v, t, _) | Instr.MatrixTimesVector(v, t, _, _)
+            | Instr.SubgroupShuffle(v, t, _, _, _) | Instr.SubgroupAdd(v, t, _)
+            | Instr.SubgroupMax(v, t, _) | Instr.SubgroupBroadcast(v, t, _, _)
+            | Instr.MatrixMulAcc(v, t, _, _, _, _, _) ->
                 valTypes.[v] <- t
             | Instr.AllocLocal(v, t) ->
                 valTypes.[v] <- t
@@ -717,6 +720,14 @@ let private emitSingleInstr
                 sprintf "%s(%s)" (tyMsl t) xs
             | UnOp.BitcastFToI | UnOp.BitcastIToF | UnOp.BitcastFToU | UnOp.BitcastUToF ->
                 sprintf "as_type<%s>(%s)" (tyMsl t) xs
+            | UnOp.UnpackHalf2x16 ->
+                sprintf "float2(as_type<half2>(uint(%s)))" xs
+            | UnOp.PackHalf2x16 ->
+                sprintf "as_type<uint>(half2(%s))" xs
+            | UnOp.UnpackBfloat2x16 ->
+                sprintf "float2(as_type<float>((uint(%s) & 0xFFFFu) << 16u), as_type<float>(uint(%s) & 0xFFFF0000u))" xs xs
+            | UnOp.UnpackInt8x4 ->
+                sprintf "float4(as_type<char4>(uint(%s)))" xs
         defLine v t expr
 
     | Instr.Extract(v, t, x, idx) ->
@@ -786,6 +797,9 @@ let private emitSingleInstr
             | Builtin.InstanceIndex -> castUint "rbt_iid"
             | Builtin.FragCoord -> "rbt_frag_coord"
             | Builtin.FrontFacing -> "rbt_front_facing"
+            | Builtin.SubgroupId -> castUint "rbt_sg_id"
+            | Builtin.SubgroupLocalInvocationId -> castUint "rbt_sg_lane"
+            | Builtin.SubgroupSize -> castUint "rbt_sg_size"
             | Builtin.Position | Builtin.FragDepth ->
                 failwithf "MslCompiler: builtin %s is write-only" (Print.builtin btn)
         defLine v t expr
@@ -922,6 +936,43 @@ let private emitSingleInstr
     | Instr.Dfdy(v, t, x) ->
         defLine v t (sprintf "dfdy(%s)" (vName x))
 
+    | Instr.SubgroupShuffle(v, t, mode, x, lane) ->
+        let fn =
+            match mode with
+            | ShuffleMode.Idx  -> "simd_shuffle"
+            | ShuffleMode.Xor  -> "simd_shuffle_xor"
+            | ShuffleMode.Down -> "simd_shuffle_down"
+            | ShuffleMode.Up   -> "simd_shuffle_up"
+        defLine v t (sprintf "%s(%s, ushort(%s))" fn (vName x) (vName lane))
+
+    | Instr.SubgroupAdd(v, t, x) ->
+        defLine v t (sprintf "simd_sum(%s)" (vName x))
+
+    | Instr.SubgroupMax(v, t, x) ->
+        defLine v t (sprintf "simd_max(%s)" (vName x))
+
+    | Instr.SubgroupBroadcast(v, t, x, lane) ->
+        defLine v t (sprintf "simd_broadcast(%s, ushort(%s))" (vName x) (vName lane))
+
+    | Instr.MatrixMulAcc(v, t, prec, _shape, a, b, c) ->
+        let aw = tyWidth (getT a)
+        let an, bn, cn = vName a, vName b, vName c
+        let elem (nm: string) (i: int) = if aw = 1 then nm else sprintf "%s.%s" nm (compName i)
+        let terms =
+            [ for i in 0 .. aw - 1 ->
+                let ai, bi = elem an i, elem bn i
+                match prec with
+                | MmaPrecision.F32 ->
+                    sprintf "(%s * %s)" ai bi
+                | MmaPrecision.F16F32 ->
+                    sprintf "dot(float2(as_type<half2>(uint(%s))), float2(as_type<half2>(uint(%s))))" ai bi
+                | MmaPrecision.Bf16F32 ->
+                    sprintf "dot(float2(as_type<float>((uint(%s) & 0xFFFFu) << 16u), as_type<float>(uint(%s) & 0xFFFF0000u)), float2(as_type<float>((uint(%s) & 0xFFFFu) << 16u), as_type<float>(uint(%s) & 0xFFFF0000u)))" ai ai bi bi
+                | MmaPrecision.Int8I32 ->
+                    sprintf "(int(as_type<char4>(uint(%s)).x)*int(as_type<char4>(uint(%s)).x) + int(as_type<char4>(uint(%s)).y)*int(as_type<char4>(uint(%s)).y) + int(as_type<char4>(uint(%s)).z)*int(as_type<char4>(uint(%s)).z) + int(as_type<char4>(uint(%s)).w)*int(as_type<char4>(uint(%s)).w))" ai bi ai bi ai bi ai bi ]
+        let sumExpr = String.concat " + " (cn :: terms)
+        defLine v t (sprintf "(%s)" sumExpr)
+
     | Instr.Discard ->
         line (sprintf "discard_fragment(); %s" retStmt)
 
@@ -955,7 +1006,10 @@ let private computeHoistedValues (cfg: MslCfg) (forceAll: bool) (scan: ScanInfo)
             | Instr.TextureSize(v, _, _, _) | Instr.Dfdx(v, _, _) | Instr.Dfdy(v, _, _)
             | Instr.LoadShared(v, _, _) | Instr.AtomicBuffer(v, _, _, _, _, _)
             | Instr.AtomicShared(v, _, _, _, _) | Instr.LoadImage(v, _, _, _)
-            | Instr.MatrixTimesVector(v, _, _, _) -> Some v
+            | Instr.MatrixTimesVector(v, _, _, _)
+            | Instr.SubgroupShuffle(v, _, _, _, _) | Instr.SubgroupAdd(v, _, _)
+            | Instr.SubgroupMax(v, _, _) | Instr.SubgroupBroadcast(v, _, _, _)
+            | Instr.MatrixMulAcc(v, _, _, _, _, _, _) -> Some v
             | _ -> None
         for bid in cfg.Dom.RpoOrder do
             let blk = cfg.Blocks.[BlockId.index bid]
@@ -1091,6 +1145,12 @@ let private emitWithCfg (opts: MslCompileOptions) (k: Kernel) (cfg: MslCfg) : Re
                || scan.UsedBuiltins.Contains Builtin.NumWorkgroupsY
                || scan.UsedBuiltins.Contains Builtin.NumWorkgroupsZ then
                 parms.Add("uint3 rbt_ng [[threadgroups_per_grid]]")
+            if scan.UsedBuiltins.Contains Builtin.SubgroupId then
+                parms.Add("uint rbt_sg_id [[simdgroup_index_in_threadgroup]]")
+            if scan.UsedBuiltins.Contains Builtin.SubgroupLocalInvocationId then
+                parms.Add("uint rbt_sg_lane [[thread_index_in_simdgroup]]")
+            if scan.UsedBuiltins.Contains Builtin.SubgroupSize then
+                parms.Add("uint rbt_sg_size [[threads_per_simdgroup]]")
 
         // --- Compact deterministic Metal slot assignment (handles arbitrary sparse bindings like D3D9 136/152/153) ---
         let bufMap = Dictionary<struct (int * int), int>()

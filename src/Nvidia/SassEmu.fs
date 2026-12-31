@@ -1,4 +1,8 @@
+#if RBT
+module Gpu.NvidiaSass.SassEmu
+#else
 module Gpu.Nvidia.SassEmu
+#endif
 
 // =============================================================================
 // Pure-F# 32-Lane SIMT Warp SASS Instruction Interpreter
@@ -15,8 +19,13 @@ module Gpu.Nvidia.SassEmu
 //  - Warp shuffles (SHFL.IDX/UP/DOWN/BFLY)
 //  - Full Int32/UInt32/Float32/MUFU/I2F/F2I/FRND semantics
 
+#if RBT
+open Gpu.NvidiaSass.SassTypes
+open Gpu.NvidiaSass.SassDecode
+#else
 open Gpu.Nvidia.SassTypes
 open Gpu.Nvidia.SassDecode
+#endif
 
 /// Optional hardware MMU-backed global memory callbacks (used by VirtualNvidiaGpu).
 /// Returning `Error faultCode` immediately traps the warp with `EmuTrap(faultCode, pc)`!
