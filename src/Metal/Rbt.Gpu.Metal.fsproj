@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Rbt.Gpu.Metal</RootNamespace>
+    <PackageId>Rbt.Gpu.Metal</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Pure-F# macOS Metal host backend: Rbt.Gpu.Ir -> MSL 2.4/3.0 compiler (on Rbt.Compiler.Core) and direct Objective-C runtime / Metal.framework / CAMetalLayer IGpuDevice implementation.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+    <RbtCompilerDir Condition="'$(RbtCompilerDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-compiler'))</RbtCompilerDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="MslCompiler.fs" />
+    <Compile Include="ObjcRuntime.fs" />
+    <Compile Include="MetalApi.fs" />
+    <Compile Include="MetalBackend.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+  </ItemGroup>
+</Project>
