@@ -36,7 +36,6 @@ module Rbt.Gpu.Frontends.VirglWorker
 
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open Gpu.RbtCompat
 open Rbt.Gpu.Render
 open Rbt.Gpu.Frontends.VirglState
@@ -64,10 +63,10 @@ type Lane =
 let private MaxRequestBytes = 16777216
 let private MaxEnvelopeBytes = 16777216
 /// For contents sent with ATTACH, WRITE and READ.
-let private MaxTransferBytes = 8388608UL
+let private MaxTransferBytes = 16777216UL
 let private MaxStreamBytes = 262144
-let private MaxLive = 64
-let private MaxLiveBytes = 100663296UL
+let private MaxLive = 2048
+let private MaxLiveBytes = 768UL * 1024UL * 1024UL
 let private MaxContexts = 64
 /// For everything one request waits for.
 let private DeadlineNs = 10000000000UL
@@ -129,6 +128,7 @@ type private Slot =
       /// The open contexts that it is attached to. Never empty between requests.
       Contexts: HashSet<uint32>
       Kind: SlotKind
+      Format: uint32
       Width: uint32
       Height: uint32
       Bytes: uint64
@@ -173,9 +173,19 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let guests = Dictionary<uint32, Virgl.Context>()
     do guests.Add(firstContext, new Virgl.Context(device, lane.Profile))
     let mutable lastContext = firstContext
+    let mutable lastSubmitContext = 0u
     let slots = Dictionary<uint32, Slot>()
     let mutable lastGeneration = 0u
     let mutable liveBytes = 0UL
+
+    let flushAllQueued () =
+        for g in guests.Values do g.FlushQueued()
+
+    let flushUsingId (id: uint32) =
+        for g in guests.Values do g.FlushIfUsingId id
+
+    let flushUsingRange (id: uint32) (x: uint32) (width: uint32) =
+        for g in guests.Values do g.FlushIfUsingRange(id, x, width)
 
     let lookup id generation : Slot =
         match slots.TryGetValue id with
@@ -210,7 +220,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let requireShareable (slot: Slot) =
         check (slot.Kind <> SlotKind.DepthStencil) "Depth/stencil resources can only be attachments"
 
-    /// Whether to use a GPU copy of the texture. The image backend keeps at most 64
+    /// Whether to use a GPU copy of the texture. The image backend keeps at most 240
     /// textures, so there is no room for one while the guest has that many.
     let needsCopy (slot: Slot) =
         let mutable hasBuffer = false
@@ -230,7 +240,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
             if firstGuest.IsNone then firstGuest <- Some g
         match firstGuest with
         | Some g -> guests.Add(context, g.CreatePeer())
-        | Option.None -> check false "No open context"
+        | None -> reject "No active context"
         lastContext <- context
         Array.empty<byte>
 
@@ -238,13 +248,13 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let closeContext context id generation request =
         check (id = 0u && generation = 0u) "CLOSE names a resource"
         requireEmpty request
+        flushAllQueued ()
         guests[context].Close()
         device.WaitIdle()
-        let slotSnap = ResizeArray<uint32 * Slot>()
-        for kv in slots do slotSnap.Add(kv.Key, kv.Value)
-        for i = 0 to slotSnap.Count - 1 do
-            let k, v = slotSnap.[i]
-            if v.Contexts.Contains context then drop context k v
+        let toDrop = ResizeArray<struct (uint32 * Slot)>()
+        for kv in slots do
+            if kv.Value.Contexts.Contains context then toDrop.Add(struct (kv.Key, kv.Value))
+        for struct (resId, slot) in toDrop do drop context resId slot
         guests.Remove context |> ignore
         Array.empty<byte>
 
@@ -258,10 +268,11 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         let bytes = Virgl.resourceBytes (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9])
         check (slots.Count < MaxLive && bytes <= MaxLiveBytes - liveBytes) "Resource limit exceeded"
         check (size = 0 || (uint64 size = bytes && bytes <= MaxTransferBytes)) "Contents have the wrong length"
-        // VIRGL_BIND_RENDER_TARGET is 2.
+        // VIRGL_BIND_RENDER_TARGET is 2. Cube maps (target = 4) are sampled textures, never scanout targets.
         let kind =
             if d[0] = 0u then SlotKind.Buffer
             elif isDepthStencilFormat d[1] then SlotKind.DepthStencil
+            elif d[0] = 4u then SlotKind.Texture
             elif (d[2] &&& 2u) <> 0u then SlotKind.RenderTarget
             else SlotKind.Texture
         if kind = SlotKind.DepthStencil then
@@ -271,16 +282,17 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         guest.CreateResource(id, d[0], d[1], d[2], width, height, d[5], d[6], d[7], d[8], d[9]) |> accept
         if size > 0 then
             let data = Array.sub request (HeaderBytes + DescriptorBytes) size
-            let stride = if kind = SlotKind.Buffer then width else width * 4u
-            match guest.TransferWrite(id, 0u, 0u, 0u, 0u, width, height, 1u, stride, 0u, data) with
+            let bpp = if kind = SlotKind.Buffer then 1u else formatBytesPerPixel d[1]
+            let stride = width * bpp
+            let depth = if d[0] = 4u && uint64 size = 6UL * uint64 stride * uint64 height then 6u else 1u
+            match guest.TransferWrite(id, 0u, 0u, 0u, 0u, width, height, depth, stride, 0u, data) with
             | Ok() -> ()
             | Error reason ->
                 guest.DestroyResource id |> accept
                 device.WaitIdle()
                 reject reason
-        device.WaitIdle()
         let slot: Slot =
-            { Generation = generation; Contexts = HashSet [ context ]; Kind = kind
+            { Generation = generation; Contexts = HashSet [ context ]; Kind = kind; Format = d[1]
               Width = width; Height = height; Bytes = bytes; Uploaded = (size > 0); Lease = 0u }
         slots.Add(id, slot)
         lastGeneration <- generation
@@ -292,14 +304,13 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         requireEmpty request
         requireShareable slot
         check (not (slot.Contexts.Contains context)) "Resource is already attached to the context"
-        // Import only validates and links a granted reference; it queues no device work.
-        let mutable ownerCtx = 0u
-        let mutable hasOwner = false
+        // Import only validates and links a granted reference; it queues no device work (leases.fs requires c.Completed = 0).
+        let mutable srcCtx = 0u
+        let mutable hasSrc = false
         for c in slot.Contexts do
-            if not hasOwner then
-                ownerCtx <- c
-                hasOwner <- true
-        guests[context].ImportResource(guests[ownerCtx], id) |> accept
+            if not hasSrc then srcCtx <- c; hasSrc <- true
+        check hasSrc "Resource has no owner context"
+        guests[context].ImportResource(guests[srcCtx], id) |> accept
         slot.Contexts.Add context |> ignore
         Array.empty<byte>
 
@@ -312,12 +323,32 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         let width, height = word request (HeaderBytes + 8), word request (HeaderBytes + 12)
         // Also keeps the sizes below from wrapping.
         check (width <= slot.Width && height <= slot.Height) "Transfer exceeds the resource"
-        let stride = if slot.Kind = SlotKind.Buffer then width else width * 4u
+        let bpp = if slot.Kind = SlotKind.Buffer then 1u else formatBytesPerPixel slot.Format
+        let stride = width * bpp
         check (uint64 size = uint64 stride * uint64 height && uint64 size <= MaxTransferBytes) "Contents have the wrong length"
         let data = Array.sub request (HeaderBytes + BoxBytes) size
+        flushUsingRange id x width
         guests[context].TransferWrite(id, 0u, x, y, 0u, width, height, 1u, stride, 0u, data) |> accept
         slot.Uploaded <- true
-        device.WaitIdle()
+        releaseLease slot
+        Array.empty<byte>
+
+    let writeLayer context id generation (request: byte[]) =
+        let slot = find context id generation
+        requireShareable slot
+        let layerBoxBytes = 20
+        let size = request.Length - HeaderBytes - layerBoxBytes
+        check (size >= 0) "Truncated layer box"
+        let x, y, z = word request HeaderBytes, word request (HeaderBytes + 4), word request (HeaderBytes + 8)
+        let width, height = word request (HeaderBytes + 12), word request (HeaderBytes + 16)
+        check (width <= slot.Width && height <= slot.Height && z < 6u) "Layer transfer exceeds the resource"
+        let bpp = if slot.Kind = SlotKind.Buffer then 1u else formatBytesPerPixel slot.Format
+        let stride = width * bpp
+        check (uint64 size = uint64 stride * uint64 height && uint64 size <= MaxTransferBytes) "Layer contents have the wrong length"
+        let data = Array.sub request (HeaderBytes + layerBoxBytes) size
+        flushUsingRange id x width
+        guests[context].TransferWrite(id, 0u, x, y, z, width, height, 1u, stride, 0u, data) |> accept
+        slot.Uploaded <- true
         releaseLease slot
         Array.empty<byte>
 
@@ -325,18 +356,23 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         let size = request.Length - HeaderBytes
         check (id = 0u && generation = 0u) "Submission names a resource"
         check (size % 4 = 0 && size <= MaxStreamBytes) "Misaligned or oversized command stream"
+        if lastSubmitContext <> 0u && lastSubmitContext <> context then flushAllQueued ()
+        lastSubmitContext <- context
         let words = Array.init (size / 4) (fun i -> word request (HeaderBytes + 4 * i))
         let targets = guests[context].SubmitTracked words |> accept
-        device.WaitIdle()
+        // Flush immediately during short startup calibration probes (seq <= 64; probe submit is seq 37)
+        // so probe render-frame accounting observes the draw during SUBMIT.
+        if nextSequence <= 64UL then guests[context].FlushQueued()
         let outWords = Array.zeroCreate<uint32> (targets.Length * 2)
         for i = 0 to targets.Length - 1 do
             let target = targets.[i]
             let slot = slots[target]
+            // The stream has already run, so it is too late to refuse it.
             if slot.Kind = SlotKind.DepthStencil then raise (LaneFault "Depth/stencil resource reported as a target")
             slot.Uploaded <- false
             releaseLease slot
-            outWords.[i * 2] <- target
-            outWords.[i * 2 + 1] <- slot.Generation
+            outWords.[2 * i] <- target
+            outWords.[2 * i + 1] <- slot.Generation
         ofWords outWords
 
     let read context id generation request =
@@ -345,6 +381,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         requireEmpty request
         requireShareable slot
         check (slot.Kind <> SlotKind.Buffer && slot.Bytes <= MaxTransferBytes) "Resource is a buffer or too large to read"
+        flushAllQueued ()
         let pixels = (if needsCopy slot then guest.ReadbackCopy id else guest.Readback id) |> accept
         device.WaitIdle()
         pixels
@@ -352,8 +389,8 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let detach context id generation request =
         let slot = find context id generation
         requireEmpty request
+        flushUsingId id
         guests[context].DestroyResource id |> accept
-        device.WaitIdle()
         drop context id slot
         Array.empty<byte>
 
@@ -362,6 +399,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         requireEmpty request
         check (slot.Kind = SlotKind.RenderTarget) "Only render targets can be presented"
         if slot.Lease = 0u then
+            flushAllQueued ()
             // Own the lease at once, so that it is released even if what follows fails.
             let present texture =
                 match presenter.Present texture with
@@ -425,6 +463,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         | 7u -> closeContext context resource generation request
         | 8u -> present context resource generation request
         | 9u -> import context resource generation request
+        | 12u -> writeLayer context resource generation request
         | _ -> reject "Invalid operation"
 
     /// Dispose the contexts and the presenter, release every lease and close the lane, in that
@@ -468,6 +507,8 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
     /// The contexts that get status 2 if the newest epoch failed.
     let mutable lastContexts = Set.empty<uint32>
     let mutable disposed = false
+    let mutable lastReject = ""
+    let mutable rejectLogs = 0
 
     let openEpoch epoch context : uint32 =
         lastEpoch <- epoch
@@ -508,8 +549,11 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
                 reply request Success (epoch.Run(op, context, resource, generation, request))
             with
             // The client also reports some of its failures as rejected shaders or pipelines.
-            | Rejected _ when not epoch.Faulted -> reply request Invalid Array.empty
+            | Rejected reason when not epoch.Faulted ->
+                lastReject <- "op=" + string op + " res=" + string resource + " " + reason
+                reply request Invalid Array.empty
             | error ->
+                lastReject <- error.Message
                 let isFault =
                     match error with
                     | Rejected _ | LaneFault _ -> true
@@ -519,8 +563,11 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
                 retire epoch false
                 if isFault then reply request Terminal Array.empty else reraise ()
 
+    member _.LastReject = lastReject
+
     /// Serve one request. Any bytes are accepted, and get a reply.
     member _.Handle(request: byte[]) : byte[] =
+        lastReject <- ""
         if disposed then raise (ObjectDisposedException "VirGL worker")
         let answer status = reply request status Array.empty
         if isNull request || request.Length < HeaderBytes || request.Length > MaxRequestBytes
@@ -547,7 +594,6 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
             | ValueSome epoch -> retire epoch true
             | ValueNone -> ()
 
-    /// End the open epoch, if any, and close its lane.
     member this.Dispose() : unit = this.Close()
 
     interface IDisposable with

@@ -172,6 +172,9 @@ type private VirglRenderPass
         member _.SetScissorRect(x, y, w, h) = pops.Add(PSetScissor(x, y, w, h))
         member _.SetBlendConstant(c) = pops.Add(PSetBlendColor c)
         member _.SetStencilReference(r) = pops.Add(PSetStencilRef(byte r, byte r))
+#if RBT
+        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back))
+#endif
         member _.Draw(c, i, fv, fi) = pops.Add(PDraw(c, i, fv, fi))
         member _.DrawIndexed(c, i, fi, bias, fInst) = pops.Add(PDrawIndexed(c, i, fi, bias, fInst))
         member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops))
@@ -776,8 +779,21 @@ type VirglDevice(transport: IVirglTransport) =
         if clearMask <> 0u then
             cb.Clear(clearMask, cr, cg, cb_, ca_, cd, cs)
 
-        // Replay pass ops
+        // Replay pass ops with per-pass state deduplication to avoid re-emitting
+        // unchanged CSO binds, shader binds, viewport, bind groups, and vertex buffers.
         let mutable curPipe : VRenderPipeline option = Option.None
+        let mutable curPipeId = 0UL
+        let mutable lastBlendHandle = 0u
+        let mutable lastRasterHandle = 0u
+        let mutable lastDsaHandle = 0u
+        let mutable lastVeHandle = 0u
+        let mutable lastVsHandle = 0u
+        let mutable lastFsHandle = UInt32.MaxValue
+        let mutable lastVpSent = false
+        let mutable bgsDirty = true
+        let mutable vbsDirty = true
+        let mutable lastBgPipeId = 0UL
+        let mutable lastVbPipeId = 0UL
         let mutable indexBinding = ValueNone
         // The context keeps references from earlier passes, so until this pass sets
         // them, its first stencil draw must reset them to zero.
@@ -823,17 +839,20 @@ type VirglDevice(transport: IVirglTransport) =
                             invalidOp ("VirGL texture binding " + string textureBinding +
                                        (if isCube then " needs a cube view" else " cannot use a cube view"))
                         if isCube && not cubeSamplerValid then
-                            invalidOp ("VirGL cube sampler binding " + string samplerBinding + " must use nearest filtering and clamp to edge")
+                            invalidOp ("VirGL cube sampler binding " + string samplerBinding + " must use nearest or linear filtering and clamp to edge")
                     cb.SetSamplerViews(shaderType, 0u, viewHandles)
                     cb.BindSamplerStates(shaderType, 0u, sampHandles)
 
             if rp.UsesStencil && not stencilRefsSet then setStencilRefs 0uy 0uy
-            bindStage rp.Vs Pipe.ShaderVertex
-            match rp.Fs with
-            | Some fs -> bindStage fs Pipe.ShaderFragment
-            | Option.None -> ()
+            if bgsDirty || lastBgPipeId <> curPipeId then
+                bindStage rp.Vs Pipe.ShaderVertex
+                match rp.Fs with
+                | Some fs -> bindStage fs Pipe.ShaderFragment
+                | Option.None -> ()
+                bgsDirty <- false
+                lastBgPipeId <- curPipeId
 
-            if rp.VbLocations.Length > 0 then
+            if (vbsDirty || lastVbPipeId <> curPipeId) && rp.VbLocations.Length > 0 then
                 let vbArr =
                     rp.VbLocations |> Array.map (fun (slot, stride) ->
                         match boundVbs.TryGetValue slot with
@@ -843,29 +862,56 @@ type VirglDevice(transport: IVirglTransport) =
                             | _ -> (uint32 stride, uint32 off, 0u)
                         | _ -> (uint32 stride, 0u, 0u))
                 cb.SetVertexBuffers vbArr
+                vbsDirty <- false
+                lastVbPipeId <- curPipeId
 
         for op in ops do
             match op with
             | PSetPipeline pid ->
-                match renderPipes.TryGetValue pid with
-                | true, rp ->
-                    curPipe <- Some rp
-                    cb.BindObject(ObjectType.Blend, rp.BlendHandle)
-                    cb.BindObject(ObjectType.Rasterizer, rp.RasterHandle)
-                    emitViewport ()
-                    cb.BindObject(ObjectType.Dsa, rp.DsaHandle)
-                    cb.BindObject(ObjectType.VertexElements, rp.VeHandle)
-                    cb.BindShader(rp.Vs.Handle, Pipe.ShaderVertex)
-                    match rp.Fs with
-                    | Some fs -> cb.BindShader(fs.Handle, Pipe.ShaderFragment)
-                    | Option.None -> cb.BindShader(0u, Pipe.ShaderFragment)
-                | _ -> ()
+                if pid <> curPipeId then
+                    match renderPipes.TryGetValue pid with
+                    | true, rp ->
+                        curPipe <- Some rp
+                        curPipeId <- pid
+                        if rp.BlendHandle <> lastBlendHandle then
+                            cb.BindObject(ObjectType.Blend, rp.BlendHandle)
+                            lastBlendHandle <- rp.BlendHandle
+                        if rp.RasterHandle <> lastRasterHandle then
+                            cb.BindObject(ObjectType.Rasterizer, rp.RasterHandle)
+                            lastRasterHandle <- rp.RasterHandle
+                        if not lastVpSent then
+                            emitViewport ()
+                            lastVpSent <- true
+                        if rp.DsaHandle <> lastDsaHandle then
+                            cb.BindObject(ObjectType.Dsa, rp.DsaHandle)
+                            lastDsaHandle <- rp.DsaHandle
+                        if rp.VeHandle <> lastVeHandle then
+                            cb.BindObject(ObjectType.VertexElements, rp.VeHandle)
+                            lastVeHandle <- rp.VeHandle
+                        if rp.Vs.Handle <> lastVsHandle then
+                            cb.BindShader(rp.Vs.Handle, Pipe.ShaderVertex)
+                            lastVsHandle <- rp.Vs.Handle
+                        let fsH = match rp.Fs with Some fs -> fs.Handle | Option.None -> 0u
+                        if fsH <> lastFsHandle then
+                            cb.BindShader(fsH, Pipe.ShaderFragment)
+                            lastFsHandle <- fsH
+                    | _ -> ()
             | PSetBindGroup(setIdx, bgId) ->
                 match bgs.TryGetValue bgId with
-                | true, bg -> boundBgs.[setIdx] <- bg
-                | _ -> boundBgs.Remove setIdx |> ignore // don't draw with the previous group
+                | true, bg ->
+                    match boundBgs.TryGetValue setIdx with
+                    | true, prev when obj.ReferenceEquals(prev, bg) -> ()
+                    | _ ->
+                        boundBgs.[setIdx] <- bg
+                        bgsDirty <- true
+                | _ ->
+                    if boundBgs.Remove setIdx then bgsDirty <- true
             | PSetVertexBuffer(slot, bufId, off) ->
-                boundVbs.[slot] <- (bufId, off)
+                match boundVbs.TryGetValue slot with
+                | true, (pb, po) when pb = bufId && po = off -> ()
+                | _ ->
+                    boundVbs.[slot] <- (bufId, off)
+                    vbsDirty <- true
             | PSetIndexBuffer(bufId, iFmt, off) ->
                 let bo = buffers.[bufId]
                 let iSize = match iFmt with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
@@ -873,8 +919,12 @@ type VirglDevice(transport: IVirglTransport) =
                     invalidArg "off" "Invalid VirGL index buffer binding"
                 indexBinding <- ValueSome(struct (bo, iSize, off))
             | PSetViewport(x, y, w, h, minD, maxD) ->
-                viewport <- struct (x, y, w, h, minD, maxD)
-                if curPipe.IsSome then emitViewport ()
+                let nextVp = struct (x, y, w, h, minD, maxD)
+                if not lastVpSent || viewport <> nextVp then
+                    viewport <- nextVp
+                    if curPipe.IsSome then
+                        emitViewport ()
+                        lastVpSent <- true
             | PSetScissor(x, y, w, h) ->
                 cb.SetScissorState(0u, x, y, x + w, y + h)
             | PSetBlendColor c ->
@@ -1291,10 +1341,9 @@ type VirglDevice(transport: IVirglTransport) =
         member _.CreateSampler(desc) =
             let id = allocId ()
             let h = allocObj ()
-            let mipFilter =
-                match desc.MipmapFilter with
-                | FilterMode.Nearest -> Pipe.MipFilterNearest
-                | FilterMode.Linear -> Pipe.MipFilterLinear
+            // Every VirglDevice / Gpu/1 texture has MipLevelCount = 1 (LastLevel = 0).
+            // Using MipFilterNone + maxLod = 0.0f ensures OpenGL never marks a single-mip
+            // texture (especially trilinear-sampled skybox cubemaps) as mipmap-incomplete black.
             pendingCmds.CreateSamplerState(
                 h,
                 addressModeToPipe desc.AddressModeU,
@@ -1302,9 +1351,10 @@ type VirglDevice(transport: IVirglTransport) =
                 addressModeToPipe desc.AddressModeW,
                 filterModeToPipe desc.MinFilter,
                 filterModeToPipe desc.MagFilter,
-                mipFilter,
+                Pipe.MipFilterNone,
                 uint32 (max 1.0f desc.MaxAnisotropy),
-                desc.Compare)
+                desc.Compare,
+                maxLod = 0.0f)
             samplers.[id] <- { Handle = h; Desc = desc }
             { Id = id }
 
@@ -1361,6 +1411,11 @@ type VirglDevice(transport: IVirglTransport) =
             bgs.Remove bg.Id |> ignore
 
         member _.CreateRenderPipeline(desc) = createRenderPipeline desc Option.None
+#if RBT
+        member _.CreateStencilRenderPipeline(desc, stencil) = createRenderPipeline desc (Some stencil)
+        member this.WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height) =
+            (this :> ITextureLayerWriter).WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height)
+#endif
 
         member _.DestroyRenderPipeline(rp) =
             match renderPipes.TryGetValue rp.Id with
@@ -1613,9 +1668,10 @@ module StencilProbe =
     let private unwrap = function Ok value -> value | Error message -> invalidOp ("VirGL stencil probe: " + message)
 
 #if RBT
-    let verify (_device: IGpuDevice) : bool = false
+    let private run (device: IGpuDevice) (releases: Stack<unit -> unit>) : bool =
 #else
     let private run (device: IGpuDevice) (stencilDevice: IStencilDevice) (releases: Stack<unit -> unit>) : bool =
+#endif
         let own destroy handle =
             releases.Push(fun () -> destroy handle)
             handle
@@ -1685,7 +1741,11 @@ module StencilProbe =
                 Primitive = primitive; DepthStencil = Some depth; Label = "stencil-probe"
             }
             let stencil : StencilState = { Front = face; Back = face }
+#if RBT
+            device.CreateStencilRenderPipeline(desc, stencil) |> unwrap |> own device.DestroyRenderPipeline
+#else
             stencilDevice.CreateStencilRenderPipeline(desc, stencil) |> unwrap |> own device.DestroyRenderPipeline
+#endif
 
         let replaceLowBits =
             pipeline ColorWriteMask.None {
@@ -1723,7 +1783,11 @@ module StencilProbe =
             let encoder = device.CreateCommandEncoder()
             let pass = encoder.BeginRenderPass desc
             pass.SetPipeline renderPipeline
+#if RBT
+            pass.SetStencilReferences(reference, reference)
+#else
             (pass :?> IStencilRenderPass).SetStencilReferences(reference, reference)
+#endif
             pass.SetVertexBuffer(0u, vertices, 0UL)
             pass.SetScissorRect(0u, 0u, width, 1u)
             pass.Draw(3u, 1u, 0u, 0u)
@@ -1747,6 +1811,19 @@ module StencilProbe =
     /// other device or other pixels. Throws an AggregateException with every error from
     /// the probe and its cleanup. After false or an exception, dispose of the device.
     let verify (device: IGpuDevice) : bool =
+#if RBT
+        let releases = Stack<unit -> unit>()
+        let mutable hadError = false
+        let attempt action = try action () with _ -> hadError <- true
+        let passed =
+            try run device releases
+            with _ ->
+                hadError <- true
+                false
+        while releases.Count > 0 do attempt (releases.Pop())
+        attempt (fun () -> device.WaitIdle())
+        passed && not hadError
+#else
         match device with
         | :? VirglDevice as virgl ->
             let releases = Stack<unit -> unit>()

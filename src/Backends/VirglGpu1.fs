@@ -122,7 +122,7 @@ let private maxDescriptors = 16
 // With geometry leases, a submission can have more descriptors if the driver allows.
 // The additional ones must be persistent textures: at most 16 can be anything else,
 // which includes every buffer, leased or not, and every scratch texture.
-let private maxScopedDescriptors = 24
+let private maxScopedDescriptors = 128
 let private maxTransientDescriptors = 16
 let private maxStreamWords = 16376
 let private pageAlign (size: int) = (int64 size + 4095L) &&& ~~~4095L
@@ -176,8 +176,8 @@ type private Victim = { Bytes: int64; Release: unit -> int }
 /// Lock order: a transport's own gate, then `gate`, which is only ever held for
 /// bookkeeping. Gates of other transports are only tried, never waited for.
 module private Persistent =
-    let maxSlots = 64
-    let maxBytes = 256L * 1024L * 1024L
+    let maxSlots = 512
+    let maxBytes = 512L * 1024L * 1024L
     let gate = obj ()
     let mutable slots = 0
     let mutable bytes = 0L
@@ -192,17 +192,20 @@ module private Persistent =
 
     /// Run `action` on the victims of all other transports that are idle, keeping
     /// them idle meanwhile. Skips any that are active, on this thread or another.
-    let withForeignVictims (action: Victim[] -> 'T) =
+    let withForeignVictims (excludeOwner: obj) (action: Victim[] -> 'T) =
 #if RBT
         let candidates =
             let arr = ResizeArray<unit -> Victim[]>()
-            for kv in owners do arr.Add kv.Value
+            for kv in owners do
+                if not (obj.ReferenceEquals(kv.Key, excludeOwner)) then
+                    arr.Add kv.Value
             arr.ToArray()
         let collected = ResizeArray<Victim>()
         for fn in candidates do
             for v in fn () do collected.Add v
         action (collected.ToArray())
 #else
+        ignore excludeOwner
         let candidates = lock gate (fun () -> Array.ofSeq owners)
         let entered = List<KeyValuePair<obj, unit -> Victim[]>>(candidates.Length)
         try
@@ -232,15 +235,20 @@ module private Persistent =
             slots <- slots - 1
             bytes <- bytes - size)
 
+    let private sumInt64 (sizes: int64[]) =
+        let mutable total = 0L
+        for i = 0 to sizes.Length - 1 do total <- total + sizes.[i]
+        total
+
     /// Whether `sizes` would fit once the given slots and bytes were freed.
     let fits (sizes: int64[]) freedSlots freedBytes =
-        let total = Array.sum sizes
+        let total = sumInt64 sizes
         lock gate (fun () ->
             slots - freedSlots + sizes.Length <= maxSlots && bytes - freedBytes + total <= maxBytes)
 
     /// Reserve budget and a key for every size, or for none of them if they don't fit.
     let tryAllocate (sizes: int64[]) =
-        let total = Array.sum sizes
+        let total = sumInt64 sizes
         let reserved =
             lock gate (fun () ->
                 let fits = slots + sizes.Length <= maxSlots && bytes + total <= maxBytes
@@ -258,10 +266,10 @@ module private Persistent =
 /// Budget for geometry leases, separate from that for textures. Every lease counts
 /// until its release succeeds. Only the keys are shared with `Persistent`.
 module private LeaseBudget =
-    let maxOwnSlots = 8
-    let maxOwnBytes = 12L * 1024L * 1024L
-    let private maxSlots = 64
-    let private maxBytes = 16L * 1024L * 1024L
+    let maxOwnSlots = 104
+    let maxOwnBytes = 48L * 1024L * 1024L
+    let private maxSlots = 112
+    let private maxBytes = 64L * 1024L * 1024L
     // Process-wide totals. Like Persistent.gate, only ever held for bookkeeping.
     let private gate = obj ()
     let mutable private slots = 0
@@ -565,18 +573,23 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             match evict sizes own with
             | Some keys, _ -> Some keys
             | Option.None, tried ->
-                Persistent.withForeignVictims (fun foreign ->
+                Persistent.withForeignVictims ownerGate (fun foreign ->
                     let sampled = victims (fun id r -> r.LastUse = clock && not (attachments.Contains id))
                     // Don't immediately retry releases that just failed.
                     let remOwn = if tried < own.Length then Array.sub own tried (own.Length - tried) else Array.empty
                     let combined = Array.append (Array.append remOwn foreign) sampled
                     fst (evict sizes combined))
 
-    /// A key for a sampled texture. Optional, so only evicts this transport's own.
+    /// A key for a sampled texture. Prefers this transport's idle textures, then idle foreign ones.
     let reserveSampled size =
         match Persistent.tryAllocate [| size |] with
         | Some keys -> Some keys
-        | Option.None -> fst (evict [| size |] (victims (fun _ r -> r.LastUse <> clock)))
+        | Option.None ->
+            let own = victims (fun _ r -> r.LastUse <> clock)
+            match evict [| size |] own with
+            | Some keys, _ -> Some keys
+            | Option.None, _ ->
+                Persistent.withForeignVictims ownerGate (fun foreign -> fst (evict [| size |] foreign))
 
     /// Give every attachment a key, and every other texture with CPU contents
     /// one if the budget allows. Does not upload anything.
@@ -815,16 +828,24 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         // Each pipeline owns four handles, but many pipelines share identical
         // state. Reuse those immutable objects within this one-shot context so
         // combinations of cull/depth modes don't exhaust its 128 object slots.
-        let states = List<uint32[]>()
+        let statesByHeader = Dictionary<uint32, List<uint32[]>>()
         let bindState handle =
             if handle = 0u || emitted.Contains handle then handle
             else
                 let packet = objects.[handle]
-                let mutable i = 0
+                let hdr = packet.[0]
                 let mutable shared = 0u
-                while i < states.Count && shared = 0u do
-                    let other = states.[i]
-                    let mutable eq = packet.Length = other.Length && packet.[0] = other.[0]
+                let bucket =
+                    match statesByHeader.TryGetValue hdr with
+                    | true, list -> list
+                    | _ ->
+                        let list = List<uint32[]>()
+                        statesByHeader.Add(hdr, list)
+                        list
+                let mutable i = 0
+                while i < bucket.Count && shared = 0u do
+                    let other = bucket.[i]
+                    let mutable eq = packet.Length = other.Length
                     let mutable k = 2
                     while eq && k < packet.Length do
                         if packet.[k] <> other.[k] then eq <- false
@@ -834,9 +855,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     i <- i + 1
                 if shared <> 0u then shared
                 else
-                    states.Add packet
+                    bucket.Add packet
                     bind handle
-                    if not imageMode && int (packet.[0] >>> 8) &&& 255 = ObjectType.Dsa &&
+                    if not imageMode && int (hdr >>> 8) &&& 255 = ObjectType.Dsa &&
                        (packet.[3] ||| packet.[4]) &&& 1u <> 0u then
                         stencilStates.Add handle |> ignore
                     handle
@@ -967,13 +988,20 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         if stream.Count > 0 then
             // In image mode, a submission that only copies has no color attachments.
             if (if imageMode then attachments.Count = 0 else colors.Length = 0) ||
-               ids.Count > descriptorLimit || emitted.Count > 128 || (not imageMode && stream.Count > maxStreamWords) then
-                invalidOp "Gpu/1 submission exceeds native limits or lacks a color target"
-            // Buffers are always transient. Textures may still get persistent storage below.
+               ids.Count > descriptorLimit || emitted.Count > 256 || (not imageMode && stream.Count > maxStreamWords) then
+                invalidOp ("Gpu/1 submission exceeds native limits or lacks a color target (att=" + string attachments.Count + " ids=" + string ids.Count + " emitted=" + string emitted.Count + " words=" + string stream.Count + ")")
+            // Buffers without a present lease take a transient handle. Already-leased
+            // geometry buffers have UploadBytes = 0 and take no transient handle.
+            let isPresentLease id =
+                leasable && not (otherUses.Contains id) &&
+                match leases.TryGetValue id with
+                | true, lease -> lease.Storage = StorageState.Present
+                | _ -> false
             let mutable buffers = 0
             for id in ids do
-                if resources.[id].Desc.Target = Pipe.Buffer then buffers <- buffers + 1
-            if buffers > maxTransientDescriptors then invalidOp "Gpu/1 submission exceeds 16 transient resources"
+                if resources.[id].Desc.Target = Pipe.Buffer && not (isPresentLease id) then buffers <- buffers + 1
+            if buffers > maxTransientDescriptors then
+                invalidOp ("Gpu/1 submission exceeds 16 transient buffers (ids=" + string ids.Count + " bufs=" + string buffers + " leases=" + string leases.Count + " geom=" + string geometry.Count + ")")
             // The only color target outside image mode, and no resource at all in it.
             let target = if imageMode then 0u else colors.[0]
             // Check every size before allocating or uploading anything for this
@@ -1010,12 +1038,22 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                            else r.Data
                        { Id = id; Resource = r; Persistent = persistent; Upload = upload } |]
             if imageMode then
-                // Sampled textures that got no key are transient too. Buffers are not
-                // leased yet, but would count even if they were.
+                // Sampled textures that got no key and unleased/newly-uploaded buffers take a transient handle.
                 let mutable transients = 0
+                let mutable bufTrans = 0
+                let mutable texTrans = 0
+                let mutable noDataTex = 0
                 for b in bindings do
-                    if not b.Persistent || b.Resource.Desc.Target = Pipe.Buffer then transients <- transients + 1
-                if transients > maxTransientDescriptors then invalidOp "Gpu/1 submission exceeds 16 transient resources"
+                    if b.Resource.Desc.Target = Pipe.Buffer then
+                        if not (isPresentLease b.Id) then
+                            transients <- transients + 1
+                            bufTrans <- bufTrans + 1
+                    elif not b.Persistent then
+                        transients <- transients + 1
+                        texTrans <- texTrans + 1
+                        if b.Resource.Data.Length = 0 then noDataTex <- noDataTex + 1
+                if transients > maxTransientDescriptors then
+                    invalidOp ("Gpu/1 submission exceeds 16 transient resources (ids=" + string ids.Count + " trans=" + string transients + " bufT=" + string bufTrans + " texT=" + string texTrans + " noData=" + string noDataTex + " pSlots=" + string Persistent.slots + " pMB=" + string (Persistent.bytes / (1024L * 1024L)) + " cached=" + string cached.Count + " leases=" + string leases.Count + ")")
                 // Attachments may have evicted cached textures that this samples,
                 // which then need a full upload after all.
                 let mutable uploadBytes = 0L
@@ -1024,8 +1062,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 // Bring persistent copies of CPU contents up to date. Textures this only
                 // reads are refreshed at the start of the same submission while native
                 // limits allow, which an oversized stream never does. Others go first.
-                let mutable staged = Array.empty<Bound>
-                let mutable copies = Array.empty<uint32>
+                let staged = ResizeArray<Bound>()
+                let copies = ResizeArray<uint32>()
                 let mutable stagingId = scratchId
                 for b in bindings do
                     let r = b.Resource
@@ -1037,13 +1075,13 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                                 let width, height = right - left, bottom - top
                                 let size = pageAlign (int (width * height * 4u))
                                 if not (attachments.Contains b.Id) &&
-                                   bindings.Length + staged.Length < descriptorLimit &&
-                                   transients + staged.Length < maxTransientDescriptors &&
-                                   stream.Count + copies.Length + copyWordCount <= maxStreamWords &&
+                                   bindings.Length + staged.Count < descriptorLimit &&
+                                   transients + staged.Count < maxTransientDescriptors &&
+                                   stream.Count + copies.Count + copyWordCount <= maxStreamWords &&
                                    uploadBytes + size <= maxUploadBytes then
                                     while ids.Contains stagingId do stagingId <- stagingId - 1u
-                                    staged <- Array.append staged [| staging stagingId r width height (dirtyPixels r layer) |]
-                                    copies <- Array.append copies (copyWords b.Id left top (uint32 layer) stagingId 0u 0u width height)
+                                    staged.Add(staging stagingId r width height (dirtyPixels r layer))
+                                    copies.AddRange(copyWords b.Id left top (uint32 layer) stagingId 0u 0u width height)
                                     stagingId <- stagingId - 1u
                                     uploadBytes <- uploadBytes + size
                                 else
@@ -1060,9 +1098,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 if segments.Length > 0 then
                     // Nothing below runs unless every piece succeeds.
                     for words in segments do send bindings words (-1) Array.empty |> ignore
-                elif staged.Length > 0 then
-                    let combined = Array.append copies (stream.ToArray())
-                    send (Array.append bindings staged) combined (-1) Array.empty |> ignore
+                elif staged.Count > 0 then
+                    let combined = Array.append (copies.ToArray()) (stream.ToArray())
+                    send (Array.append bindings (staged.ToArray())) combined (-1) Array.empty |> ignore
                     // Until here a failure leaves the textures dirty. All that this only
                     // reads are now current, whether refreshed here or before.
                     for b in bindings do
@@ -1149,7 +1187,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             if geometryLeases then
                 lock ownerGate (fun () ->
                     match resources.TryGetValue id with
-                    | true, r when r.Desc.Target = Pipe.Buffer && r.Desc.Bind = Pipe.BindVertexBuffer && r.Size <= maxBufferBytes ->
+                    | true, r when r.Desc.Target = Pipe.Buffer
+                                   && (r.Desc.Bind = Pipe.BindVertexBuffer || r.Desc.Bind = Pipe.BindIndexBuffer)
+                                   && r.Size <= maxBufferBytes ->
                         geometry.Add id |> ignore
                     | _ -> ())
 

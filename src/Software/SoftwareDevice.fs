@@ -63,6 +63,9 @@ type private SoftwareRenderPass
         member _.SetScissorRect(x, y, sw, sh) = setScissorRect x y sw sh
         member _.SetBlendConstant c = setBlendConstant c
         member _.SetStencilReference r = setStencilReference r
+#if RBT
+        member _.SetStencilReferences(front, back) = setStencilReferences front back
+#endif
         member _.Draw(n, m, v, i) = draw n m v i
         member _.DrawIndexed(n, m, v, b, i) = drawIndexed n m v b i
         member _.End() = endPass ()
@@ -444,6 +447,21 @@ type private Device() =
             result (fun () ->
                 let p = pipeline d Option.None (layoutEntries d.BindGroupLayouts) (get shaders d.VertexShader.Id) (d.FragmentShader |> Option.map (fun s -> get shaders s.Id))
                 { Id=add graphics p } : GpuRenderPipeline)
+#if RBT
+        member _.CreateStencilRenderPipeline(d, stencil) =
+            result (fun () ->
+                let p = pipeline d (Some stencil) (layoutEntries d.BindGroupLayouts) (get shaders d.VertexShader.Id) (d.FragmentShader |> Option.map (fun s -> get shaders s.Id))
+                { Id=add graphics p } : GpuRenderPipeline)
+        member _.WriteTextureLayer(t,layer,data,offset,pitch,x,y,w,h) =
+            match get textures t.Id with
+            | desc,Faces faces ->
+                require (CubeRules.validWrite desc layer (uint64 data.Length) offset pitch x y w h) "Invalid cube texture write"
+                transfer true faces[int layer] x y w h data offset pitch ()
+            | desc,Layers ls ->
+                require (desc.Usage &&& TextureUsage.CopyDst = TextureUsage.CopyDst && layer < uint32 ls.Length) "Invalid array texture write"
+                transfer true ls[int layer] x y w h data offset pitch ()
+            | _ -> invalidOp "Expected a cube or array texture"
+#endif
         member _.DestroyRenderPipeline p = remove graphics p.Id
         member _.CreateComputePipeline d =
             result (fun () ->

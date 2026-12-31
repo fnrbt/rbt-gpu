@@ -836,22 +836,16 @@ type Connection
             let real: GpuShaderModule = unwrap (device.CreateShaderModule desc)
             real.Id)
 
+#if !RBT
     /// The backend's stencil extension. Planning calls this, so a device without it
     /// rejects the batch before any backend work runs.
     let stencilDevice () : IStencilDevice =
-#if RBT
-        invalidOp "Device does not support stencil"
-#else
         match box device with
         | :? IStencilDevice as extension -> extension
         | _ -> invalidOp "Device does not support stencil"
-#endif
 
     /// The backend's layer upload extension, likewise resolved while planning.
     let layerWriter () : ITextureLayerWriter =
-#if RBT
-        invalidOp "Device does not support cube textures"
-#else
         match box device with
         | :? ITextureLayerWriter as extension -> extension
         | _ -> invalidOp "Device does not support cube textures"
@@ -865,8 +859,12 @@ type Connection
                 match d.DepthStencil with
                 | Some depth when depth.Format = Depth24PlusStencil8 -> ()
                 | _ -> invalidOp "Stencil pipeline requires a Depth24PlusStencil8 depth-stencil state"
+#if RBT
+                StencilStateBytes, (fun (desc: RenderPipelineDescriptor) -> device.CreateStencilRenderPipeline(desc, state))
+#else
                 let extension = stencilDevice ()
                 StencilStateBytes, (fun (desc: RenderPipelineDescriptor) -> extension.CreateStencilRenderPipeline(desc, state))
+#endif
             | Option.None -> 0UL, (fun (desc: RenderPipelineDescriptor) -> device.CreateRenderPipeline desc)
         let groupLayouts = findLayouts d.BindGroupLayouts
         let shader (s: GpuShaderModule) (stage: Gpu.Ir.Stage) =
@@ -1012,7 +1010,9 @@ type Connection
 
         | Command.CreateTexture(h, d) ->
             let bytes = checkTexture d
+#if !RBT
             if d.Dimension = TextureDimension.Cube then layerWriter () |> ignore
+#endif
             charge (bytes / 4UL)
             create textures h.Id (bytes + metadata d.Label 0) [||] (textureOf >> device.DestroyTexture) d (fun () ->
                 let real = device.CreateTexture d
@@ -1041,12 +1041,14 @@ type Connection
             let data = grant index
             let size = uint64 data.Length
             require (CubeRules.validWrite t.Info layer size offset pitch x y w height) "Invalid cube texture write"
+#if !RBT
             let writer = layerWriter ()
+#endif
             // As for WriteTexture, charge the whole grant.
             charge (size / 4UL)
             settle ()
 #if RBT
-            emit (fun () -> writer.WriteTextureLayer(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
+            emit (fun () -> device.WriteTextureLayer(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
 #else
             match sliceTransfer with
             | Some st -> emit (fun () -> st.WriteTextureLayerMemory(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
@@ -1221,13 +1223,14 @@ type Connection
         | Command.SetStencilReferences(front, back) ->
             let p = insidePass false
             require (p.Depth = Some Depth24PlusStencil8) "Stencil references require a Depth24PlusStencil8 attachment"
+#if !RBT
             stencilDevice () |> ignore
+#endif
             record 0UL
             // The backend pass exists only during execution, so it is tested there.
             emit (fun () ->
 #if RBT
-                ignore (front, back)
-                invalidOp "Render pass does not support separate stencil references"
+                renderPass.SetStencilReferences(front, back)
 #else
                 match box renderPass with
                 | :? IStencilRenderPass as extension -> extension.SetStencilReferences(front, back)

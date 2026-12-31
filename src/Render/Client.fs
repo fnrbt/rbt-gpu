@@ -137,6 +137,9 @@ type private ClientRenderPass
         member _.SetScissorRect(x, y, w, h) = setScissorRect x y w h
         member _.SetBlendConstant color = setBlendConstant color
         member _.SetStencilReference value = setStencilReference value
+#if RBT
+        member _.SetStencilReferences(front, back) = setStencilReferences front back
+#endif
         member _.Draw(vertices, instances, firstVertex, firstInstance) = draw vertices instances firstVertex firstInstance
         member _.DrawIndexed(indices, instances, firstIndex, baseVertex, firstInstance) = drawIndexed indices instances firstIndex baseVertex firstInstance
         member _.End() = endPass ()
@@ -698,6 +701,20 @@ type private Client(transport: ITransport) =
         member _.DestroyBindGroup g = destroy Kind.BindGroup g.Id (Command.DestroyBindGroup g)
 
         member _.CreateRenderPipeline d = createRenderPipeline d Option.None
+#if RBT
+        member _.CreateStencilRenderPipeline(d, state) = createRenderPipeline d (Some state)
+        member _.WriteTextureLayer(t, layer, data, offset, bytesPerRow, x, y, w, h) =
+            healthy ()
+            need Kind.Texture t.Id
+            if layer > 5u then invalidOp "Cube texture layer out of range"
+            if w = 0u || h = 0u then invalidOp "Texture upload region is empty"
+            let row = 4UL * uint64 w
+            let pitch = uint64 bytesPerRow
+            if pitch < row then invalidOp "Texture upload pitch is smaller than a row"
+            checkRange (uint64 data.Length) offset (uint64 (h - 1u) * pitch + row)
+            upload data (fun grant ->
+                Command.WriteTextureLayer(t, layer, grant, offset, bytesPerRow, x, y, w, h))
+#endif
         member _.DestroyRenderPipeline p = destroy Kind.RenderPipeline p.Id (Command.DestroyRenderPipeline p)
 
         member _.CreateComputePipeline d =

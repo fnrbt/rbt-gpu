@@ -353,6 +353,9 @@ type IGpuRenderPass =
     abstract SetScissorRect : uint32 * uint32 * uint32 * uint32 -> unit
     abstract SetBlendConstant : Color4 -> unit
     abstract SetStencilReference : uint32 -> unit
+#if RBT
+    abstract SetStencilReferences : byte * byte -> unit
+#endif
     abstract Draw : uint32 * uint32 * uint32 * uint32 -> unit
     abstract DrawIndexed : uint32 * uint32 * uint32 * int32 * uint32 -> unit
     abstract End : unit -> unit
@@ -397,6 +400,10 @@ type IGpuDevice =
     abstract CreateBindGroup : BindGroupDescriptor -> GpuBindGroup
     abstract DestroyBindGroup : GpuBindGroup -> unit
     abstract CreateRenderPipeline : RenderPipelineDescriptor -> Result<GpuRenderPipeline, string>
+#if RBT
+    abstract CreateStencilRenderPipeline : RenderPipelineDescriptor * StencilState -> Result<GpuRenderPipeline, string>
+    abstract WriteTextureLayer : GpuTexture * uint32 * byte[] * uint64 * uint32 * uint32 * uint32 * uint32 * uint32 -> unit
+#endif
     abstract DestroyRenderPipeline : GpuRenderPipeline -> unit
     abstract CreateComputePipeline : ComputePipelineDescriptor -> Result<GpuComputePipeline, string>
     abstract DestroyComputePipeline : GpuComputePipeline -> unit
@@ -499,12 +506,12 @@ module CubeRules =
         && view.ArrayLayerCount = 6u
         && Option.forall (fun (format: TextureFormat) -> format = d.Format) view.Format
 
-    /// Nearest filtering, clamped on U, V and W, no comparison, and
+    /// Nearest or linear filtering, clamped on U, V and W, no comparison, and
     /// MaxAnisotropy in 0..1 (NaN is rejected).
     let validSampler (s: SamplerDescriptor) : bool =
-        s.MagFilter = FilterMode.Nearest
-        && s.MinFilter = FilterMode.Nearest
-        && s.MipmapFilter = FilterMode.Nearest
+        (s.MagFilter = FilterMode.Nearest || s.MagFilter = FilterMode.Linear)
+        && (s.MinFilter = FilterMode.Nearest || s.MinFilter = FilterMode.Linear)
+        && (s.MipmapFilter = FilterMode.Nearest || s.MipmapFilter = FilterMode.Linear)
         && s.AddressModeU = AddressMode.ClampToEdge
         && s.AddressModeV = AddressMode.ClampToEdge
         && s.AddressModeW = AddressMode.ClampToEdge
