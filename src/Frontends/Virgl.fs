@@ -60,8 +60,10 @@ let private VertexConstants = 17u
 let private UniformAlignment = 256UL
 
 let private layoutEntry (binding: uint32) : BindGroupLayoutEntry =
+    let isFrag =
+        binding < 8u || binding = FragmentConstants || (binding >= 19u && binding <= 32u)
     { Binding = binding
-      Visibility = (if binding < 8u || binding = FragmentConstants then ShaderStage.Fragment else ShaderStage.Vertex)
+      Visibility = (if isFrag then ShaderStage.Fragment else ShaderStage.Vertex)
       Type = (if binding < FragmentConstants then BindingType.CombinedImageSampler else BindingType.UniformBuffer) }
 
 let private groupEntry (binding: uint32) (resource: BindGroupResource) : BindGroupEntry =
@@ -84,22 +86,23 @@ let private opaqueBlack: Color4 = { R = 0f; G = 0f; B = 0f; A = 1f }
 
 let private loadOp (clears: bool) : LoadOp = if clears then LoadOp.Clear else LoadOp.Load
 
-/// Begin a pass that clears the color target if a color is given and otherwise keeps it.
+/// Begin a pass that clears the color targets if a color is given and otherwise keeps them.
 let private beginPass
-    (encoder: IGpuCommandEncoder) (view: GpuTextureView) (color: Color4 voption)
+    (encoder: IGpuCommandEncoder) (views: GpuTextureView[]) (color: Color4 voption)
     (depthStencil: RenderPassDepthStencilAttachment option) : IGpuRenderPass =
-    let attachment: RenderPassColorAttachment =
-        { View = view
-          LoadOp = loadOp color.IsSome
-          StoreOp = StoreOp.Store
-          ClearValue = ValueOption.defaultValue transparent color }
-    encoder.BeginRenderPass { ColorAttachments = [| attachment |]; DepthStencilAttachment = depthStencil; Label = "virgl" }
+    let attachments: RenderPassColorAttachment[] =
+        views |> Array.map (fun view ->
+            { View = view
+              LoadOp = loadOp color.IsSome
+              StoreOp = StoreOp.Store
+              ClearValue = ValueOption.defaultValue transparent color })
+    encoder.BeginRenderPass { ColorAttachments = attachments; DepthStencilAttachment = depthStencil; Label = "virgl" }
 
 /// Whether draws can share a pass: they have the same attachments, and either all have a
 /// scissor or none has. A pass starts without one and cannot go back to that, while draws
 /// that have one always set it.
 let private sharesPass (a: DrawCall) (b: DrawCall) : bool =
-    a.Target = b.Target
+    a.Targets = b.Targets
     && a.Scissor.IsSome = b.Scissor.IsSome
     && (match a.Depth, b.Depth with
         | ValueNone, ValueNone -> true
@@ -127,17 +130,21 @@ let private largestFan (operations: ResizeArray<Operation>) : uint32 =
 let private checkDescriptors (profile: Profile) (staged: Staged) (hasFans: bool) : unit =
     let views = HashSet<GpuTextureView>()
     let buffers = HashSet<GpuBuffer>()
-    let addAttachments (color: GpuTextureView) (depth: DepthTarget voption) =
-        views.Add color |> ignore
+    let addAttachments (colors: GpuTextureView[]) (depth: DepthTarget voption) =
+        for color in colors do views.Add color |> ignore
         match depth with
         | ValueSome target -> views.Add target.View |> ignore
         | ValueNone -> ()
     for operation in staged.Operations do
         match operation with
-        | Operation.Clear(color, _, depth, _, _) -> addAttachments color depth
+        | Operation.Clear(colors, _, depth, _, _) -> addAttachments colors depth
         | Operation.Draw call ->
-            addAttachments call.Target call.Depth
+            addAttachments call.Targets call.Depth
             for sample in call.Bindings.Samples do views.Add sample.View |> ignore
+            for u in call.Bindings.Uniforms do
+                match u.Source with
+                | UniformBinding.Buffer(_, buf, _, _) -> buffers.Add buf |> ignore
+                | UniformBinding.Inline _ -> ()
             for (struct (buffer, _)) in call.Buffers do buffers.Add buffer |> ignore
             match call.Index with
             | ValueSome(struct (binding, _, _)) -> buffers.Add binding.Buffer |> ignore
@@ -251,31 +258,37 @@ let private summarizedBounds
 let internal resourceBytes
     (target: uint32, format: uint32, bind: uint32, width: uint32, height: uint32, depth: uint32,
      arraySize: uint32, lastLevel: uint32, nrSamples: uint32, flags: uint32) : uint64 =
-    check (depth = 1u && arraySize = 1u && lastLevel = 0u && nrSamples <= 1u && flags = 0u)
-        "Layered, mipmapped, multisampled and flagged resources are not supported"
+    check (depth = 1u && arraySize >= 1u && arraySize <= MaxTextureArrayLayers && lastLevel <= 12u && nrSamples <= MaxSamples && flags = 0u)
+        "Unsupported layered, mipmapped, multisampled or flagged resource"
     check (width > 0u && height > 0u) "Resource is empty"
     let isBuffer = (target = 0u)
     if isBuffer then
-        // Vertex (16) or index. Mesa's internal uploader puts vertices in index buffers too.
-        check (format = 64u && (bind = 16u || bind = BindIndex) && height = 1u) "Unsupported buffer resource"
+        // Vertex (16), index (32), or constant/UBO (64).
+        let allowedBufBind = 16u ||| BindIndex ||| BindConstantBuffer
+        check (format = 64u && bind <> 0u && (bind &&& ~~~allowedBufBind) = 0u && height = 1u && arraySize = 1u && nrSamples <= 1u)
+            "Unsupported buffer resource"
         check (uint64 width <= MaxBufferBytes) "Buffer is too large"
     else
         let supported =
             if isDepthStencilFormat format then bind = 1u
             else isTextureFormat format && isTextureBind bind
-        check (target = 2u && supported) "Unsupported texture resource"
+        // target = 2 (2D) or 7 (2D_ARRAY)
+        check ((target = 2u || target = 7u) && supported) "Unsupported texture resource"
+        check (target = 7u || arraySize = 1u) "Array size > 1 requires 2D_ARRAY target"
         check (width <= MaxTextureExtent && height <= MaxTextureExtent) "Texture is too large"
-    let bytes = if isBuffer then uint64 width else uint64 width * uint64 height * 4UL
+    let bytes =
+        if isBuffer then uint64 width
+        else uint64 width * uint64 height * 4UL * uint64 arraySize
     check (isBuffer || not (isDepthStencilFormat format) || bytes <= MaxDepthStencilBytes) "Depth-stencil texture is too large"
     check (bytes <= MaxResourceBytes) "Resource is too large"
     bytes
 
 /// Always a render attachment, since that is how it is initialized, and always copyable.
-let private imageDescriptor (width: uint32) (height: uint32) (sampled: bool) : TextureDescriptor =
+let private imageDescriptor (width: uint32) (height: uint32) (arraySize: uint32) (mipLevels: uint32) (sampled: bool) : TextureDescriptor =
     let usage =
         TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
         ||| (if sampled then TextureUsage.TextureBinding else TextureUsage.None)
-    { Width = width; Height = height; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+    { Width = width; Height = height; DepthOrArrayLayers = max 1u arraySize; MipLevelCount = max 1u mipLevels
       Dimension = TextureDimension.D2; Format = TextureFormat.RGBA8Unorm; Usage = usage; Label = "virgl-target" }
 
 /// Never sampled or copied.
@@ -301,7 +314,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
     let compiled = HashSet<Shader>()
     /// Set 0 for each nonzero binding mask, shared by the pipelines that have it and destroyed
     /// after the last of them.
-    let bindLayouts = Dictionary<uint32, GpuBindGroupLayout>()
+    let bindLayouts = Dictionary<uint64, GpuBindGroupLayout>()
     // Used while a stream executes, and empty between streams.
     let samplers = Dictionary<SamplerDescriptor, GpuSampler>()
     let groups = Dictionary<DrawBindings, GpuBindGroup>()
@@ -333,9 +346,13 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
 
     // --- resources ---
 
-    let createBuffer (size: uint64) (indexable: bool) =
+    let createBuffer (size: uint64) (bind: uint32) =
+        let indexable = (bind &&& BindIndex) <> 0u
+        let isUniform = (bind &&& BindConstantBuffer) <> 0u
         let usage =
-            BufferUsage.Vertex ||| BufferUsage.CopyDst ||| (if indexable then BufferUsage.Index else BufferUsage.None)
+            BufferUsage.Vertex ||| BufferUsage.CopyDst
+            ||| (if indexable then BufferUsage.Index else BufferUsage.None)
+            ||| (if isUniform then BufferUsage.Uniform else BufferUsage.None)
         let buffer = device.CreateBuffer { Size = size; Usage = usage; Label = "virgl-buffer" }
         orUndo (fun () -> device.DestroyBuffer buffer) (fun () ->
             let zeros = Array.zeroCreate<byte> (int (min size ZeroChunk))
@@ -349,15 +366,17 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         let texture = device.CreateTexture descriptor
         orUndo (fun () -> device.DestroyTexture texture) (fun () ->
             let description: TextureViewDescriptor =
-                { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }
+                { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = descriptor.MipLevelCount
+                  BaseArrayLayer = 0u; ArrayLayerCount = descriptor.DepthOrArrayLayers }
             let view = device.CreateTextureView(texture, description)
             orUndo (fun () -> device.DestroyTextureView view) (fun () ->
                 initialize view
                 Storage.Target(texture, view)))
 
-    let createTarget (width: uint32) (height: uint32) (sampled: bool) (color: Color4) =
-        createImage (imageDescriptor width height sampled) (fun view ->
-            submit (fun encoder -> (beginPass encoder view (ValueSome color) Option.None).End()))
+    let createTarget (width: uint32) (height: uint32) (arraySize: uint32) (mipLevels: uint32) (sampled: bool) (color: Color4) =
+        createImage (imageDescriptor width height arraySize mipLevels sampled) (fun view ->
+            if arraySize = 1u && mipLevels = 1u then
+                submit (fun encoder -> (beginPass encoder [| view |] (ValueSome color) Option.None).End()))
 
     /// Left uninitialized, for the first pass that uses it to clear.
     let createDepthStencil (width: uint32) (height: uint32) =
@@ -404,7 +423,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             | Storage.Buffer _ -> reject "Only render targets can be read back"
             | Storage.Target(texture, _) when not copied -> f resource texture
             | Storage.Target(texture, _) ->
-                let copy = device.CreateTexture(imageDescriptor resource.Width resource.Height false)
+                let copy = device.CreateTexture(imageDescriptor resource.Width resource.Height 1u 1u false)
                 try
                     submit (fun encoder -> encoder.CopyTextureToTexture(texture, copy, resource.Width, resource.Height))
                     f resource copy
@@ -449,7 +468,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             try device.DestroyRenderPipeline pipeline
             finally owned |> List.iter device.DestroyShaderModule
         if bindLayouts.Count > 0 then
-            let used = pipelines.Keys |> Seq.map (fun key -> key.Bindings) |> HashSet<uint32>
+            let used = pipelines.Keys |> Seq.map (fun key -> key.Bindings) |> HashSet<uint64>
             for mask in bindLayouts.Keys |> Seq.filter (used.Contains >> not) |> Seq.toArray do
                 let layout = bindLayouts[mask]
                 bindLayouts.Remove mask |> ignore
@@ -478,13 +497,13 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             created
 
     /// The layout for a nonzero mask.
-    let bindLayout (mask: uint32) =
+    let bindLayout (mask: uint64) =
         match bindLayouts.TryGetValue mask with
         | true, existing -> existing
         | _ ->
             let entries =
-                [| 0u .. VertexConstants |]
-                |> Array.filter (fun binding -> (mask &&& (1u <<< int binding)) <> 0u)
+                [| 0u .. uint32 MaxBindingIndex |]
+                |> Array.filter (fun binding -> (mask &&& (1UL <<< int binding)) <> 0UL)
                 |> Array.map layoutEntry
             let description: BindGroupLayoutDescriptor = { Entries = entries; Label = "virgl-bind-layout" }
             let created = device.CreateBindGroupLayout description
@@ -492,18 +511,19 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             created
 
     let buildPipeline (key: PipelineKey) (vertex: GpuShaderModule) (fragment: GpuShaderModule) : GpuRenderPipeline =
-        let target: ColorTargetState = { Format = TextureFormat.RGBA8Unorm; Blend = key.Blend; WriteMask = key.Mask }
+        let targets: ColorTargetState[] =
+            Array.create (max 1 key.TargetCount) { Format = TextureFormat.RGBA8Unorm; Blend = key.Blend; WriteMask = key.Mask }
         // Depth tests are rejected, so depth is attached but has no effect.
         let depthStencil: DepthStencilState =
             { Format = TextureFormat.Depth24PlusStencil8; DepthWriteEnabled = false; DepthCompare = CompareFunction.Always }
         let description: RenderPipelineDescriptor =
-            { BindGroupLayouts = (if key.Bindings = 0u then [||] else [| bindLayout key.Bindings |])
+            { BindGroupLayouts = (if key.Bindings = 0UL then [||] else [| bindLayout key.Bindings |])
               VertexShader = vertex
               VertexEntryPoint = key.Vertex.Kernels[key.Kernel].Name
               VertexBuffers = key.Layouts
               FragmentShader = Some fragment
               FragmentEntryPoint = key.Fragment.Kernels[0].Name
-              Targets = [| target |]
+              Targets = targets
               Primitive = { Topology = PrimitiveTopology.TriangleList; FrontFace = FrontFace.CCW; CullMode = CullMode.None }
               DepthStencil = (if key.HasDepth then Some depthStencil else Option.None)
               Label = "virgl-pipeline" }
@@ -533,20 +553,21 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
     // --- bindings ---
 
     /// Place a block after the first size bytes, unless it already has a place. Returns the new size.
-    let placeBlock (size: uint64) (constants: Constants voption) : uint64 =
-        match constants with
-        | ValueSome block when not (blocks.ContainsKey block) ->
+    let placeBlock (size: uint64) (binding: UniformBinding) : uint64 =
+        match binding with
+        | UniformBinding.Inline block when not (blocks.ContainsKey block) ->
             let offset = (size + UniformAlignment - 1UL) / UniformAlignment * UniformAlignment
             blocks.Add(block, offset)
             offset + uint64 block.Bytes.Length
         | _ -> size
 
-    /// Upload each distinct block once, all in one buffer. Decoding bounded their total size.
+    /// Upload each distinct inline block once, all in one buffer. Decoding bounded their total size.
     let stageConstants (operations: ResizeArray<Operation>) =
         let mutable size = 0UL
         for operation in operations do
             match operation with
-            | Operation.Draw call -> size <- placeBlock (placeBlock size call.Bindings.Fragment) call.Bindings.Vertex
+            | Operation.Draw call ->
+                for u in call.Bindings.Uniforms do size <- placeBlock size u.Source
             | _ -> ()
         if blocks.Count > 0 then
             let usage = BufferUsage.Uniform ||| BufferUsage.CopyDst
@@ -569,12 +590,14 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             samplers.Add(description, created)
             created
 
-    let constantsEntry (binding: uint32) (constants: Constants voption) : BindGroupEntry[] =
-        match constants with
-        | ValueSome block ->
+    let uniformEntry (u: BoundUniform) : BindGroupEntry =
+        match u.Source with
+        | UniformBinding.Inline block ->
             let range = BindGroupResource.BufferBinding(uniforms.Value, blocks[block], uint64 block.Bytes.Length)
-            [| groupEntry binding range |]
-        | ValueNone -> [||]
+            groupEntry u.Binding range
+        | UniformBinding.Buffer(_, buf, offset, length) ->
+            let range = BindGroupResource.BufferBinding(buf, offset, length)
+            groupEntry u.Binding range
 
     /// Create the uniform buffer, one sampler for each distinct descriptor, and one bind group
     /// for each distinct set of bindings. The pipelines, and so their layouts, must exist.
@@ -582,18 +605,17 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         stageConstants operations
         for operation in operations do
             match operation with
-            | Operation.Draw call when call.Pipeline.Bindings <> 0u && not (groups.ContainsKey call.Bindings) ->
+            | Operation.Draw call when call.Pipeline.Bindings <> 0UL && not (groups.ContainsKey call.Bindings) ->
                 let samples =
                     call.Bindings.Samples
                     |> Array.sortBy (fun sample -> sample.Binding)
                     |> Array.map (fun sample ->
                         BindGroupResource.CombinedImageSamplerBinding(sample.View, stageSampler sample.Sampler)
                         |> groupEntry sample.Binding)
-                let entries =
-                    Array.concat
-                        [| samples
-                           constantsEntry FragmentConstants call.Bindings.Fragment
-                           constantsEntry VertexConstants call.Bindings.Vertex |]
+                let uniformEntries =
+                    call.Bindings.Uniforms
+                    |> Array.map uniformEntry
+                let entries = Array.append samples uniformEntries
                 let description: BindGroupDescriptor =
                     { Layout = bindLayout call.Pipeline.Bindings; Entries = entries; Label = "virgl-bindings" }
                 groups.Add(call.Bindings, device.CreateBindGroup description)
@@ -741,7 +763,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         pass.SetPipeline pipeline
         // Even if zero, since an earlier draw of the pass may have set another.
         if call.Pipeline.Stencil.IsSome then pass.SetStencilReference(uint32 call.StencilRef)
-        if call.Pipeline.Bindings <> 0u then pass.SetBindGroup(0u, groups[call.Bindings])
+        if call.Pipeline.Bindings <> 0UL then pass.SetBindGroup(0u, groups[call.Bindings])
         pass.SetViewport(area.X, area.Y, area.W, area.H, area.Near, area.Far)
         match call.Scissor with
         | ValueSome(struct (x, y, width, height)) -> pass.SetScissorRect(x, y, width, height)
@@ -751,26 +773,26 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         | ValueSome(struct (binding, bias, _)) ->
             // The offset is where the draw's indices start, so its first index is always zero.
             pass.SetIndexBuffer(binding.Buffer, binding.Format, binding.Offset)
-            pass.DrawIndexed(call.Count, 1u, 0u, bias, 0u)
+            pass.DrawIndexed(call.Count, call.InstanceCount, 0u, bias, call.FirstInstance)
         | ValueNone when call.Fan ->
             pass.SetIndexBuffer(fanIndices.Value, IndexFormat.Uint32, 0UL)
-            pass.DrawIndexed((call.Count - 2u) * 3u, 1u, 0u, int32 call.First, 0u)
-        | ValueNone -> pass.Draw(call.Count, 1u, call.First, 0u)
+            pass.DrawIndexed((call.Count - 2u) * 3u, call.InstanceCount, 0u, int32 call.First, call.FirstInstance)
+        | ValueNone -> pass.Draw(call.Count, call.InstanceCount, call.First, call.FirstInstance)
 
     /// Consecutive draws share a pass where sharesPass allows it.
     let record (operations: ResizeArray<Operation>) (encoder: IGpuCommandEncoder) =
         let mutable at = 0
         while at < operations.Count do
             match operations[at] with
-            | Operation.Clear(view, color, depth, clearDepth, clearStencil) ->
-                (beginPass encoder view color (depthAttachment depth clearDepth clearStencil)).End()
+            | Operation.Clear(views, color, depth, clearDepth, clearStencil) ->
+                (beginPass encoder views color (depthAttachment depth clearDepth clearStencil)).End()
                 at <- at + 1
             | Operation.BlitResolve(srcTex, _, dstTex, _, width, height) ->
                 encoder.CopyTextureToTexture(srcTex, dstTex, width, height)
                 at <- at + 1
             | Operation.Draw first ->
                 prepareSamples encoder operations at first
-                let pass = beginPass encoder first.Target ValueNone (depthAttachment first.Depth ValueNone ValueNone)
+                let pass = beginPass encoder first.Targets ValueNone (depthAttachment first.Depth ValueNone ValueNone)
                 let mutable drawing = true
                 while drawing do
                     match operations[at] with
@@ -848,17 +870,18 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             check (not isDepthStencil || (profile.Stencil && (box device :? IStencilDevice)))
                 "Depth-stencil textures are not supported by this device"
             checkMemory bytes
-            let indexable = target = 0u && bind = BindIndex
+            let indexable = target = 0u && (bind &&& BindIndex) <> 0u
             let indexCache: IndexCache option =
                 if indexable then Some { Last = ValueNone; Summaries16 = [||]; Summaries32 = [||] } else Option.None
             let storage =
-                if target = 0u then createBuffer bytes indexable
+                if target = 0u then createBuffer bytes bind
                 elif isDepthStencil then createDepthStencil width height
                 else
                     let color = if isOpaque format then opaqueBlack else transparent
-                    createTarget width height ((bind &&& BindSamplerView) <> 0u) color
+                    createTarget width height arraySize (lastLevel + 1u) ((bind &&& BindSamplerView) <> 0u) color
             attach
-                { Id = id; Format = format; Bind = bind; Width = width; Height = height; Bytes = bytes
+                { Id = id; Target = target; Format = format; Bind = bind; Width = width; Height = height
+                  ArraySize = arraySize; NrSamples = nrSamples; Bytes = bytes
                   Storage = storage; Attachments = ref 0; IndexCache = indexCache; Initialized = not isDepthStencil })
 
     /// Write a box in the resource's format, ignoring X. A zero stride means tightly packed

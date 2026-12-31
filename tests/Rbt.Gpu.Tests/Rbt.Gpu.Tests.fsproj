@@ -15,6 +15,7 @@
     <Compile Include="WgslTests.fs" />
     <Compile Include="SpirVReaderTests.fs" />
     <Compile Include="VirglTests.fs" />
+    <Compile Include="Gles3VirglUnblockTests.fs" />
     <Compile Include="HardwareDeviceTests.fs" />
     <Compile Include="SemanticAuditRegressionTests.fs" />
     <Compile Include="Tests.fs" />
@@ -26,6 +27,7 @@
     <ProjectReference Include="../../src/Backends/Rbt.Gpu.Backends.fsproj" />
     <ProjectReference Include="../../src/Frontends/Rbt.Gpu.Frontends.fsproj" />
     <ProjectReference Include="../../src/Gles3/Rbt.Gpu.Gles3.fsproj" />
+    <ProjectReference Include="../../src/Software/Rbt.Gpu.Software.fsproj" />
     <ProjectReference Include="../../src/Vulkan/Rbt.Gpu.Vulkan.fsproj" />
     <ProjectReference Include="../../src/Software/Rbt.Gpu.Software.fsproj" />
   </ItemGroup>

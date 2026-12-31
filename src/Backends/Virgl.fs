@@ -200,6 +200,109 @@ module Pipe =
     let MaxColorBufs = 8
     let Cmd0MaxDwords = 65532
 
+// --- VirGL v1/v2 GLES 3.0 Capabilities (virgl_hw.h) -------------------------
+
+/// Advertised VirGL v1/v2 capability profile for Mesa virgl / Waydroid guests.
+/// Unblocks GLES 3.0 / GL 3.3 apps (SuperTuxKart 1.5, Organic Maps).
+type VirglCaps = {
+    /// VIRGL_CAPS_GLSL_LEVEL: 300 = OpenGL ES 3.0 / GL 3.3 shader model.
+    GlslLevel: uint32
+    MaxUniformBlocks: uint32
+    MaxColorAttachments: uint32
+    MaxSamples: uint32
+    MaxTextureArrayLayers: uint32
+    MaxStreamoutBuffers: uint32
+    MaxVertexAttribs: uint32
+    MaxTexture2DSize: uint32
+    InstancedArrays: bool
+    TextureArray: bool
+    TransformFeedback: bool
+    IntegerVertexAttribs: bool
+    UniformBufferObjects: bool
+    FragmentMrt: bool
+    TexelFetch: bool
+    MsaaBlitResolve: bool
+    ExplicitAttribLocation: bool
+}
+
+[<RequireQualifiedAccess>]
+module Caps =
+    [<Literal>]
+    let VirglCapsGlslLevelEs300 = 300u
+    [<Literal>]
+    let VirglCapsV1Version = 1u
+    [<Literal>]
+    let VirglCapsV2Version = 2u
+
+    // Feature bitmask flags matching virgl_caps_bool_set1 / v2 capability bits
+    [<Literal>]
+    let CapInstancedArrays     = 1u <<< 0
+    [<Literal>]
+    let CapTextureArray        = 1u <<< 1
+    [<Literal>]
+    let CapTransformFeedback   = 1u <<< 2
+    [<Literal>]
+    let CapIntVertexAttribs    = 1u <<< 3
+    [<Literal>]
+    let CapUniformBufferObject = 1u <<< 4
+    [<Literal>]
+    let CapFragmentMrt         = 1u <<< 5
+    [<Literal>]
+    let CapTexelFetch          = 1u <<< 6
+    [<Literal>]
+    let CapMsaaBlitResolve     = 1u <<< 7
+    [<Literal>]
+    let CapExplicitAttribLoc   = 1u <<< 8
+
+    /// Default GLES 3.0 / VirGL v2 capability profile for rbt-gpu.
+    let gles300 : VirglCaps = {
+        GlslLevel              = VirglCapsGlslLevelEs300
+        MaxUniformBlocks       = 12u
+        MaxColorAttachments    = 4u
+        MaxSamples             = 4u
+        MaxTextureArrayLayers  = 256u
+        MaxStreamoutBuffers    = 4u
+        MaxVertexAttribs       = 16u
+        MaxTexture2DSize       = 4096u
+        InstancedArrays        = true
+        TextureArray           = true
+        TransformFeedback      = true
+        IntegerVertexAttribs   = true
+        UniformBufferObjects   = true
+        FragmentMrt            = true
+        TexelFetch             = true
+        MsaaBlitResolve        = true
+        ExplicitAttribLocation = true
+    }
+
+    let featureBits (c: VirglCaps) : uint32 =
+        (if c.InstancedArrays then CapInstancedArrays else 0u)
+        ||| (if c.TextureArray then CapTextureArray else 0u)
+        ||| (if c.TransformFeedback then CapTransformFeedback else 0u)
+        ||| (if c.IntegerVertexAttribs then CapIntVertexAttribs else 0u)
+        ||| (if c.UniformBufferObjects then CapUniformBufferObject else 0u)
+        ||| (if c.FragmentMrt then CapFragmentMrt else 0u)
+        ||| (if c.TexelFetch then CapTexelFetch else 0u)
+        ||| (if c.MsaaBlitResolve then CapMsaaBlitResolve else 0u)
+        ||| (if c.ExplicitAttribLocation then CapExplicitAttribLoc else 0u)
+
+    /// Encode VirGL v2 caps header words for virtio-gpu GET_CAPSET response.
+    /// Word layout: [0]=max_version, [1]=glsl_level, [2]=max_uniform_blocks,
+    /// [3]=max_color_attachments, [4]=max_samples, [5]=max_texture_array_layers,
+    /// [6]=max_streamout_buffers, [7]=max_vertex_attribs, [8]=max_texture_2d_size,
+    /// [9]=feature_bits.
+    let encodeV2Words (c: VirglCaps) : uint32[] =
+        [| VirglCapsV2Version
+           c.GlslLevel
+           c.MaxUniformBlocks
+           c.MaxColorAttachments
+           c.MaxSamples
+           c.MaxTextureArrayLayers
+           c.MaxStreamoutBuffers
+           c.MaxVertexAttribs
+           c.MaxTexture2DSize
+           featureBits c |]
+
 let virglCmd0 (cmd: int) (objType: int) (lenWords: int) : uint32 =
     (uint32 cmd &&& 0xFFu)
     ||| ((uint32 objType &&& 0xFFu) <<< 8)
@@ -513,6 +616,17 @@ type VirglCommandBuffer() =
         buf.Add level
         buf.Add((firstLayer &&& 0xFFFFu) ||| ((lastLayer &&& 0xFFFFu) <<< 16))
 
+    /// VIRGL_CCMD_CREATE_OBJECT / VIRGL_OBJECT_MSAA_SURFACE (size = 6)
+    member this.CreateMsaaSurface(handle: uint32, resHandle: uint32, virglFormat: uint32,
+                                  level: uint32, firstLayer: uint32, lastLayer: uint32, nrSamples: uint32) =
+        this.Cmd0(ContextCmd.CreateObject, ObjectType.MsaaSurface, 6)
+        buf.Add handle
+        buf.Add resHandle
+        buf.Add virglFormat
+        buf.Add level
+        buf.Add((firstLayer &&& 0xFFFFu) ||| ((lastLayer &&& 0xFFFFu) <<< 16))
+        buf.Add nrSamples
+
     /// VIRGL_CCMD_BIND_OBJECT (size = 1)
     member this.BindObject(objType: int, handle: uint32) =
         this.Cmd0(ContextCmd.BindObject, objType, 1)
@@ -750,6 +864,7 @@ let decodeAndValidateStream (words: uint32[]) : Result<DecodedCommand list, stri
                 elif objType = ObjectType.Rasterizer then checkExact 9 "CREATE_RASTERIZER"
                 elif objType = ObjectType.Dsa then checkExact 5 "CREATE_DSA"
                 elif objType = ObjectType.Surface then checkExact 5 "CREATE_SURFACE"
+                elif objType = ObjectType.MsaaSurface then checkExact 6 "CREATE_MSAA_SURFACE"
                 elif objType = ObjectType.SamplerView then checkExact 6 "CREATE_SAMPLER_VIEW"
                 elif objType = ObjectType.SamplerState then checkExact 9 "CREATE_SAMPLER_STATE"
                 elif objType = ObjectType.Shader && len < 5 then
@@ -892,24 +1007,77 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         let mutable usesDepthOut = false
         let mutable usesShared = false
         let usedSamplers = SortedSet<int * int>()
-        // Texture bindings sampled as cubes; validation keeps them out of 2D operations.
+        // Texture bindings sampled as cubes or 2D arrays.
         let cubeTextures = HashSet<int>()
+        let arrayTextures = HashSet<int>()
+        let valueTypes = Dictionary<ValueId, Ty>()
         let rec scan (blk: Block) =
             for i in blk.Instrs do
                 match i with
-                | Instr.LoadBuiltin(_, _, b) -> usedBuiltins.Add b |> ignore
+                | Instr.Const(v, t, _)
+                | Instr.Bin(v, t, _, _, _)
+                | Instr.Un(v, t, _, _)
+                | Instr.Extract(v, t, _, _)
+                | Instr.Insert(v, t, _, _, _)
+                | Instr.Compose(v, t, _)
+                | Instr.Select(v, t, _, _, _)
+                | Instr.AllocLocal(v, t)
+                | Instr.LoadLocal(v, t, _)
+                | Instr.LoadInput(v, t, _)
+                | Instr.LoadUniform(v, t, _, _)
+                | Instr.LoadUniformOffset(v, t, _, _, _)
+                | Instr.LoadBuffer(v, t, _, _)
+                | Instr.AtomicBuffer(v, t, _, _, _, _)
+                | Instr.Dfdx(v, t, _)
+                | Instr.Dfdy(v, t, _)
+                | Instr.MatrixTimesVector(v, t, _, _) ->
+                    valueTypes.[v] <- t
+                | Instr.LoadShared(v, t, _)
+                | Instr.AtomicShared(v, t, _, _, _) ->
+                    valueTypes.[v] <- t
+                    usesShared <- true
+                | Instr.StoreShared _ -> usesShared <- true
+                | Instr.LoadBuiltin(v, t, b) ->
+                    valueTypes.[v] <- t
+                    usedBuiltins.Add b |> ignore
                 | Instr.StoreBuiltin(Builtin.Position, _) -> usesPosOut <- true
                 | Instr.StoreBuiltin(Builtin.FragDepth, _) -> usesDepthOut <- true
-                | Instr.LoadShared _ | Instr.StoreShared _ | Instr.AtomicShared _ -> usesShared <- true
-                | Instr.SampleTexture(_, _, tb, _)
-                | Instr.SampleTextureLod(_, _, tb, _, _)
-                | Instr.TexelFetch(_, _, tb, _, _)
-                | Instr.TextureSize(_, _, tb, _)
-                | Instr.LoadImage(_, _, tb, _) -> usedSamplers.Add(tb, tb) |> ignore
-                | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
-                | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _) ->
+                | Instr.SampleTexture(v, t, tb, uv) ->
+                    valueTypes.[v] <- t
+                    usedSamplers.Add(tb, tb) |> ignore
+                    match valueTypes.TryGetValue uv with
+                    | true, Vec(_, 3) -> arrayTextures.Add tb |> ignore
+                    | _ -> ()
+                | Instr.SampleTextureLod(v, t, tb, uv, _) ->
+                    valueTypes.[v] <- t
+                    usedSamplers.Add(tb, tb) |> ignore
+                    match valueTypes.TryGetValue uv with
+                    | true, Vec(_, 3) -> arrayTextures.Add tb |> ignore
+                    | _ -> ()
+                | Instr.TexelFetch(v, t, tb, coord, _) ->
+                    valueTypes.[v] <- t
+                    usedSamplers.Add(tb, tb) |> ignore
+                    match valueTypes.TryGetValue coord with
+                    | true, Vec(_, 3) -> arrayTextures.Add tb |> ignore
+                    | _ -> ()
+                | Instr.TextureSize(v, t, tb, _) ->
+                    valueTypes.[v] <- t
+                    usedSamplers.Add(tb, tb) |> ignore
+                    match t with
+                    | Vec(_, 3) -> arrayTextures.Add tb |> ignore
+                    | _ -> ()
+                | Instr.LoadImage(v, t, tb, _) ->
+                    valueTypes.[v] <- t
+                    usedSamplers.Add(tb, tb) |> ignore
+                | Instr.SampleTextureWithSampler(v, t, tb, sb, uv)
+                | Instr.SampleTextureLodWithSampler(v, t, tb, sb, uv, _) ->
+                    valueTypes.[v] <- t
                     usedSamplers.Add(tb, sb) |> ignore
-                | Instr.SampleCubeWithSampler(_, _, tb, sb, _) ->
+                    match valueTypes.TryGetValue uv with
+                    | true, Vec(_, 3) -> arrayTextures.Add tb |> ignore
+                    | _ -> ()
+                | Instr.SampleCubeWithSampler(v, t, tb, sb, _) ->
+                    valueTypes.[v] <- t
                     usedSamplers.Add(tb, sb) |> ignore
                     cubeTextures.Add tb |> ignore
                 | Instr.If(_, t, e) -> scan t; scan e
@@ -1054,7 +1222,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
             let slot = texMap.Count
             texMap.[pair] <- slot
             decls.Add("DCL SAMP[" + string slot + "]")
-            let target = if cubeTextures.Contains(fst pair) then "CUBE" else "2D"
+            let target =
+                if cubeTextures.Contains(fst pair) then "CUBE"
+                elif arrayTextures.Contains(fst pair) then "2D_ARRAY"
+                else "2D"
             decls.Add("DCL SVIEW[" + string slot + "], " + target + ", FLOAT")
 
         // Temporaries & immediates
@@ -1392,7 +1563,8 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 let uvr, _ = getVal uvV
                 let dst = allocTemp ()
                 let slot = texMap.[(tb, sb)]
-                emit ("TEX " + dst + ", " + uvr + ", SAMP[" + string slot + "], 2D")
+                let target = if arrayTextures.Contains tb then "2D_ARRAY" else "2D"
+                emit ("TEX " + dst + ", " + uvr + ", SAMP[" + string slot + "], " + target)
                 setVal v dst t
 
             | Instr.SampleCubeWithSampler(v, t, tb, sb, dirV) ->
@@ -1408,10 +1580,14 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 let dst = allocTemp ()
                 let slot = texMap.[(tb, sb)]
                 let coord = allocTemp ()
-                emit ("MOV " + coord + ".xy, " + uvr + ".xyyy")
-                emit ("MOV " + coord + ".z, " + (immF 0.0f) + ".xxxx")
+                let isArr = arrayTextures.Contains tb
+                if isArr then
+                    emit ("MOV " + coord + ".xyz, " + uvr + ".xyzz")
+                else
+                    emit ("MOV " + coord + ".xy, " + uvr + ".xyyy")
+                    emit ("MOV " + coord + ".z, " + (immF 0.0f) + ".xxxx")
                 emit ("MOV " + coord + ".w, " + lodr + ".xxxx")
-                emit ("TXL " + dst + ", " + coord + ", SAMP[" + string slot + "], 2D")
+                emit ("TXL " + dst + ", " + coord + ", SAMP[" + string slot + "], " + (if isArr then "2D_ARRAY" else "2D"))
                 setVal v dst t
 
             | Instr.TexelFetch(v, t, tb, coordV, lodV) ->
@@ -1420,16 +1596,21 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 let dst = allocTemp ()
                 let slot = texMap.[(tb, tb)]
                 let tmp = allocTemp ()
-                emit ("MOV " + tmp + ".xy, " + cr + ".xyyy")
+                let isArr = arrayTextures.Contains tb
+                if isArr then
+                    emit ("MOV " + tmp + ".xyz, " + cr + ".xyzz")
+                else
+                    emit ("MOV " + tmp + ".xy, " + cr + ".xyyy")
                 emit ("MOV " + tmp + ".w, " + lr + ".xxxx")
-                emit ("TXF " + dst + ", " + tmp + ", SAMP[" + string slot + "], 2D")
+                emit ("TXF " + dst + ", " + tmp + ", SAMP[" + string slot + "], " + (if isArr then "2D_ARRAY" else "2D"))
                 setVal v dst t
 
             | Instr.TextureSize(v, t, tb, lodV) ->
                 let lr, _ = getVal lodV
                 let dst = allocTemp ()
                 let slot = texMap.[(tb, tb)]
-                emit ("TXQ " + dst + (writeMask (tyWidth t)) + ", " + lr + ".xxxx, SAMP[" + string slot + "], 2D")
+                let target = if arrayTextures.Contains tb then "2D_ARRAY" else "2D"
+                emit ("TXQ " + dst + (writeMask (tyWidth t)) + ", " + lr + ".xxxx, SAMP[" + string slot + "], " + target)
                 setVal v dst t
 
             | Instr.LoadImage(v, t, tb, coordV) ->

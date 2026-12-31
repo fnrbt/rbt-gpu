@@ -111,8 +111,8 @@ type Image =
             for x = 0 to t.Width-1 do t.Write(x,y,v,ColorWriteMask.All)
 
 let image (d: TextureDescriptor) =
-    require (d.Width > 0u && d.Height > 0u && d.DepthOrArrayLayers = 1u && d.MipLevelCount = 1u &&
-             (d.Dimension = D2 || (d.Dimension = D1 && d.Height = 1u))) "Expected a single-level, non-array 1D or 2D texture"
+    require (d.Width > 0u && d.Height > 0u && d.DepthOrArrayLayers >= 1u && d.DepthOrArrayLayers <= 256u && d.MipLevelCount >= 1u &&
+             (d.Dimension = D2 || (d.Dimension = D1 && d.Height = 1u && d.DepthOrArrayLayers = 1u))) "Expected a valid 1D or 2D/2D-array texture"
     let pixels = uint64 d.Width * uint64 d.Height
     let stride = pixelBytes d.Format
     require (pixels <= uint64 (Array.MaxLength / stride)) "Texture too large"

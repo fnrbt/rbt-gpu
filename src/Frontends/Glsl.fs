@@ -1919,6 +1919,10 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
             | "uintBitsToFloat" -> unarySame UnOp.BitcastUToF
             | "texture" | "texture2D" | "textureProj" ->
                 match args with
+                | RSampler(binding, GSampler2DArray) :: uvw :: _ ->
+                    let id = b.Fresh()
+                    b.Emit(Instr.SampleTexture(id, Vec(F32, 4), binding, coerceTy uvw (Vec(F32, 3))))
+                    RVal(id, Vec(F32, 4))
                 | RSampler(binding, _) :: uv :: _ ->
                     let id = b.Fresh()
                     b.Emit(Instr.SampleTexture(id, Vec(F32, 4), binding, coerceTy uv (Vec(F32, 2))))
@@ -1926,20 +1930,47 @@ let compile (opts: CompileOptions) (source: string) : Result<CompiledShader, str
                 | _ -> fail (sprintf "%s expects (sampler, uv)" name)
             | "textureLod" | "texture2DLodEXT" ->
                 match args with
+                | RSampler(binding, GSampler2DArray) :: uvw :: lod :: _ ->
+                    let id = b.Fresh()
+                    b.Emit(Instr.SampleTextureLod(id, Vec(F32, 4), binding, coerceTy uvw (Vec(F32, 3)), coerceTy lod (Scalar F32)))
+                    RVal(id, Vec(F32, 4))
                 | RSampler(binding, _) :: uv :: lod :: _ ->
                     let id = b.Fresh()
                     b.Emit(Instr.SampleTextureLod(id, Vec(F32, 4), binding, coerceTy uv (Vec(F32, 2)), coerceTy lod (Scalar F32)))
                     RVal(id, Vec(F32, 4))
                 | _ -> fail (sprintf "%s expects (sampler, uv, lod)" name)
+            | "textureGrad" ->
+                match args with
+                | RSampler(binding, sty) :: coord :: ddx :: ddy :: _ ->
+                    let ddxV = coerceTy ddx (Vec(F32, 2))
+                    let ddyV = coerceTy ddy (Vec(F32, 2))
+                    let len2X = emitBin (Scalar F32) BinOp.Dot ddxV ddxV
+                    let len2Y = emitBin (Scalar F32) BinOp.Dot ddyV ddyV
+                    let maxLen2 = emitBin (Scalar F32) BinOp.Max len2X len2Y
+                    let clamped = emitBin (Scalar F32) BinOp.Max maxLen2 (constF32 1e-12f)
+                    let lod = emitBin (Scalar F32) BinOp.Mul (emitUn (Scalar F32) UnOp.Log2 clamped) (constF32 0.5f)
+                    let coordTy = if sty = GSampler2DArray then Vec(F32, 3) else Vec(F32, 2)
+                    let id = b.Fresh()
+                    b.Emit(Instr.SampleTextureLod(id, Vec(F32, 4), binding, coerceTy coord coordTy, lod))
+                    RVal(id, Vec(F32, 4))
+                | _ -> fail "textureGrad expects (sampler, coord, dPdx, dPdy)"
             | "texelFetch" ->
                 match args with
+                | RSampler(binding, GSampler2DArray) :: coord :: lod :: _ ->
+                    let id = b.Fresh()
+                    b.Emit(Instr.TexelFetch(id, Vec(F32, 4), binding, coerceTy coord (Vec(I32, 3)), coerceTy lod (Scalar I32)))
+                    RVal(id, Vec(F32, 4))
                 | RSampler(binding, _) :: coord :: lod :: _ ->
                     let id = b.Fresh()
                     b.Emit(Instr.TexelFetch(id, Vec(F32, 4), binding, coerceTy coord (Vec(I32, 2)), coerceTy lod (Scalar I32)))
                     RVal(id, Vec(F32, 4))
-                | _ -> fail "texelFetch expects (sampler, ivec2, lod)"
+                | _ -> fail "texelFetch expects (sampler, ivec2/ivec3, lod)"
             | "textureSize" ->
                 match args with
+                | RSampler(binding, GSampler2DArray) :: lod :: _ ->
+                    let id = b.Fresh()
+                    b.Emit(Instr.TextureSize(id, Vec(I32, 3), binding, coerceTy lod (Scalar I32)))
+                    RVal(id, Vec(I32, 3))
                 | RSampler(binding, _) :: lod :: _ ->
                     let id = b.Fresh()
                     b.Emit(Instr.TextureSize(id, Vec(I32, 2), binding, coerceTy lod (Scalar I32)))

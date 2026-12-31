@@ -307,7 +307,12 @@ type private Device() =
             let valid =
                 match texels with
                 | Faces _ -> CubeRules.validView desc d
-                | Plane _ -> d.BaseMipLevel = 0u && d.MipLevelCount <= 1u && d.BaseArrayLayer = 0u && d.ArrayLayerCount <= 1u && withoutSrgb format = withoutSrgb desc.Format
+                | Plane _ ->
+                    d.BaseMipLevel = 0u
+                    && d.MipLevelCount <= desc.MipLevelCount
+                    && d.BaseArrayLayer < desc.DepthOrArrayLayers
+                    && d.BaseArrayLayer + max 1u d.ArrayLayerCount <= desc.DepthOrArrayLayers
+                    && withoutSrgb format = withoutSrgb desc.Format
             require valid "Unsupported view range or format"
             { Id=add views (struct (t,format)) }
         member _.DestroyTextureView v = remove views v.Id

@@ -109,6 +109,7 @@ type private TextureObj = {
     mutable View: GpuTextureView option
     mutable Width: uint32
     mutable Height: uint32
+    mutable ArrayLayers: uint32
     mutable Format: TextureFormat
     mutable MinFilter: FilterMode
     mutable MagFilter: FilterMode
@@ -133,6 +134,7 @@ type private RenderbufferObj = {
     mutable View: GpuTextureView option
     mutable Width: uint32
     mutable Height: uint32
+    mutable Samples: uint32
     mutable Format: TextureFormat
 }
 
@@ -142,7 +144,8 @@ type private FboAttachment =
     | AttRenderbuffer of rbId: uint32
 
 type private FramebufferObj = {
-    mutable Color0: FboAttachment
+    ColorAttachments: FboAttachment[] // GL_COLOR_ATTACHMENT0..3 (MRT)
+    mutable DrawBuffers: uint32[]
     mutable Depth: FboAttachment
     mutable Stencil: FboAttachment
 }
@@ -515,6 +518,37 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             samplerCache.[key] <- s
             s
 
+    let resolveColorAttachment = function
+        | AttTexture tid ->
+            match textures.TryGetValue tid with
+            | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format, t.Width, t.Height)
+            | _ -> Option.None
+        | AttRenderbuffer rid ->
+            match renderbuffers.TryGetValue rid with
+            | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format, r.Width, r.Height)
+            | _ -> Option.None
+        | AttNone -> Option.None
+
+    let getAllColorAttachments (fboId: uint32) : (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32)[] =
+        if fboId = 0u then
+            [| (backColor, backColorView, RGBA8Unorm, uint32 backW, uint32 backH) |]
+        else
+            match framebuffers.TryGetValue fboId with
+            | false, _ -> [||]
+            | true, fb ->
+                let res = List<GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32>()
+                for db in fb.DrawBuffers do
+                    if db >= GL_COLOR_ATTACHMENT0 && db <= GL_COLOR_ATTACHMENT3 then
+                        let idx = int (db - GL_COLOR_ATTACHMENT0)
+                        match resolveColorAttachment fb.ColorAttachments.[idx] with
+                        | Some att -> res.Add att
+                        | Option.None -> ()
+                if res.Count = 0 then
+                    match resolveColorAttachment fb.ColorAttachments.[0] with
+                    | Some att -> res.Add att
+                    | Option.None -> ()
+                res.ToArray()
+
     let getTargetAttachments (fboId: uint32) : (GpuTexture * GpuTextureView * TextureFormat * uint32 * uint32) option * (GpuTexture * GpuTextureView * TextureFormat) option =
         if fboId = 0u then
             Some (backColor, backColorView, RGBA8Unorm, uint32 backW, uint32 backH),
@@ -523,16 +557,6 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             match framebuffers.TryGetValue fboId with
             | false, _ -> Option.None, Option.None
             | true, fb ->
-                let resolveColor = function
-                    | AttTexture tid ->
-                        match textures.TryGetValue tid with
-                        | true, t when t.Gpu.IsSome && t.View.IsSome -> Some (t.Gpu.Value, t.View.Value, t.Format, t.Width, t.Height)
-                        | _ -> Option.None
-                    | AttRenderbuffer rid ->
-                        match renderbuffers.TryGetValue rid with
-                        | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format, r.Width, r.Height)
-                        | _ -> Option.None
-                    | AttNone -> Option.None
                 let resolveDepth = function
                     | AttTexture tid ->
                         match textures.TryGetValue tid with
@@ -543,7 +567,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         | true, r when r.Gpu.IsSome && r.View.IsSome -> Some (r.Gpu.Value, r.View.Value, r.Format)
                         | _ -> Option.None
                     | AttNone -> Option.None
-                resolveColor fb.Color0, resolveDepth fb.Depth
+                resolveColorAttachment fb.ColorAttachments.[0], resolveDepth fb.Depth
 
     let flushFences () =
         for f in pendingFences do
@@ -552,8 +576,9 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
 
     let ensureClearExecuted () =
         if pendingClearColor || pendingClearDepth then
-            match getTargetAttachments boundDrawFbo with
-            | Some (_, cView, _, _, _), depthOpt ->
+            let colors = getAllColorAttachments boundDrawFbo
+            let _, depthOpt = getTargetAttachments boundDrawFbo
+            if colors.Length > 0 then
                 let enc = device.CreateCommandEncoder()
                 let da =
                     depthOpt |> Option.map (fun (_, dv, _) ->
@@ -566,18 +591,17 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                           StencilClearValue = clearStencilVal })
                 let pass = enc.BeginRenderPass {
                     Label = "gles3_clear"
-                    ColorAttachments = [| {
-                        View = cView
-                        LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
-                        StoreOp = StoreOp.Store
-                        ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA }
-                    } |]
+                    ColorAttachments =
+                        colors |> Array.map (fun (_, cView, _, _, _) ->
+                            { View = cView
+                              LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
+                              StoreOp = StoreOp.Store
+                              ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA } })
                     DepthStencilAttachment = da
                 }
                 pass.End()
                 let f = device.Submit [| enc.Finish() |]
                 pendingFences.Add f
-            | _ -> ()
             pendingClearColor <- false
             pendingClearDepth <- false
 
@@ -636,11 +660,21 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
 
     member _.GetParameterInt(name: uint32) =
         match name with
+        | n when n = GL_MAJOR_VERSION -> 3
+        | n when n = GL_MINOR_VERSION -> 0
         | n when n = GL_MAX_TEXTURE_SIZE -> 8192
         | n when n = GL_MAX_VERTEX_ATTRIBS -> 16
         | n when n = GL_MAX_TEXTURE_IMAGE_UNITS -> 16
         | n when n = GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS -> 32
+        | n when n = GL_MAX_UNIFORM_BLOCKS -> 12
+        | n when n = GL_MAX_VERTEX_UNIFORM_BLOCKS -> 12
+        | n when n = GL_MAX_FRAGMENT_UNIFORM_BLOCKS -> 12
         | n when n = GL_MAX_UNIFORM_BUFFER_BINDINGS -> 32
+        | n when n = GL_MAX_COLOR_ATTACHMENTS -> 4
+        | n when n = GL_MAX_DRAW_BUFFERS -> 4
+        | n when n = GL_MAX_SAMPLES -> 4
+        | n when n = GL_MAX_ARRAY_TEXTURE_LAYERS -> 256
+        | n when n = GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS -> 4
         | n when n = GL_CURRENT_PROGRAM -> int currentProgram
         | n when n = GL_ARRAY_BUFFER_BINDING -> int boundArrayBuffer
         | n when n = GL_ELEMENT_ARRAY_BUFFER_BINDING -> int (getVao ()).ElementBufferId
@@ -919,7 +953,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     member _.CreateTexture() =
         let id = allocId ()
         textures.[id] <- {
-            Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; Format = RGBA8Unorm
+            Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; ArrayLayers = 1u; Format = RGBA8Unorm
             MinFilter = FilterMode.Nearest; MagFilter = FilterMode.Nearest
             WrapS = AddressMode.Repeat; WrapT = AddressMode.Repeat; WrapR = AddressMode.Repeat
             MipLevels = 1u
@@ -1013,7 +1047,32 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 }
                 t.Gpu <- Some gpu
                 t.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }))
-                t.Width <- w; t.Height <- h; t.Format <- fmt; t.MipLevels <- uint32 levels
+                t.Width <- w; t.Height <- h; t.ArrayLayers <- 1u; t.Format <- fmt; t.MipLevels <- uint32 levels
+
+    member _.TexStorage3D(target: uint32, levels: int, internalFmt: uint32, width: int, height: int, depth: int) =
+        if levels <= 0 || width <= 0 || height <= 0 || depth <= 0 then
+            lastError <- GL_INVALID_VALUE
+        elif target <> GL_TEXTURE_2D_ARRAY && target <> GL_TEXTURE_3D then
+            lastError <- GL_INVALID_ENUM
+        else
+            let tid = texUnits.[activeTexUnit]
+            match textures.TryGetValue tid with
+            | false, _ -> lastError <- GL_INVALID_OPERATION
+            | true, t ->
+                let fmt = mapGlFormat internalFmt GL_RGBA GL_UNSIGNED_BYTE
+                let w, h, d = uint32 width, uint32 height, uint32 depth
+                let dim = if target = GL_TEXTURE_3D then TextureDimension.D3 else TextureDimension.D2
+                t.View |> Option.iter device.DestroyTextureView
+                t.Gpu |> Option.iter device.DestroyTexture
+                let gpu = device.CreateTexture {
+                    Width = w; Height = h; DepthOrArrayLayers = d; MipLevelCount = uint32 (max 1 levels)
+                    Dimension = dim; Format = fmt
+                    Usage = TextureUsage.TextureBinding ||| TextureUsage.RenderAttachment ||| TextureUsage.CopyDst ||| TextureUsage.CopySrc
+                    Label = sprintf "gl_tex3d_%d" tid
+                }
+                t.Gpu <- Some gpu
+                t.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = uint32 (max 1 levels); BaseArrayLayer = 0u; ArrayLayerCount = d }))
+                t.Width <- w; t.Height <- h; t.ArrayLayers <- d; t.Format <- fmt; t.MipLevels <- uint32 levels
 
     member _.GenerateMipmap(_target: uint32) = ()
 
@@ -1042,7 +1101,12 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
     // Framebuffers & Renderbuffers
     member _.CreateFramebuffer() =
         let id = allocId ()
-        framebuffers.[id] <- { Color0 = AttNone; Depth = AttNone; Stencil = AttNone }
+        framebuffers.[id] <- {
+            ColorAttachments = Array.create 4 AttNone
+            DrawBuffers = [| GL_COLOR_ATTACHMENT0 |]
+            Depth = AttNone
+            Stencil = AttNone
+        }
         id
     member _.DeleteFramebuffer(id: uint32) = framebuffers.Remove id |> ignore
     member _.BindFramebuffer(target: uint32, id: uint32) =
@@ -1051,17 +1115,24 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 ensureClearExecuted ()
             boundDrawFbo <- id
         if target = GL_FRAMEBUFFER || target = GL_READ_FRAMEBUFFER then boundReadFbo <- id
+    member _.DrawBuffers(bufs: uint32[]) =
+        match framebuffers.TryGetValue boundDrawFbo with
+        | true, fb when not (isNull bufs) && bufs.Length <= 4 ->
+            fb.DrawBuffers <- Array.copy bufs
+        | _ when boundDrawFbo = 0u -> ()
+        | _ -> lastError <- GL_INVALID_VALUE
     member _.FramebufferTexture2D(_target: uint32, attachment: uint32, _texTarget: uint32, texId: uint32, _level: int) =
         match framebuffers.TryGetValue boundDrawFbo with
         | false, _ -> lastError <- GL_INVALID_OPERATION
         | true, fb ->
             let att = if texId = 0u then AttNone else AttTexture texId
-            if attachment = GL_COLOR_ATTACHMENT0 then fb.Color0 <- att
+            if attachment >= GL_COLOR_ATTACHMENT0 && attachment <= GL_COLOR_ATTACHMENT3 then
+                fb.ColorAttachments.[int (attachment - GL_COLOR_ATTACHMENT0)] <- att
             elif attachment = GL_DEPTH_ATTACHMENT then fb.Depth <- att
             elif attachment = GL_DEPTH_STENCIL_ATTACHMENT then fb.Depth <- att; fb.Stencil <- att
     member _.CreateRenderbuffer() =
         let id = allocId ()
-        renderbuffers.[id] <- { Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; Format = RGBA8Unorm }
+        renderbuffers.[id] <- { Gpu = Option.None; View = Option.None; Width = 0u; Height = 0u; Samples = 1u; Format = RGBA8Unorm }
         id
     member _.DeleteRenderbuffer(id: uint32) =
         match renderbuffers.TryGetValue id with
@@ -1071,28 +1142,34 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
             r.Gpu |> Option.iter device.DestroyTexture
         | _ -> ()
     member _.BindRenderbuffer(_target: uint32, id: uint32) = boundRenderbuffer <- id
-    member _.RenderbufferStorage(_target: uint32, internalFmt: uint32, w: int, h: int) =
-        match renderbuffers.TryGetValue boundRenderbuffer with
-        | false, _ -> lastError <- GL_INVALID_OPERATION
-        | true, r ->
-            r.View |> Option.iter device.DestroyTextureView
-            r.Gpu |> Option.iter device.DestroyTexture
-            let fmt = mapGlFormat internalFmt GL_RGBA GL_UNSIGNED_BYTE
-            let gpu = device.CreateTexture {
-                Width = uint32 (max 1 w); Height = uint32 (max 1 h); DepthOrArrayLayers = 1u; MipLevelCount = 1u
-                Dimension = TextureDimension.D2; Format = fmt
-                Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
-                Label = sprintf "gl_rb_%d" boundRenderbuffer
-            }
-            r.Gpu <- Some gpu
-            r.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }))
-            r.Width <- uint32 (max 1 w); r.Height <- uint32 (max 1 h); r.Format <- fmt
+    member this.RenderbufferStorage(target: uint32, internalFmt: uint32, w: int, h: int) =
+        this.RenderbufferStorageMultisample(target, 1, internalFmt, w, h)
+    member _.RenderbufferStorageMultisample(_target: uint32, samples: int, internalFmt: uint32, w: int, h: int) =
+        if samples < 0 || samples > 4 then
+            lastError <- GL_INVALID_VALUE
+        else
+            match renderbuffers.TryGetValue boundRenderbuffer with
+            | false, _ -> lastError <- GL_INVALID_OPERATION
+            | true, r ->
+                r.View |> Option.iter device.DestroyTextureView
+                r.Gpu |> Option.iter device.DestroyTexture
+                let fmt = mapGlFormat internalFmt GL_RGBA GL_UNSIGNED_BYTE
+                let gpu = device.CreateTexture {
+                    Width = uint32 (max 1 w); Height = uint32 (max 1 h); DepthOrArrayLayers = 1u; MipLevelCount = 1u
+                    Dimension = TextureDimension.D2; Format = fmt
+                    Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+                    Label = sprintf "gl_rb_%d" boundRenderbuffer
+                }
+                r.Gpu <- Some gpu
+                r.View <- Some (device.CreateTextureView(gpu, { Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u; BaseArrayLayer = 0u; ArrayLayerCount = 1u }))
+                r.Width <- uint32 (max 1 w); r.Height <- uint32 (max 1 h); r.Samples <- uint32 (max 1 samples); r.Format <- fmt
     member _.FramebufferRenderbuffer(_target: uint32, attachment: uint32, _rbTarget: uint32, rbId: uint32) =
         match framebuffers.TryGetValue boundDrawFbo with
         | false, _ -> ()
         | true, fb ->
             let att = if rbId = 0u then AttNone else AttRenderbuffer rbId
-            if attachment = GL_COLOR_ATTACHMENT0 then fb.Color0 <- att
+            if attachment >= GL_COLOR_ATTACHMENT0 && attachment <= GL_COLOR_ATTACHMENT3 then
+                fb.ColorAttachments.[int (attachment - GL_COLOR_ATTACHMENT0)] <- att
             elif attachment = GL_DEPTH_ATTACHMENT then fb.Depth <- att
             elif attachment = GL_DEPTH_STENCIL_ATTACHMENT then fb.Depth <- att; fb.Stencil <- att
     member _.CheckFramebufferStatus(_target: uint32) = GL_FRAMEBUFFER_COMPLETE
@@ -1256,7 +1333,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 match vsPre with
                 | Error e -> p.Linked <- false; p.InfoLog <- "VS: " + e
                 | Ok vs0 ->
-                let varyingMap = vs0.Outputs |> List.mapi (fun i o -> o.Name, i) |> Map.ofList
+                let varyingMap = vs0.Outputs |> List.map (fun o -> o.Name, o.Location) |> Map.ofList
                 let vsOpts = {
                     Stage = Stage.Vertex
                     ExplicitAttribLocations = explicitAttribs
@@ -1547,9 +1624,12 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
         | false, _ -> ()
         | true, p when not p.Linked || p.VsModule.IsNone || p.FsModule.IsNone || p.BindGroupLayout.IsNone -> ()
         | true, p ->
-        match getTargetAttachments boundDrawFbo with
-        | Option.None, _ -> lastError <- GL_INVALID_FRAMEBUFFER_OPERATION
-        | Some (cTex, cView, cFmt, rtW, rtH), depthOpt ->
+        let colorTargets = getAllColorAttachments boundDrawFbo
+        let _, depthOpt = getTargetAttachments boundDrawFbo
+        if colorTargets.Length = 0 then
+            lastError <- GL_INVALID_FRAMEBUFFER_OPERATION
+        else
+            let (cTex, cView, cFmt, rtW, rtH) = colorTargets.[0]
             let vao = getVao ()
             let vsComp = p.VsCompiled.Value
             let fsComp = p.FsCompiled.Value
@@ -1657,9 +1737,10 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                 if not cullEnabled then CullMode.None
                 elif cullFace = GL_FRONT then CullMode.Front
                 else CullMode.Back
+            let fmtKey = colorTargets |> Array.map (fun (_, _, f, _, _) -> string f) |> String.concat ","
             let pipeKey =
-                sprintf "%s|%A|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d"
-                    (layoutKey.ToString()) cFmt hasDepth depthFmt topo ff cull
+                sprintf "%s|%s|%b|%A|%A|%A|%A|%b|%b|%d|%b|%d|%d|%d|%d|%d|%d|%d"
+                    (layoutKey.ToString()) fmtKey hasDepth depthFmt topo ff cull
                     depthTestEnabled depthWriteEnabled depthFunc blendEnabled
                     blendSrcRgb blendDstRgb blendSrcAlpha blendDstAlpha blendEqRgb blendEqAlpha (int colorMask)
 
@@ -1688,7 +1769,7 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                         VertexShader = p.VsModule.Value; VertexEntryPoint = "main"
                         FragmentShader = Some p.FsModule.Value; FragmentEntryPoint = "main"
                         VertexBuffers = vbLayouts.ToArray()
-                        Targets = [| { Format = cFmt; Blend = blend; WriteMask = colorMask } |]
+                        Targets = colorTargets |> Array.map (fun (_, _, tf, _, _) -> { Format = tf; Blend = blend; WriteMask = colorMask })
                         Primitive = { Topology = topo; FrontFace = ff; CullMode = cull }
                         DepthStencil = ds
                     } with
@@ -1757,12 +1838,12 @@ type Gles3Context(device: IGpuDevice, initialWidth: int, initialHeight: int) =
                       StencilClearValue = clearStencilVal })
             let pass = enc.BeginRenderPass {
                 Label = "gles3_draw"
-                ColorAttachments = [| {
-                    View = cView
-                    LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
-                    StoreOp = StoreOp.Store
-                    ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA }
-                } |]
+                ColorAttachments =
+                    colorTargets |> Array.map (fun (_, v, _, _, _) ->
+                        { View = v
+                          LoadOp = if pendingClearColor then LoadOp.Clear else LoadOp.Load
+                          StoreOp = StoreOp.Store
+                          ClearValue = { R = clearR; G = clearG; B = clearB; A = clearA } })
                 DepthStencilAttachment = da
             }
             pendingClearColor <- false

@@ -941,6 +941,7 @@ let private tests : Test list =
     @ [ for (n, f) in WgslTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in SpirVReaderTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in VirglTests.tests -> { Name = n; Run = f } ]
+    @ [ for (n, f) in Gles3VirglUnblockTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in HardwareDeviceTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in SemanticAuditRegressionTests.tests -> { Name = n; Run = f } ]
 
