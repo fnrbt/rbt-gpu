@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Gpu.Agx</RootNamespace>
+    <PackageId>Rbt.Gpu.Agx</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Pure-F# bare-metal Apple Silicon AGX (G13G M1 / G14G M2) GPU backend: variable-length ISA, 40-bit 16 KB UAT MMU, TBDR/VDM/CDM/RTKit encoder, Rbt.Compiler.Core shader compiler, and 32-lane SIMD emulator.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <WarnOn>3390;$(WarnOn)</WarnOn>
+    <RbtCompilerDir Condition="'$(RbtCompilerDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-compiler'))</RbtCompilerDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="AgxIsa.fs" />
+    <Compile Include="AgxUat.fs" />
+    <Compile Include="AgxCmd.fs" />
+    <Compile Include="AgxCompiler.fs" />
+    <Compile Include="AgxEmu.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
+    <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+  </ItemGroup>
+</Project>
