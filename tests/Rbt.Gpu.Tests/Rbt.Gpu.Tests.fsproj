@@ -20,6 +20,7 @@
     <Compile Include="HardwareDeviceTests.fs" />
     <Compile Include="SemanticAuditRegressionTests.fs" />
     <Compile Include="AgxTests.fs" />
+    <Compile Include="ComputeMlTests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
@@ -33,5 +34,6 @@
     <ProjectReference Include="../../src/Vulkan/Rbt.Gpu.Vulkan.fsproj" />
     <ProjectReference Include="../../src/Metal/Rbt.Gpu.Metal.fsproj" />
     <ProjectReference Include="../../src/Agx/Rbt.Gpu.Agx.fsproj" />
+    <ProjectReference Include="../../src/Compute/Rbt.Gpu.Compute.fsproj" />
   </ItemGroup>
 </Project>
