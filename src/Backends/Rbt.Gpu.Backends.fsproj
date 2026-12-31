@@ -25,6 +25,8 @@
     <Compile Include="SpirV.fs" />
     <Compile Include="VenusProtocol.fs" />
     <Compile Include="VenusDevice.fs" />
+    <Compile Include="AirWriter.fs" />
+    <Compile Include="PvgDevice.fs" />
     <Compile Include="Mobile.fs" />
     <Compile Include="Virgl.fs" />
     <Compile Include="VirglDevice.fs" />

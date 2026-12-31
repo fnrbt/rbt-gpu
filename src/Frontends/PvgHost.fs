@@ -84,6 +84,34 @@ let PVG_EXT_PIPELINE_MAGIC = 0x50504C31u // "PPL1"
 let PVG_EXT_COMPUTE_MAGIC  = 0x434D5031u // "CMP1"
 [<Literal>]
 let PVG_EXT_RENDER_MAGIC   = 0x524E4431u // "RND1"
+[<Literal>]
+let PVG_EXT_INDEX_MAGIC    = 0x49445831u // "IDX1"
+
+// Real QEMU `apple-gfx-mmio` (vmapple) & `apple-gfx-pci` (`PGDeviceSpec.h`) hardware constants
+[<Literal>]
+let VMAPPLE_APV_GFX_BASE   = 0x30200000UL
+[<Literal>]
+let VMAPPLE_APV_GFX_SIZE   = 0x00010000UL
+[<Literal>]
+let VMAPPLE_APV_GFX_SPI    = 0x11u
+[<Literal>]
+let VMAPPLE_APV_IOSFC_BASE = 0x30210000UL
+[<Literal>]
+let VMAPPLE_APV_IOSFC_SIZE = 0x00010000UL
+[<Literal>]
+let VMAPPLE_APV_IOSFC_SPI  = 0x10u
+[<Literal>]
+let PG_PCI_VENDOR_ID       = 0x106Bus
+[<Literal>]
+let PG_PCI_DEVICE_ID       = 0xEEEEus
+[<Literal>]
+let PG_PCI_BAR_MMIO        = 0u
+[<Literal>]
+let PG_PCI_BAR_MMIO_SIZE   = 0x00004000UL
+[<Literal>]
+let PG_PCI_MMIO_REG_OFFSET = 0x00001000u
+[<Literal>]
+let PG_PCI_MAX_MSI_VECTORS = 1u
 
 // Completion Status Codes (matching os/pvg_mmio.fs)
 [<Literal>]
@@ -1213,7 +1241,7 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
     let ensureSurfaceGpuBuffer (dev: IGpuDevice) (entry: PvgIoSurfaceEntry) (neededUsage: BufferUsage) : GpuBuffer =
         let fullUsage =
             neededUsage ||| BufferUsage.CopyDst ||| BufferUsage.CopySrc
-            ||| BufferUsage.Storage ||| BufferUsage.Uniform ||| BufferUsage.Vertex
+            ||| BufferUsage.Storage ||| BufferUsage.Uniform ||| BufferUsage.Vertex ||| BufferUsage.Index
         let buf =
             match entry.GpuBuffer with
             | Some b when (entry.GpuBufferUsage &&& neededUsage) = neededUsage -> b
@@ -1499,6 +1527,10 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
             let mutable clearB = 0.0f
             let mutable clearA = 1.0f
             let mutable bindings : PvgResourceBinding[] = [||]
+            let mutable indexSurfId = 0u
+            let mutable indexFmt = IndexFormat.Uint32
+            let mutable indexByteOff = 0UL
+            let mutable firstIndex = 0u
             if payload.Length >= 40 && readU32LE payload 12 = PVG_EXT_RENDER_MAGIC then
                 vertexSurfId <- readU32LE payload 16
                 clearR <- readF32LE payload 20
@@ -1507,6 +1539,12 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
                 clearA <- readF32LE payload 32
                 let bCnt = int (readU32LE payload 36)
                 bindings <- parseBindingsAt payload 40 bCnt
+                let idxOff = 40 + bCnt * 12
+                if payload.Length >= idxOff + 20 && readU32LE payload idxOff = PVG_EXT_INDEX_MAGIC then
+                    indexSurfId <- readU32LE payload (idxOff + 4)
+                    indexFmt <- if readU32LE payload (idxOff + 8) = 0u then IndexFormat.Uint16 else IndexFormat.Uint32
+                    indexByteOff <- uint64 (readU32LE payload (idxOff + 12))
+                    firstIndex <- readU32LE payload (idxOff + 16)
 
             match liveDevice with
             | Some dev ->
@@ -1525,7 +1563,16 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
                                 Option.None, false
                             | true, vSurf ->
                                 Some (ensureSurfaceGpuBuffer dev vSurf BufferUsage.Vertex), true
-                    if not vbOk then COMP_ERR_INVALID_HANDLE
+                    let ibOpt, ibOk =
+                        if indexSurfId = 0u then Option.None, true
+                        else
+                            match surfaces.TryGetValue indexSurfId with
+                            | false, _ ->
+                                fail "SubmitRenderPass: index IOSurface not found"
+                                Option.None, false
+                            | true, iSurf ->
+                                Some (ensureSurfaceGpuBuffer dev iSurf BufferUsage.Index), true
+                    if not vbOk || not ibOk then COMP_ERR_INVALID_HANDLE
                     else
                         let bgOpt, bgOk =
                             match pipe.RenderBgl with
@@ -1572,7 +1619,12 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
                             match vbOpt with Some vb -> pass.SetVertexBuffer(0u, vb, 0UL) | Option.None -> ()
                             pass.SetViewport(0.0f, 0.0f, float32 w, float32 h, 0.0f, 1.0f)
                             pass.SetScissorRect(0u, 0u, w, h)
-                            pass.Draw(vertexCount, max 1u instanceCount, 0u, 0u)
+                            match ibOpt with
+                            | Some ib ->
+                                pass.SetIndexBuffer(ib, indexFmt, indexByteOff)
+                                pass.DrawIndexed(vertexCount, max 1u instanceCount, firstIndex, 0, 0u)
+                            | Option.None ->
+                                pass.Draw(vertexCount, max 1u instanceCount, 0u, 0u)
                             pass.End()
                             enc.CopyTextureToBuffer(tex, 0u, 0u, w, h, readbackBuf, 0UL, stride)
                             let fence = dev.Submit [| enc.Finish() |]

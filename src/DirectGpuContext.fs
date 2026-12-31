@@ -1013,18 +1013,26 @@ let verifySpirvAndAllFrontends () : int64 =
                     vh.Close()
                     res
                 | Error _ -> 0
-            // Exercise Phase 4 PvgHost (PVGT v1 trace codec + IOSurface + TaskMem + Fence freestanding!)
-            let pvgTb = Gpu.PvgHost.PvgTraceBuilder()
-            pvgTb.DeviceReset()
-            pvgTb.CreateIoSurface
-                { SurfaceId = 1u; Width = 16u; Height = 16u; BytesPerRow = 64u
-                  Format = Gpu.PvgHost.Rgba8Unorm; BackingIpa = 0x80000000UL; BackingBytes = 1024UL }
-            pvgTb.SignalFence(42UL)
-            let pvgBlob = pvgTb.ToBytes()
+            // Exercise Phase 4+5 PVG Backend (`AirWriter` -> `PvgDevice` -> `PVGT` v1) -> Frontend (`PvgHost` -> `AgxIsa`) freestanding!
+            let pvgTr = Rbt.Gpu.Pvg.PvgTraceTransport("rbt-direct-pvg")
+            let pvgDev = new Rbt.Gpu.Pvg.PvgDevice(pvgTr)
+            let pvgIface = pvgDev :> IGpuDevice
+            let pvgBuf = pvgIface.CreateBuffer { Size = 256UL; Usage = BufferUsage.Storage ||| BufferUsage.CopyDst; Label = "pvg_b" }
+            let pvgSmOk =
+                match pvgIface.CreateShaderModule { Source = IrKernel ck; Label = "pvg_cs" } with
+                | Ok sm ->
+                    let enc = pvgIface.CreateCommandEncoder()
+                    let f = pvgIface.Submit [| enc.Finish() |]
+                    let _ = pvgIface.WaitFence(f, 1000UL)
+                    pvgIface.DestroyShaderModule sm
+                    1
+                | Error _ -> 0
+            pvgIface.DestroyBuffer pvgBuf
+            let pvgBlob = pvgDev.ExportTraceBytes()
             let pvgHost = new Gpu.PvgHost.PvgHost(Gpu.PvgHost.AgxTarget Gpu.Agx.AgxIsa.G13G)
             let pvgOk =
                 match pvgHost.ReplayTrace pvgBlob with
-                | Gpu.PvgHost.TraceOk rep when rep.FrontendFailures = 0 && pvgHost.Stats.LastCompletedFence = 42UL -> rep.TotalEvents
+                | Gpu.PvgHost.TraceOk rep when rep.FrontendFailures = 0 && pvgSmOk = 1 && pvgHost.Stats.AgxShadersCompiled >= 1 -> rep.TotalEvents
                 | _ -> 0
             simtScore + vnOk + pvgOk
         // Exercise Mobile backend (validates IR + SPIR-V emit path on freestanding RBT-OS)
