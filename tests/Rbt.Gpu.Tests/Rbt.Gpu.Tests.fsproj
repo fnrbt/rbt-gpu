@@ -24,6 +24,7 @@
     <Compile Include="BitcodeDxilAirTests.fs" />
     <Compile Include="PerfReorgTests.fs" />
     <Compile Include="VenusHostTests.fs" />
+    <Compile Include="PvgHostTests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

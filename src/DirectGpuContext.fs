@@ -1013,7 +1013,20 @@ let verifySpirvAndAllFrontends () : int64 =
                     vh.Close()
                     res
                 | Error _ -> 0
-            simtScore + vnOk
+            // Exercise Phase 4 PvgHost (PVGT v1 trace codec + IOSurface + TaskMem + Fence freestanding!)
+            let pvgTb = Gpu.PvgHost.PvgTraceBuilder()
+            pvgTb.DeviceReset()
+            pvgTb.CreateIoSurface
+                { SurfaceId = 1u; Width = 16u; Height = 16u; BytesPerRow = 64u
+                  Format = Gpu.PvgHost.Rgba8Unorm; BackingIpa = 0x80000000UL; BackingBytes = 1024UL }
+            pvgTb.SignalFence(42UL)
+            let pvgBlob = pvgTb.ToBytes()
+            let pvgHost = new Gpu.PvgHost.PvgHost(Gpu.PvgHost.AgxTarget Gpu.Agx.AgxIsa.G13G)
+            let pvgOk =
+                match pvgHost.ReplayTrace pvgBlob with
+                | Gpu.PvgHost.TraceOk rep when rep.FrontendFailures = 0 && pvgHost.Stats.LastCompletedFence = 42UL -> rep.TotalEvents
+                | _ -> 0
+            simtScore + vnOk + pvgOk
         // Exercise Mobile backend (validates IR + SPIR-V emit path on freestanding RBT-OS)
         let mobileChecked =
             match Gpu.Mobile.compile (Gpu.Mobile.Mali 0x7212u) ck with

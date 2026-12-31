@@ -1557,3 +1557,28 @@ let decode (bytes: byte[]) : Result<Kernel, string> =
 
 let decodeByName (bytes: byte[]) (entryName: string) : Result<Kernel, string> =
     decodeWithLocalSize bytes (Some entryName) (64, 1, 1)
+
+/// Parse an Apple AIR `.metallib` (`MTLB` or universal fat Metal library) into `Gpu.Ir.Kernel`s.
+let parseMetallibWithLocalSize (bytes: byte[]) (localSize: int * int * int) : Result<Kernel list, string> =
+    if bytes.Length < 4 then Error "AIR metallib input too short"
+    elif asciiTag bytes 0 = "MTLB" || readU32BE bytes 0 = 0xCBFEBABEu then
+        decodeAllWithLocalSize bytes localSize
+    else
+        Error "Expected Apple MTLB or universal fat metallib header"
+
+/// Parse an Apple AIR `.metallib` (`MTLB` or universal fat Metal library) with default `(64, 1, 1)` local size.
+let parseMetallib (bytes: byte[]) : Result<Kernel list, string> =
+    parseMetallibWithLocalSize bytes (64, 1, 1)
+
+/// Parse raw Apple AIR LLVM bitcode (`BC\xC0\xDE` or Darwin bitcode wrapper `0x0B17C0DE`) into `Gpu.Ir.Kernel`s.
+let parseBitcodeWithLocalSize (bytes: byte[]) (localSize: int * int * int) : Result<Kernel list, string> =
+    if bytes.Length < 4 then Error "AIR bitcode input too short"
+    elif (bytes.[0] = 0x42uy && bytes.[1] = 0x43uy && bytes.[2] = 0xC0uy && bytes.[3] = 0xDEuy)
+         || readU32LE bytes 0 = 0x0B17C0DEu then
+        decodeAllWithLocalSize bytes localSize
+    else
+        Error "Expected LLVM bitcode (BC\\xC0\\xDE) or Darwin wrapper (0x0B17C0DE) header"
+
+/// Parse raw Apple AIR LLVM bitcode (`BC\xC0\xDE` or `0x0B17C0DE`) with default `(64, 1, 1)` local size.
+let parseBitcode (bytes: byte[]) : Result<Kernel list, string> =
+    parseBitcodeWithLocalSize bytes (64, 1, 1)

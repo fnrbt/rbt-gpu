@@ -27,10 +27,12 @@
     <Compile Include="VirglState.fs" />
     <Compile Include="Virgl.fs" />
     <Compile Include="VenusHost.fs" />
+    <Compile Include="PvgHost.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
     <ProjectReference Include="../Backends/Rbt.Gpu.Backends.fsproj" />
+    <ProjectReference Include="../Agx/Rbt.Gpu.Agx.fsproj" />
   </ItemGroup>
 </Project>
