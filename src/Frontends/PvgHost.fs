@@ -113,6 +113,80 @@ let PG_PCI_MMIO_REG_OFFSET = 0x00001000u
 [<Literal>]
 let PG_PCI_MAX_MSI_VECTORS = 1u
 
+// Verified live macOS 27.2.1 `ParavirtualizedGraphics.framework` (`_PGDevice`) MMIO offsets (32-bit LE)
+[<Literal>]
+let PG_REG_ENABLE_FIFO              = 0x1000u
+[<Literal>]
+let PG_REG_FIFO_LENGTH              = 0x1004u
+[<Literal>]
+let PG_REG_FIFO_WRITTEN             = 0x1008u
+[<Literal>]
+let PG_REG_FIFO_START               = 0x1010u
+[<Literal>]
+let PG_REG_ROOT_PAGE                = 0x101Cu
+[<Literal>]
+let PG_REG_WAKE_FIFO                = 0x1020u
+[<Literal>]
+let PG_REG_RESUME_FIFO              = 0x1024u
+[<Literal>]
+let PG_REG_RESUME_CHILD_FIFO        = 0x1028u
+[<Literal>]
+let PG_REG_READ_INT_FAULT           = 0x102Cu
+[<Literal>]
+let PG_REG_FIFO_BASE_PAGE           = 0x1030u
+[<Literal>]
+let PG_REG_BINARY_VERSION           = 0x1034u
+[<Literal>]
+let PG_REG_FIFO_FAULT_OFFSET        = 0x103Cu
+[<Literal>]
+let PG_BINARY_VERSION_ACK_BIT       = 0x80000000u
+[<Literal>]
+let PG_BINARY_VERSION_MIN           = 1u
+[<Literal>]
+let PG_BINARY_VERSION_MAX           = 6u
+[<Literal>]
+let PG_REG_EFI_DISPLAY              = 0x1200u
+[<Literal>]
+let PG_REG_EFI_MODE_COUNT           = 0x1204u
+[<Literal>]
+let PG_REG_EFI_MODE_SELECT          = 0x1208u
+[<Literal>]
+let PG_REG_EFI_MODE_VALUE           = 0x120Cu
+[<Literal>]
+let PG_REG_EFI_FB_START             = 0x1210u
+[<Literal>]
+let PG_REG_EFI_FB_LENGTH            = 0x1214u
+[<Literal>]
+let PG_REG_EFI_FB_DEPTH             = 0x1218u
+[<Literal>]
+let PG_REG_EFI_FB_MODE              = 0x121Cu
+[<Literal>]
+let PG_REG_RING_DISPLAY_DOORBELL    = 0x1220u
+[<Literal>]
+let PG_REG_EFI_STRIDE_ALIGN         = 0x1224u
+[<Literal>]
+let PG_REG_EFI_FB_STRIDE            = 0x1228u
+[<Literal>]
+let PG_REG_GUEST_DISPLAY_PORT_COUNT = 0x122Cu
+[<Literal>]
+let PG_REG_GUEST_DISPLAY_PORT_CONN  = 0x1234u
+
+// Verified live macOS 27.2.1 `PGIOSurfaceHostDevice` MMIO offsets (64-bit LE, unmapped = ~0ULL)
+[<Literal>]
+let PGIOSFC_REG_RING_BASE           = 0x1000u
+[<Literal>]
+let PGIOSFC_REG_RING_SIZE           = 0x1008u
+[<Literal>]
+let PGIOSFC_REG_DESC_BASE           = 0x1010u
+[<Literal>]
+let PGIOSFC_REG_RING_HEAD           = 0x1018u
+[<Literal>]
+let PGIOSFC_REG_RING_TAIL           = 0x1020u
+[<Literal>]
+let PGIOSFC_REG_STATUS_VER          = 0x1028u
+[<Literal>]
+let PGIOSFC_REG_WAKE_DOORBELL       = 0x1030u
+
 // Completion Status Codes (matching os/pvg_mmio.fs)
 [<Literal>]
 let COMP_OK = 0u
@@ -184,6 +258,10 @@ let PVG_BIND_UNIFORM = 0u
 let PVG_BIND_STORAGE_RO = 1u
 [<Literal>]
 let PVG_BIND_STORAGE_RW = 2u
+[<Literal>]
+let PVG_BIND_SAMPLED_TEXTURE = 3u
+[<Literal>]
+let PVG_BIND_SAMPLER = 4u
 
 // Pipeline kinds inside extended OP_CREATE_PIPELINE payload
 [<Literal>]
@@ -1005,11 +1083,31 @@ let private buildBglEntriesForKernel (k: Kernel) (vis: ShaderStage) : BindGroupL
         let buf = List.head bCur
         addBinding (uint32 buf.Binding) (BindingType.StorageBuffer false)
         bCur <- List.tail bCur
+    // Detect separate texture+sampler bindings vs combined image-sampler bindings (matching SpirV.fs)
+    let sepTex = HashSet<int>()
+    let sepSmp = HashSet<int>()
+    let rec scanTex (blk: Block) =
+        let mutable cur = blk.Instrs
+        while not (List.isEmpty cur) do
+            match List.head cur with
+            | Instr.SampleTextureWithSampler(_, _, tb, sb, _)
+            | Instr.SampleTextureLodWithSampler(_, _, tb, sb, _, _)
+            | Instr.SampleCubeWithSampler(_, _, tb, sb, _) ->
+                sepTex.Add tb |> ignore
+                sepSmp.Add sb |> ignore
+            | Instr.If(_, t, e) -> scanTex t; scanTex e
+            | Instr.Loop body -> scanTex body
+            | _ -> ()
+            cur <- List.tail cur
+    scanTex k.Body
     let mutable tCur = k.Textures
     while not (List.isEmpty tCur) do
         let tex = List.head tCur
-        addBinding (uint32 tex.Binding) BindingType.SampledTexture
+        let bt = if sepTex.Contains tex.Binding then BindingType.SampledTexture else BindingType.CombinedImageSampler
+        addBinding (uint32 tex.Binding) bt
         tCur <- List.tail tCur
+    for sb in sepSmp do
+        addBinding (uint32 sb) BindingType.Sampler
     let out = Array.zeroCreate<BindGroupLayoutEntry> order.Count
     for i = 0 to order.Count - 1 do
         let b = order.[i]
@@ -1065,8 +1163,27 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
     let contexts = Dictionary<uint32, uint32>()
     let libraries = Dictionary<uint32, PvgShaderLibrary>()
     let pipelines = Dictionary<uint32, PvgPipelineEntry>()
+    let mutable defaultSampler : GpuSampler option = Option.None
     let mutable nextRegionId = 1UL
     let mutable lastError : string option = Option.None
+
+    let ensureDefaultSampler (dev: IGpuDevice) : GpuSampler =
+        match defaultSampler with
+        | Some s -> s
+        | Option.None ->
+            let s =
+                dev.CreateSampler {
+                    AddressModeU = AddressMode.Repeat
+                    AddressModeV = AddressMode.Repeat
+                    AddressModeW = AddressMode.Repeat
+                    MagFilter = FilterMode.Nearest
+                    MinFilter = FilterMode.Nearest
+                    MipmapFilter = FilterMode.Nearest
+                    MaxAnisotropy = 1.0f
+                    Compare = Option.None
+                }
+            defaultSampler <- Some s
+            s
 
     let stats : PvgHostStats =
         { DeviceResets = 0
@@ -1145,6 +1262,9 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
         libraries.Clear()
         for kv in surfaces do releaseSurfaceGpu kv.Value
         surfaces.Clear()
+        match liveDevice, defaultSampler with
+        | Some dev, Some smp -> dev.DestroySampler smp; defaultSampler <- Option.None
+        | _ -> ()
         taskMems.Clear()
         contexts.Clear()
         stats.ActiveSurfaces <- 0
@@ -1264,27 +1384,33 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
         buf
 
     let ensureSurfaceGpuTexture (dev: IGpuDevice) (entry: PvgIoSurfaceEntry) : GpuTexture * GpuTextureView =
-        match entry.GpuTexture, entry.GpuTextureView with
-        | Some t, Some v -> t, v
-        | _ ->
-            let w = max 1u entry.Info.Width
-            let h = max 1u entry.Info.Height
-            let fmt = pixelFormatToGpu entry.Info.Format
-            let t =
-                dev.CreateTexture {
-                    Width = w; Height = h; DepthOrArrayLayers = 1u; MipLevelCount = 1u
-                    Dimension = TextureDimension.D2; Format = fmt
-                    Usage = TextureUsage.RenderAttachment ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
-                    Label = "pvg_iosurface_tex"
-                }
-            let v =
-                dev.CreateTextureView(t, {
-                    Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u
-                    BaseArrayLayer = 0u; ArrayLayerCount = 1u
-                })
-            entry.GpuTexture <- Some t
-            entry.GpuTextureView <- Some v
-            t, v
+        let w = max 1u entry.Info.Width
+        let h = max 1u entry.Info.Height
+        let t, v =
+            match entry.GpuTexture, entry.GpuTextureView with
+            | Some t, Some v -> t, v
+            | _ ->
+                let fmt = pixelFormatToGpu entry.Info.Format
+                let t =
+                    dev.CreateTexture {
+                        Width = w; Height = h; DepthOrArrayLayers = 1u; MipLevelCount = 1u
+                        Dimension = TextureDimension.D2; Format = fmt
+                        Usage = TextureUsage.RenderAttachment ||| TextureUsage.TextureBinding ||| TextureUsage.CopySrc ||| TextureUsage.CopyDst
+                        Label = "pvg_iosurface_tex"
+                    }
+                let v =
+                    dev.CreateTextureView(t, {
+                        Format = Option.None; BaseMipLevel = 0u; MipLevelCount = 1u
+                        BaseArrayLayer = 0u; ArrayLayerCount = 1u
+                    })
+                entry.GpuTexture <- Some t
+                entry.GpuTextureView <- Some v
+                t, v
+        if entry.DirtyHostToGpu && entry.MemCap.Bytes.Length > 0 then
+            let rowBytes = max (w * bytesPerPixel entry.Info.Format) entry.Info.BytesPerRow
+            dev.WriteTexture(t, entry.MemCap.Bytes, rowBytes, w, h)
+            entry.DirtyHostToGpu <- false
+        t, v
 
     let findKernelByStage (lib: PvgShaderLibrary) (wantStage: int) : PvgCompiledKernel option =
         // wantStage: 0=Vertex, 1=Fragment, 2=Compute
@@ -1574,23 +1700,59 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
                                 Some (ensureSurfaceGpuBuffer dev iSurf BufferUsage.Index), true
                     if not vbOk || not ibOk then COMP_ERR_INVALID_HANDLE
                     else
+                        let sampledTexs = ResizeArray<GpuTexture>()
                         let bgOpt, bgOk =
                             match pipe.RenderBgl with
                             | Some bgl when bindings.Length > 0 ->
+                                let vEntries =
+                                    match pipe.VertexKernel with
+                                    | Some vk -> buildBglEntriesForKernel vk.SimtResult.Kernel ShaderStage.Vertex
+                                    | Option.None -> [||]
+                                let fEntries =
+                                    match pipe.FragmentKernel with
+                                    | Some fk -> buildBglEntriesForKernel fk.SimtResult.Kernel ShaderStage.Fragment
+                                    | Option.None -> [||]
+                                let bglEntries = combineBglEntries vEntries fEntries
+                                let expectedType (slot: uint32) =
+                                    let mutable found : BindingType option = Option.None
+                                    for e in bglEntries do if e.Binding = slot then found <- Some e.Type
+                                    found
                                 let bgEntries = ResizeArray<BindGroupEntry>()
+                                let boundSlots = HashSet<uint32>()
                                 let mutable ok = true
                                 let mutable i = 0
                                 while ok && i < bindings.Length do
                                     let b = bindings.[i]
-                                    match surfaces.TryGetValue b.SurfaceId with
-                                    | false, _ ->
-                                        fail "SubmitRenderPass: bound IOSurface not found"
-                                        ok <- false
-                                    | true, s ->
-                                        let u = if b.AccessKind = PVG_BIND_UNIFORM then BufferUsage.Uniform else BufferUsage.Storage
-                                        let gb = ensureSurfaceGpuBuffer dev s u
-                                        bgEntries.Add { Binding = b.Binding; Resource = BufferBinding (gb, 0UL, uint64 (max 16 s.MemCap.Bytes.Length)) }
+                                    if b.AccessKind = PVG_BIND_SAMPLER then
+                                        let smp = ensureDefaultSampler dev
+                                        bgEntries.Add { Binding = b.Binding; Resource = SamplerBinding smp }
+                                        boundSlots.Add b.Binding |> ignore
+                                    else
+                                        match surfaces.TryGetValue b.SurfaceId with
+                                        | false, _ ->
+                                            fail "SubmitRenderPass: bound IOSurface not found"
+                                            ok <- false
+                                        | true, s ->
+                                            if b.AccessKind = PVG_BIND_SAMPLED_TEXTURE then
+                                                let st, sv = ensureSurfaceGpuTexture dev s
+                                                sampledTexs.Add st
+                                                match expectedType b.Binding with
+                                                | Some BindingType.SampledTexture ->
+                                                    bgEntries.Add { Binding = b.Binding; Resource = TextureViewBinding sv }
+                                                | _ ->
+                                                    let smp = ensureDefaultSampler dev
+                                                    bgEntries.Add { Binding = b.Binding; Resource = CombinedImageSamplerBinding (sv, smp) }
+                                            else
+                                                let u = if b.AccessKind = PVG_BIND_UNIFORM then BufferUsage.Uniform else BufferUsage.Storage
+                                                let gb = ensureSurfaceGpuBuffer dev s u
+                                                bgEntries.Add { Binding = b.Binding; Resource = BufferBinding (gb, 0UL, uint64 (max 16 s.MemCap.Bytes.Length)) }
+                                            boundSlots.Add b.Binding |> ignore
                                     i <- i + 1
+                                for e in bglEntries do
+                                    if e.Type = BindingType.Sampler && not (boundSlots.Contains e.Binding) then
+                                        let smp = ensureDefaultSampler dev
+                                        bgEntries.Add { Binding = e.Binding; Resource = SamplerBinding smp }
+                                        boundSlots.Add e.Binding |> ignore
                                 if ok then Some (dev.CreateBindGroup { Layout = bgl; Entries = bgEntries.ToArray(); Label = "pvg_gfx_bg" }), true
                                 else Option.None, false
                             | _ -> Option.None, true
@@ -1604,6 +1766,8 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
                             let readbackBuf =
                                 dev.CreateBuffer { Size = max 16UL rbSize; Usage = BufferUsage.CopyDst ||| BufferUsage.CopySrc; Label = "pvg_rt_readback" }
                             let enc = dev.CreateCommandEncoder()
+                            for st in sampledTexs do
+                                enc.PrepareSampledTexture st
                             let pass =
                                 enc.BeginRenderPass {
                                     ColorAttachments =

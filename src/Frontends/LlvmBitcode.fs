@@ -1142,7 +1142,8 @@ let private parseFunctionBlock
                 if ops.Length >= 4 then
                     let rawTy = getTy (int ops.[0])
                     let alignFlags = ops.[3]
-                    let explicitType = (alignFlags &&& (1UL <<< 5)) <> 0UL
+                    // LLVM Bitcode uses bit 6 (64) for explicitType (bit 5 is inalloca); accept either for compat
+                    let explicitType = (alignFlags &&& ((1UL <<< 5) ||| (1UL <<< 6))) <> 0UL
                     let elemTy = if explicitType then rawTy else unwrapPtrPointee rawTy
                     let resTy = TyPtr(Some elemTy, 0)
                     let align = int (alignFlags &&& 0x1FUL)

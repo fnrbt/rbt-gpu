@@ -203,7 +203,7 @@ type private AirParamKind =
     | APSubgroupLocalId
     | APSubgroupSize
     | APSubgroupId
-    | APBuffer of binding: int * addrSpace: int * name: string
+    | APBuffer of binding: int * addrSpace: int * name: string * argTypeName: string
     | APTexture of binding: int * name: string
     | APSampler of binding: int * name: string
     | APUnknown
@@ -331,6 +331,7 @@ let private parseAirEntries (m: LlvmModule) (stageHint: AirStageKind option) : A
                                         let mutable locIdx = -1
                                         let mutable addrSpace = 1
                                         let mutable argName = ""
+                                        let mutable argTypeName = ""
                                         let mutable k = 1
                                         while k < fields.Length do
                                             match mdGetString m fields.[k] with
@@ -345,6 +346,10 @@ let private parseAirEntries (m: LlvmModule) (stageHint: AirStageKind option) : A
                                             | Some "air.arg_name" when k + 1 < fields.Length ->
                                                 match mdGetString m fields.[k + 1] with
                                                 | Some s -> argName <- s; k <- k + 1
+                                                | None -> ()
+                                            | Some "air.arg_type_name" when k + 1 < fields.Length ->
+                                                match mdGetString m fields.[k + 1] with
+                                                | Some s -> argTypeName <- s; k <- k + 1
                                                 | None -> ()
                                             | Some s when kindStr.Length = 0 && s.StartsWith("air.") ->
                                                 kindStr <- s
@@ -374,7 +379,7 @@ let private parseAirEntries (m: LlvmModule) (stageHint: AirStageKind option) : A
                                                 | "air.simdgroup_index_in_threadgroup" -> APSubgroupId
                                                 | "air.buffer" ->
                                                     let b = if locIdx >= 0 then locIdx else 0
-                                                    APBuffer(b, addrSpace, if argName.Length > 0 then argName else sprintf "buf%d" b)
+                                                    APBuffer(b, addrSpace, (if argName.Length > 0 then argName else sprintf "buf%d" b), argTypeName)
                                                 | "air.texture" ->
                                                     let t = if locIdx >= 0 then locIdx else 0
                                                     APTexture(t, if argName.Length > 0 then argName else sprintf "tex%d" t)
@@ -643,7 +648,7 @@ let private lowerAirEntry (m: LlvmModule) (entry: AirEntryMeta) (localSize: int 
         | APSubgroupId ->
             let id = emitTo prologue (fun v -> Instr.LoadBuiltin(v, Scalar U32, Builtin.SubgroupId))
             valMap.[vid] <- IrScalar(id, Scalar U32)
-        | APBuffer(idx, addrSpace, name) ->
+        | APBuffer(idx, addrSpace, name, argTypeName) ->
             let b = bufferBinding idx
             if addrSpace = 2 then
                 ensureUniform b (Vec(F32, 4)) name
@@ -653,6 +658,21 @@ let private lowerAirEntry (m: LlvmModule) (entry: AirEntryMeta) (localSize: int 
             else
                 let elemTy =
                     match pty with
+                    | TyPtr(Some (TyInt 8), _) | TyPtr(None, _) ->
+                        match argTypeName with
+                        | "float" -> Scalar F32
+                        | "float2" -> Vec(F32, 2)
+                        | "float3" -> Vec(F32, 3)
+                        | "float4" -> Vec(F32, 4)
+                        | "int" -> Scalar I32
+                        | "int2" -> Vec(I32, 2)
+                        | "int3" -> Vec(I32, 3)
+                        | "int4" -> Vec(I32, 4)
+                        | "uint" -> Scalar U32
+                        | "uint2" -> Vec(U32, 2)
+                        | "uint3" -> Vec(U32, 3)
+                        | "uint4" -> Vec(U32, 4)
+                        | _ -> Scalar F32
                     | TyPtr(Some et, _) -> llvmTyToIrTy et
                     | _ -> Scalar F32
                 ensureBuffer b elemTy name
@@ -1264,29 +1284,33 @@ let private lowerAirEntry (m: LlvmModule) (entry: AirEntryMeta) (localSize: int 
                     let v = emitTo dst (fun id -> Instr.Un(id, at, UnOp.Neg, av))
                     storeResult dst ins.ResultValId (IrScalar(v, at))
                 | ICast(op, src, dstTy) ->
-                    let sv, st = evalScalar dst src
-                    let dt = llvmTyToIrTy dstTy
-                    let res =
-                        match op with
-                        | CastTrunc | CastZExt | CastSExt -> coerceScalar dst sv st dt
-                        | CastFPTrunc | CastFPExt -> sv
-                        | CastFPToSI -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.FToI, sv))
-                        | CastFPToUI -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.FToU, sv))
-                        | CastSIToFP ->
-                            let si = coerceScalar dst sv st (Scalar I32)
-                            emitTo dst (fun id -> Instr.Un(id, dt, UnOp.IToF, si))
-                        | CastUIToFP ->
-                            let su = coerceScalar dst sv st (Scalar U32)
-                            emitTo dst (fun id -> Instr.Un(id, dt, UnOp.UToF, su))
-                        | CastBitCast ->
-                            match st, dt with
-                            | Scalar F32, Scalar I32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastFToI, sv))
-                            | Scalar F32, Scalar U32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastFToU, sv))
-                            | Scalar I32, Scalar F32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastIToF, sv))
-                            | Scalar U32, Scalar F32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastUToF, sv))
-                            | _ -> coerceScalar dst sv st dt
-                        | _ -> sv
-                    storeResult dst ins.ResultValId (IrScalar(res, dt))
+                    match op, evalVal dst src with
+                    | (CastBitCast | CastAddrSpaceCast), (IrPtr _ as p) ->
+                        storeResult dst ins.ResultValId p
+                    | _ ->
+                        let sv, st = evalScalar dst src
+                        let dt = llvmTyToIrTy dstTy
+                        let res =
+                            match op with
+                            | CastTrunc | CastZExt | CastSExt -> coerceScalar dst sv st dt
+                            | CastFPTrunc | CastFPExt -> sv
+                            | CastFPToSI -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.FToI, sv))
+                            | CastFPToUI -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.FToU, sv))
+                            | CastSIToFP ->
+                                let si = coerceScalar dst sv st (Scalar I32)
+                                emitTo dst (fun id -> Instr.Un(id, dt, UnOp.IToF, si))
+                            | CastUIToFP ->
+                                let su = coerceScalar dst sv st (Scalar U32)
+                                emitTo dst (fun id -> Instr.Un(id, dt, UnOp.UToF, su))
+                            | CastBitCast ->
+                                match st, dt with
+                                | Scalar F32, Scalar I32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastFToI, sv))
+                                | Scalar F32, Scalar U32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastFToU, sv))
+                                | Scalar I32, Scalar F32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastIToF, sv))
+                                | Scalar U32, Scalar F32 -> emitTo dst (fun id -> Instr.Un(id, dt, UnOp.BitcastUToF, sv))
+                                | _ -> coerceScalar dst sv st dt
+                            | _ -> sv
+                        storeResult dst ins.ResultValId (IrScalar(res, dt))
                 | ICmp(isFloat, pred, a, b) ->
                     let av, at = evalScalar dst a
                     let bv, bt = evalScalar dst b

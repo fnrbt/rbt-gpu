@@ -58,23 +58,79 @@ module PvgWire =
     [<Literal>]
     let PG_PCI_MAX_MSI_VECTORS = 1u
 
-    // Observed live macOS 27.2.1 `ParavirtualizedGraphics.framework` probe offsets
+    // Verified live macOS 27.2.1 `ParavirtualizedGraphics.framework` (`_PGDevice`) MMIO offsets (32-bit LE)
     [<Literal>]
-    let PG_REG_EFI_MODE_COUNT      = 0x122Cu    // Reads 1 when 1 display mode set
+    let PG_REG_ENABLE_FIFO              = 0x1000u // W:  -[_PGDevice enableFifo]
     [<Literal>]
-    let PGIOSFC_REG_RING_BASE      = 0x1000u    // 64-bit PGIOSurfaceHostDevice regs
+    let PG_REG_FIFO_LENGTH              = 0x1004u // W:  -[_PGDevice setFifoLength:]
     [<Literal>]
-    let PGIOSFC_REG_RING_SIZE      = 0x1008u
+    let PG_REG_FIFO_WRITTEN             = 0x1008u // W:  -[_PGDevice setFifoWritten:]
     [<Literal>]
-    let PGIOSFC_REG_DESC_BASE      = 0x1010u
+    let PG_REG_FIFO_START               = 0x1010u // W:  -[_PGDevice setFifoStart:]
     [<Literal>]
-    let PGIOSFC_REG_DESC_ENABLE    = 0x1018u
+    let PG_REG_ROOT_PAGE                = 0x101Cu // RW: -[_PGDevice setRootPage:] (latches PFN)
     [<Literal>]
-    let PGIOSFC_REG_MAP_CMD        = 0x1020u
+    let PG_REG_WAKE_FIFO                = 0x1020u // W:  -[_PGDevice wakeFifo:]
     [<Literal>]
-    let PGIOSFC_REG_STATUS_VER     = 0x1028u    // Reads 1 on live Apple M1
+    let PG_REG_RESUME_FIFO              = 0x1024u // W:  -[_PGDevice resumeFifo]
     [<Literal>]
-    let PGIOSFC_REG_WAKE_DOORBELL  = 0x1030u
+    let PG_REG_RESUME_CHILD_FIFO        = 0x1028u // W:  -[_PGDevice resumeChildFifo:]
+    [<Literal>]
+    let PG_REG_READ_INT_FAULT           = 0x102Cu // R:  -[_PGDevice readInterruptFault]
+    [<Literal>]
+    let PG_REG_FIFO_BASE_PAGE           = 0x1030u // W:  -[_PGDevice setFifoBasePage:]
+    [<Literal>]
+    let PG_REG_BINARY_VERSION           = 0x1034u // RW: -[_PGDevice setBinaryVersion:] (1..6 -> 0x80000000|ver)
+    [<Literal>]
+    let PG_REG_FIFO_FAULT_OFFSET        = 0x103Cu // R:  -[_PGDevice fifoFaultOffset]
+    [<Literal>]
+    let PG_BINARY_VERSION_ACK_BIT       = 0x80000000u
+    [<Literal>]
+    let PG_BINARY_VERSION_MIN           = 1u
+    [<Literal>]
+    let PG_BINARY_VERSION_MAX           = 6u
+    [<Literal>]
+    let PG_REG_EFI_DISPLAY              = 0x1200u // RW: -[_PGDevice setEFIDisplay:]
+    [<Literal>]
+    let PG_REG_EFI_MODE_COUNT           = 0x1204u // R:  -[_PGDevice getEFIModeCount]
+    [<Literal>]
+    let PG_REG_EFI_MODE_SELECT          = 0x1208u // W:  -[_PGDevice setEFIModeSelect:]
+    [<Literal>]
+    let PG_REG_EFI_MODE_VALUE           = 0x120Cu // R:  -[_PGDevice getEFIModeValue]
+    [<Literal>]
+    let PG_REG_EFI_FB_START             = 0x1210u // RW: -[_PGDevice setEFIFramebufferStart:]
+    [<Literal>]
+    let PG_REG_EFI_FB_LENGTH            = 0x1214u // RW: -[_PGDevice setEFIFramebufferLength:]
+    [<Literal>]
+    let PG_REG_EFI_FB_DEPTH             = 0x1218u // RW: -[_PGDevice setEFIFramebufferDepth:]
+    [<Literal>]
+    let PG_REG_EFI_FB_MODE              = 0x121Cu // RW: -[_PGDevice setEFIFramebufferMode:]
+    [<Literal>]
+    let PG_REG_RING_DISPLAY_DOORBELL    = 0x1220u // W:  -[_PGDevice ringDisplayDoorbellAtPort:]
+    [<Literal>]
+    let PG_REG_EFI_STRIDE_ALIGN         = 0x1224u // R:  -[_PGDevice getEFIStrideAlignment]
+    [<Literal>]
+    let PG_REG_EFI_FB_STRIDE            = 0x1228u // RW: -[_PGDevice setEFIFramebufferStride:]
+    [<Literal>]
+    let PG_REG_GUEST_DISPLAY_PORT_COUNT = 0x122Cu // R:  -[_PGDevice guestDisplayPortCount] (reads 1 when 1 display attached)
+    [<Literal>]
+    let PG_REG_GUEST_DISPLAY_PORT_CONN  = 0x1234u // R:  -[_PGDevice guestDisplayPortConnectionTypes]
+
+    // Verified live macOS 27.2.1 `PGIOSurfaceHostDevice` MMIO offsets (64-bit LE, unmapped = ~0ULL)
+    [<Literal>]
+    let PGIOSFC_REG_RING_BASE           = 0x1000u // RW: -[PGIOSurfaceHostDevice setRingBase:]
+    [<Literal>]
+    let PGIOSFC_REG_RING_SIZE           = 0x1008u // RW: -[PGIOSurfaceHostDevice setRingSize:]
+    [<Literal>]
+    let PGIOSFC_REG_DESC_BASE           = 0x1010u // RW: -[PGIOSurfaceHostDevice setDescriptorBase:]
+    [<Literal>]
+    let PGIOSFC_REG_RING_HEAD           = 0x1018u // RW: ring head / consumer slot
+    [<Literal>]
+    let PGIOSFC_REG_RING_TAIL           = 0x1020u // RW: ring tail / producer slot
+    [<Literal>]
+    let PGIOSFC_REG_STATUS_VER          = 0x1028u // R:  status / version (reads 1 on live Apple M1)
+    [<Literal>]
+    let PGIOSFC_REG_WAKE_DOORBELL       = 0x1030u // W:  setDescriptorEnable: + wakeDevice
 
     // `os/pvg_mmio.fs` + `PvgHost.fs` PVG1 v1.2 MMIO Register Bank
     [<Literal>]
@@ -194,11 +250,15 @@ module PvgWire =
 
     // Binding access & pipeline kinds
     [<Literal>]
-    let PVG_BIND_UNIFORM       = 0u
+    let PVG_BIND_UNIFORM         = 0u
     [<Literal>]
-    let PVG_BIND_STORAGE_RO    = 1u
+    let PVG_BIND_STORAGE_RO      = 1u
     [<Literal>]
-    let PVG_BIND_STORAGE_RW    = 2u
+    let PVG_BIND_STORAGE_RW      = 2u
+    [<Literal>]
+    let PVG_BIND_SAMPLED_TEXTURE = 3u
+    [<Literal>]
+    let PVG_BIND_SAMPLER         = 4u
     [<Literal>]
     let PVG_PIPE_AUTO          = 0u
     [<Literal>]
@@ -608,13 +668,35 @@ type PvgRealMmioTransport
             let ver = this.ReadGfxReg32 OFF_VERSION
             magic, ver
         | AppleGfxMmio _ ->
-            let efiModes = this.ReadGfxReg32 PG_REG_EFI_MODE_COUNT
+            let dispCount = this.ReadGfxReg32 PG_REG_GUEST_DISPLAY_PORT_COUNT
             let iosfcVer = this.ReadIosfcReg32 PGIOSFC_REG_STATUS_VER
-            efiModes, iosfcVer
+            dispCount, iosfcVer
         | AppleGfxPci _ ->
             // PCI BAR0 already offset by +0x1000 in gfxBaseAddr, so 0x122C - 0x1000 = 0x022C
-            let efiModes = this.ReadGfxReg32 (PG_REG_EFI_MODE_COUNT - PG_PCI_MMIO_REG_OFFSET)
-            efiModes, 0u
+            let dispCount = this.ReadGfxReg32 (PG_REG_GUEST_DISPLAY_PORT_COUNT - PG_PCI_MMIO_REG_OFFSET)
+            dispCount, 0u
+
+    /// Execute the live-verified Apple `_PGDevice` MMIO handshake:
+    ///   1. Negotiate `binaryVersion` via `PG_REG_BINARY_VERSION` (`0x1034`, ACK bit 31)
+    ///   2. Configure `RootPage` (`0x101C`), `FifoBasePage` (`0x1030`), `FifoLength` (`0x1004`),
+    ///      `FifoStart` (`0x1010`), and `EnableFifo` (`0x1000`)
+    ///   3. Return `(negotiatedOk, ackedVersion, faultStatus)`.
+    member this.HandshakeAppleGfx(binaryVersion: uint32, rootPfn: uint32, fifoBasePfn: uint32, fifoLengthBytes: uint32) : bool * uint32 * uint32 =
+        let adj (reg: uint32) =
+            match mode with
+            | AppleGfxPci _ -> reg - PG_PCI_MMIO_REG_OFFSET
+            | _ -> reg
+        this.WriteGfxReg32(adj PG_REG_BINARY_VERSION, binaryVersion)
+        let ack = this.ReadGfxReg32(adj PG_REG_BINARY_VERSION)
+        let ok = (ack &&& PG_BINARY_VERSION_ACK_BIT) <> 0u && (ack &&& 0x7FFFFFFFu) = binaryVersion
+        if ok then
+            this.WriteGfxReg32(adj PG_REG_ROOT_PAGE, rootPfn)
+            this.WriteGfxReg32(adj PG_REG_FIFO_BASE_PAGE, fifoBasePfn)
+            this.WriteGfxReg32(adj PG_REG_FIFO_LENGTH, fifoLengthBytes)
+            this.WriteGfxReg32(adj PG_REG_FIFO_START, 0u)
+            this.WriteGfxReg32(adj PG_REG_ENABLE_FIFO, 1u)
+        let fault = this.ReadGfxReg32(adj PG_REG_READ_INT_FAULT)
+        ok, ack, fault
 
     interface IPvgTransport with
         member _.DeviceName =
@@ -638,14 +720,23 @@ type PvgRealMmioTransport
             let st = ringHook (seqId, opcode, arg0, arg1, payload)
             recd.RingComplete(seqId, st, 0UL)
             st
-        member _.RecordPresent(sid, dispId, syncTok) =
+        member this.RecordPresent(sid, dispId, syncTok) =
             recd.Present(sid, dispId, syncTok)
+            match mode with
+            | AppleGfxMmio _ -> this.WriteGfxReg32(PG_REG_RING_DISPLAY_DOORBELL, dispId)
+            | AppleGfxPci _ -> this.WriteGfxReg32(PG_REG_RING_DISPLAY_DOORBELL - PG_PCI_MMIO_REG_OFFSET, dispId)
+            | _ -> ()
         member this.SignalFenceAndDoorbell(fenceId) =
             recd.Fence(fenceId)
             match mode with
             | Pvg1RingMmio _ -> this.WriteGfxReg32(OFF_DOORBELL, uint32 fenceId)
-            | AppleGfxMmio _ -> this.WriteIosfcReg32(PGIOSFC_REG_WAKE_DOORBELL, uint32 fenceId)
-            | AppleGfxPci _ -> this.WriteGfxReg32(0u, uint32 fenceId)
+            | AppleGfxMmio _ ->
+                this.WriteGfxReg32(PG_REG_FIFO_WRITTEN, uint32 fenceId)
+                this.WriteGfxReg32(PG_REG_WAKE_FIFO, 0u)
+                this.WriteIosfcReg32(PGIOSFC_REG_WAKE_DOORBELL, uint32 fenceId)
+            | AppleGfxPci _ ->
+                this.WriteGfxReg32(PG_REG_FIFO_WRITTEN - PG_PCI_MMIO_REG_OFFSET, uint32 fenceId)
+                this.WriteGfxReg32(PG_REG_WAKE_FIFO - PG_PCI_MMIO_REG_OFFSET, 0u)
             lastFence <- fenceId
         member _.WaitFence(fenceId, _timeoutNs) = fenceId <= lastFence
         member _.ReadSurfaceBytes(sid, offset, dst) =
@@ -1091,13 +1182,14 @@ type PvgDevice(transport: IPvgTransport, ?contextId: uint32) =
                     | _ -> ()
                 | TextureViewBinding tv ->
                     match views.TryGetValue tv.Id with
-                    | true, v -> ra.Add(e.Binding, v.SurfaceId, PVG_BIND_STORAGE_RO)
+                    | true, v -> ra.Add(e.Binding, v.SurfaceId, PVG_BIND_SAMPLED_TEXTURE)
                     | _ -> ()
                 | CombinedImageSamplerBinding(tv, _) ->
                     match views.TryGetValue tv.Id with
-                    | true, v -> ra.Add(e.Binding, v.SurfaceId, PVG_BIND_STORAGE_RO)
+                    | true, v -> ra.Add(e.Binding, v.SurfaceId, PVG_BIND_SAMPLED_TEXTURE)
                     | _ -> ()
-                | SamplerBinding _ -> ()
+                | SamplerBinding _ ->
+                    ra.Add(e.Binding, 0u, PVG_BIND_SAMPLER)
             bgs.[h] <- { Bindings = ra.ToArray() }
             { Id = h }
 
