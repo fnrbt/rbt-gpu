@@ -37,6 +37,25 @@ type internal NoAllocSysVAttribute(name: string) =
     inherit Attribute()
     member _.Name = name
 
+type internal CompilerIntrinsicAttribute(name: string) =
+    inherit Attribute()
+
+#if RBT
+[<CompilerIntrinsic("ptr_read32")>]
+let private rawRead32 (_addr: int64) : int = 0
+[<CompilerIntrinsic("ptr_read64")>]
+let private rawRead64 (_addr: int64) : int64 = 0L
+[<CompilerIntrinsic("ptr_write32")>]
+let private rawWrite32 (_addr: int64) (_v: int) : unit = ()
+[<CompilerIntrinsic("ptr_write64")>]
+let private rawWrite64 (_addr: int64) (_v: int64) : unit = ()
+#else
+let private rawRead32 (addr: int64) : int = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint addr)
+let private rawRead64 (addr: int64) : int64 = System.Runtime.InteropServices.Marshal.ReadInt64(nativeint addr)
+let private rawWrite32 (addr: int64) (v: int) : unit = System.Runtime.InteropServices.Marshal.WriteInt32(nativeint addr, v)
+let private rawWrite64 (addr: int64) (v: int64) : unit = System.Runtime.InteropServices.Marshal.WriteInt64(nativeint addr, v)
+#endif
+
 // --- Pure scalar [<NoAllocSysV>] GPU exports (verified zero-alloc, zero-heap) ---
 
 [<NoAlloc; NoAllocSysV("rbt_gpu_bc_decode")>]
@@ -88,6 +107,421 @@ let rbtGpuAmdVop2Word (op: int64) (vdst: int64) (vsrc1: int64) (src0: int64) : i
     ||| ((vdst &&& 0xFFL) <<< 17)
     ||| ((vsrc1 &&& 0xFFL) <<< 9)
     ||| (src0 &&& 0x1FFL)
+
+[<NoAlloc; NoAllocSysV("rbt_gpu_pipeline_hash")>]
+let rbtGpuPipelineHash (keyA: int64) (keyB: int64) (keyC: int64) : int64 =
+    let h =
+        (keyA * -7046029254386353131L)
+        ^^^ (keyB * -4658895280553007687L)
+        ^^^ (keyC * -7723592293110705685L)
+    (h ^^^ (h >>> 32)) &&& 255L
+
+[<NoAlloc; NoAllocSysV("rbt_gpu_ring_cmd_header")>]
+let rbtGpuRingCmdHeader (opcode: int64) (flags: int64) : int64 =
+    (opcode &&& 0xFFFFFFFFL) ||| ((flags &&& 0xFFFFFFFFL) <<< 32)
+
+// ============================================================================
+// Direct Shared-.text In-Process SPSC Ring, Zero-Copy DMA, & O(1) Cache ABI
+// (Called directly from Win64 d3d9.dll / d3d11.dll via MS-x64 <-> SysV bridge)
+//
+// RbtDirectGpuDesc memory layout (224-byte header, all 8-byte aligned):
+//   0:   u32 magic (0x31474252 = "RBG1"), u32 version (1)
+//   8:   u32 flags, u32 vmid
+//   16:  u64 context_id
+//   24:  u64 cap_token
+//   32:  u64 ring_base        (SPSC ring buffer VA, size = ring_mask + 1)
+//   40:  u64 ring_mask        (power-of-2 capacity - 1, >= 4095)
+//   48:  u64 ring_write_head  (monotonic byte offset produced by app)
+//   56:  u64 ring_read_tail   (monotonic byte offset consumed by GPU)
+//   64:  u64 doorbell_va      (mapped MMIO doorbell VA, or 0 for syscall 0x71000000)
+//   72:  u64 doorbell_count   (doorbells rung: 1 per Present)
+//   80:  u64 last_fence       (monotonic submitted fence)
+//   88:  u64 completed_fence  (monotonic completed fence)
+//   96:  u64 dma_base         (CPU VA of GPU-mapped DMA staging pool)
+//   104: u64 dma_gpu_va       (IOMMU/GPU VA of dma_base)
+//   112: u64 dma_size         (bytes in DMA staging pool)
+//   120: u64 dma_alloc_cursor (next free offset in DMA staging pool)
+//   128: u64 submitted_cmds   (total 64-byte descriptors emitted)
+//   136: u64 submitted_draws  (total draw/batch descriptors emitted)
+//   144: u64 submitted_dma_ops
+//   152: u64 submitted_dma_bytes
+//   160: u64 present_seq
+//   168: u64 present_surface
+//   176: u64 readback_base
+//   184: u64 readback_size
+//   192: u64 pipeline_cache_va
+//   200: u64 cache_hits
+//   208: u64 cache_misses
+//   216: u64 reserved
+//
+// Each ring descriptor is 64 bytes (cache-line aligned):
+//   0:  u32 opcode, u32 flags
+//   8:  u64 arg0
+//   16: u64 arg1
+//   24: u64 arg2
+//   32: u64 arg3
+//   40: u64 arg4
+//   48: u64 fence
+//   56: u64 seq
+// ============================================================================
+
+[<Literal>]
+let private DirectMagic = 0x31474252 // "RBG1"
+[<Literal>]
+let private DirectVersion = 1
+[<Literal>]
+let private DescSize = 64L
+[<Literal>]
+let private CtxRingBase = 32L
+[<Literal>]
+let private CtxRingMask = 40L
+[<Literal>]
+let private CtxWriteHead = 48L
+[<Literal>]
+let private CtxReadTail = 56L
+[<Literal>]
+let private CtxDoorbellVa = 64L
+[<Literal>]
+let private CtxDoorbellCount = 72L
+[<Literal>]
+let private CtxLastFence = 80L
+[<Literal>]
+let private CtxCompletedFence = 88L
+[<Literal>]
+let private CtxDmaBase = 96L
+[<Literal>]
+let private CtxDmaGpuVa = 104L
+[<Literal>]
+let private CtxDmaSize = 112L
+[<Literal>]
+let private CtxDmaCursor = 120L
+[<Literal>]
+let private CtxSubmittedCmds = 128L
+[<Literal>]
+let private CtxSubmittedDraws = 136L
+[<Literal>]
+let private CtxSubmittedDmaOps = 144L
+[<Literal>]
+let private CtxSubmittedDmaBytes = 152L
+[<Literal>]
+let private CtxPresentSeq = 160L
+[<Literal>]
+let private CtxPresentSurface = 168L
+
+[<Literal>]
+let private CmdBatchPtr = 1L
+[<Literal>]
+let private CmdDraw = 2L
+[<Literal>]
+let private CmdDmaUploadTex = 3L
+[<Literal>]
+let private CmdDmaUploadBuf = 4L
+[<Literal>]
+let private CmdPresent = 7L
+
+[<Literal>]
+let private CacheSlots = 256L
+[<Literal>]
+let private CacheMask = 255L
+[<Literal>]
+let private CacheStride = 32L
+[<Literal>]
+let private CacheMaxProbe = 8L
+
+/// Initialize a process's direct GPU capability descriptor (zero-alloc, pure .text).
+[<NoAlloc>]
+let rbtGpuDirectInit (ctx: int64) (ringBase: int64) (ringCap: int64) (dmaBase: int64) (dmaGpuVa: int64) (dmaSize: int64) : int64 =
+    if ctx = 0L || ringBase = 0L || ringCap < 4096L || (ringCap &&& (ringCap - 1L)) <> 0L then -1L
+    else
+        let flags = 1 ||| (if dmaBase <> 0L && dmaSize > 0L then 2 else 0)
+        rawWrite32 ctx DirectMagic
+        rawWrite32 (ctx + 4L) DirectVersion
+        rawWrite32 (ctx + 8L) flags
+        rawWrite64 (ctx + CtxRingBase) ringBase
+        rawWrite64 (ctx + CtxRingMask) (ringCap - 1L)
+        rawWrite64 (ctx + CtxWriteHead) 0L
+        rawWrite64 (ctx + CtxReadTail) 0L
+        rawWrite64 (ctx + CtxDoorbellCount) 0L
+        rawWrite64 (ctx + CtxLastFence) 0L
+        rawWrite64 (ctx + CtxCompletedFence) 0L
+        rawWrite64 (ctx + CtxDmaBase) dmaBase
+        rawWrite64 (ctx + CtxDmaGpuVa) dmaGpuVa
+        rawWrite64 (ctx + CtxDmaSize) dmaSize
+        rawWrite64 (ctx + CtxDmaCursor) 0L
+        rawWrite64 (ctx + CtxSubmittedCmds) 0L
+        rawWrite64 (ctx + CtxSubmittedDraws) 0L
+        rawWrite64 (ctx + CtxSubmittedDmaOps) 0L
+        rawWrite64 (ctx + CtxSubmittedDmaBytes) 0L
+        rawWrite64 (ctx + CtxPresentSeq) 0L
+        rawWrite64 (ctx + CtxPresentSurface) 0L
+        1L
+
+/// Emit one 64-byte descriptor into the process's SPSC GPU ring (zero syscalls, zero copies).
+[<NoAlloc>]
+let rbtGpuRingEmitCmd (ctx: int64) (opcodeAndFlags: int64) (arg0: int64) (arg1: int64) (arg2: int64) (arg3: int64) : int64 =
+    if ctx = 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let ringBase = rawRead64 (ctx + CtxRingBase)
+        let ringMask = rawRead64 (ctx + CtxRingMask)
+        let head = rawRead64 (ctx + CtxWriteHead)
+        let tail = rawRead64 (ctx + CtxReadTail)
+        let cap = ringMask + 1L
+        if ringBase = 0L || cap < DescSize || (head - tail) + DescSize > cap then 0L
+        else
+            let seq = rawRead64 (ctx + CtxSubmittedCmds) + 1L
+            let slot = ringBase + (head &&& ringMask)
+            rawWrite64 slot opcodeAndFlags
+            rawWrite64 (slot + 8L) arg0
+            rawWrite64 (slot + 16L) arg1
+            rawWrite64 (slot + 24L) arg2
+            rawWrite64 (slot + 32L) arg3
+            rawWrite64 (slot + 40L) 0L
+            rawWrite64 (slot + 48L) 0L
+            rawWrite64 (slot + 56L) seq
+            rawWrite64 (ctx + CtxSubmittedCmds) seq
+            rawWrite64 (ctx + CtxWriteHead) (head + DescSize)
+            seq
+
+/// Submit an encoded draw/command batch directly into the SPSC ring (0 syscall 0x71000002, 0 IPC).
+/// If bit 0 of `flags` is set (Present), advances fence & rings doorbell once.
+[<NoAlloc>]
+let rbtGpuRingSubmitBatch (ctx: int64) (cmdPtr: int64) (cmdBytes: int64) (flags: int64) : int64 =
+    if ctx = 0L || cmdPtr = 0L || cmdBytes <= 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let ringBase = rawRead64 (ctx + CtxRingBase)
+        let ringMask = rawRead64 (ctx + CtxRingMask)
+        let head = rawRead64 (ctx + CtxWriteHead)
+        let tail = rawRead64 (ctx + CtxReadTail)
+        let cap = ringMask + 1L
+        if ringBase = 0L || cap < DescSize || (head - tail) + DescSize > cap then 0L
+        else
+            let isPresent = (flags &&& 1L) <> 0L
+            let seq = rawRead64 (ctx + CtxSubmittedCmds) + 1L
+            let fence =
+                if isPresent then
+                    let f = rawRead64 (ctx + CtxLastFence) + 1L
+                    rawWrite64 (ctx + CtxLastFence) f
+                    f
+                else 0L
+            let slot = ringBase + (head &&& ringMask)
+            rawWrite64 slot (CmdBatchPtr ||| ((flags &&& 0xFFFFFFFFL) <<< 32))
+            rawWrite64 (slot + 8L) cmdPtr
+            rawWrite64 (slot + 16L) cmdBytes
+            rawWrite64 (slot + 24L) 0L
+            rawWrite64 (slot + 32L) 0L
+            rawWrite64 (slot + 40L) 0L
+            rawWrite64 (slot + 48L) fence
+            rawWrite64 (slot + 56L) seq
+            rawWrite64 (ctx + CtxSubmittedCmds) seq
+            rawWrite64 (ctx + CtxSubmittedDraws) (rawRead64 (ctx + CtxSubmittedDraws) + 1L)
+            let nextHead = head + DescSize
+            rawWrite64 (ctx + CtxWriteHead) nextHead
+            if isPresent then
+                let pseq = rawRead64 (ctx + CtxPresentSeq) + 1L
+                rawWrite64 (ctx + CtxPresentSeq) pseq
+                let dbVa = rawRead64 (ctx + CtxDoorbellVa)
+                if dbVa <> 0L then rawWrite64 dbVa nextHead
+                rawWrite64 (ctx + CtxDoorbellCount) (rawRead64 (ctx + CtxDoorbellCount) + 1L)
+                fence
+            else seq
+
+/// Submit a direct hardware draw descriptor into the SPSC ring (0 RND1, 0 syscalls, 0 copies).
+[<NoAlloc>]
+let rbtGpuRingSubmitDraw (ctx: int64) (pipelineHandle: int64) (vbGpuVa: int64) (ibGpuVa: int64) (drawParams: int64) (flags: int64) : int64 =
+    if ctx = 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let ringBase = rawRead64 (ctx + CtxRingBase)
+        let ringMask = rawRead64 (ctx + CtxRingMask)
+        let head = rawRead64 (ctx + CtxWriteHead)
+        let tail = rawRead64 (ctx + CtxReadTail)
+        let cap = ringMask + 1L
+        if ringBase = 0L || cap < DescSize || (head - tail) + DescSize > cap then 0L
+        else
+            let seq = rawRead64 (ctx + CtxSubmittedCmds) + 1L
+            let slot = ringBase + (head &&& ringMask)
+            rawWrite64 slot (CmdDraw ||| ((flags &&& 0xFFFFFFFFL) <<< 32))
+            rawWrite64 (slot + 8L) pipelineHandle
+            rawWrite64 (slot + 16L) vbGpuVa
+            rawWrite64 (slot + 24L) ibGpuVa
+            rawWrite64 (slot + 32L) drawParams
+            rawWrite64 (slot + 40L) flags
+            rawWrite64 (slot + 48L) 0L
+            rawWrite64 (slot + 56L) seq
+            rawWrite64 (ctx + CtxSubmittedCmds) seq
+            rawWrite64 (ctx + CtxSubmittedDraws) (rawRead64 (ctx + CtxSubmittedDraws) + 1L)
+            rawWrite64 (ctx + CtxWriteHead) (head + DescSize)
+            seq
+
+/// Emit a zero-copy GPU DMA upload descriptor (texture or vertex/index buffer) straight into the ring.
+/// `srcGpuVa` must lie inside the process's IOMMU-enforced DMA pool [dma_gpu_va, dma_gpu_va + dma_size).
+/// Bit 63 of `pitchAndFmt` selects buffer DMA (1) vs 2D texture DMA (0).
+/// For buffer DMA: `extentOrSize` = byte count. For texture DMA: low32(pitchAndFmt) = pitch, hi31(extentOrSize) = height.
+[<NoAlloc>]
+let rbtGpuRingEmitDmaUpload (ctx: int64) (dstHandle: int64) (srcGpuVa: int64) (dstOffsetOrXY: int64) (extentOrSize: int64) (pitchAndFmt: int64) : int64 =
+    if ctx = 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let dmaGpu = rawRead64 (ctx + CtxDmaGpuVa)
+        let dmaSize = rawRead64 (ctx + CtxDmaSize)
+        let ringBase = rawRead64 (ctx + CtxRingBase)
+        let ringMask = rawRead64 (ctx + CtxRingMask)
+        let head = rawRead64 (ctx + CtxWriteHead)
+        let tail = rawRead64 (ctx + CtxReadTail)
+        let cap = ringMask + 1L
+        let isBuf = pitchAndFmt < 0L
+        let transferBytes =
+            if isBuf then extentOrSize
+            else
+                let pitch = pitchAndFmt &&& 0xFFFFFFFFL
+                let rows = (extentOrSize >>> 32) &&& 0xFFFFFFFFL
+                pitch * rows
+        if ringBase = 0L || dmaSize <= 0L || srcGpuVa < dmaGpu || transferBytes <= 0L
+           || (srcGpuVa - dmaGpu) + transferBytes > dmaSize || (head - tail) + DescSize > cap then 0L
+        else
+            let seq = rawRead64 (ctx + CtxSubmittedCmds) + 1L
+            let op = if isBuf then CmdDmaUploadBuf else CmdDmaUploadTex
+            let slot = ringBase + (head &&& ringMask)
+            // Flag bit 3 (0x8) = ZERO_COPY_DMA
+            rawWrite64 slot (op ||| (8L <<< 32))
+            rawWrite64 (slot + 8L) dstHandle
+            rawWrite64 (slot + 16L) srcGpuVa
+            rawWrite64 (slot + 24L) dstOffsetOrXY
+            rawWrite64 (slot + 32L) extentOrSize
+            rawWrite64 (slot + 40L) (pitchAndFmt &&& 0x7FFFFFFFFFFFFFFFL)
+            rawWrite64 (slot + 48L) 0L
+            rawWrite64 (slot + 56L) seq
+            rawWrite64 (ctx + CtxSubmittedCmds) seq
+            rawWrite64 (ctx + CtxSubmittedDmaOps) (rawRead64 (ctx + CtxSubmittedDmaOps) + 1L)
+            rawWrite64 (ctx + CtxSubmittedDmaBytes) (rawRead64 (ctx + CtxSubmittedDmaBytes) + transferBytes)
+            rawWrite64 (ctx + CtxWriteHead) (head + DescSize)
+            seq
+
+/// Emit Present descriptor into the SPSC ring and ring the context's single doorbell (1 doorbell/frame).
+[<NoAlloc>]
+let rbtGpuRingPresent (ctx: int64) (surfaceHandle: int64) (width: int64) (height: int64) (flags: int64) : int64 =
+    if ctx = 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let ringBase = rawRead64 (ctx + CtxRingBase)
+        let ringMask = rawRead64 (ctx + CtxRingMask)
+        let head = rawRead64 (ctx + CtxWriteHead)
+        let tail = rawRead64 (ctx + CtxReadTail)
+        let cap = ringMask + 1L
+        if ringBase = 0L || cap < DescSize || (head - tail) + DescSize > cap then 0L
+        else
+            let seq = rawRead64 (ctx + CtxSubmittedCmds) + 1L
+            let fence = rawRead64 (ctx + CtxLastFence) + 1L
+            let pseq = rawRead64 (ctx + CtxPresentSeq) + 1L
+            let slot = ringBase + (head &&& ringMask)
+            rawWrite64 slot (CmdPresent ||| (((flags ||| 1L) &&& 0xFFFFFFFFL) <<< 32))
+            rawWrite64 (slot + 8L) surfaceHandle
+            rawWrite64 (slot + 16L) ((width &&& 0xFFFFFFFFL) ||| ((height &&& 0xFFFFFFFFL) <<< 32))
+            rawWrite64 (slot + 24L) pseq
+            rawWrite64 (slot + 32L) 0L
+            rawWrite64 (slot + 40L) 0L
+            rawWrite64 (slot + 48L) fence
+            rawWrite64 (slot + 56L) seq
+            let nextHead = head + DescSize
+            rawWrite64 (ctx + CtxSubmittedCmds) seq
+            rawWrite64 (ctx + CtxLastFence) fence
+            rawWrite64 (ctx + CtxPresentSeq) pseq
+            rawWrite64 (ctx + CtxPresentSurface) surfaceHandle
+            rawWrite64 (ctx + CtxWriteHead) nextHead
+            let dbVa = rawRead64 (ctx + CtxDoorbellVa)
+            if dbVa <> 0L then rawWrite64 dbVa nextHead
+            rawWrite64 (ctx + CtxDoorbellCount) (rawRead64 (ctx + CtxDoorbellCount) + 1L)
+            fence
+
+/// Check whether `fence` has completed in the process's GPU capability block (1 = done, 0 = pending, -1 = invalid).
+[<NoAlloc>]
+let rbtGpuRingWaitFence (ctx: int64) (fence: int64) : int64 =
+    if ctx = 0L || rawRead32 ctx <> DirectMagic then -1L
+    elif fence <= 0L then 1L
+    else
+        let doneFence = rawRead64 (ctx + CtxCompletedFence)
+        if doneFence >= fence then 1L else 0L
+
+/// Allocate an aligned region from the process's GPU-mapped zero-copy DMA staging pool.
+[<NoAlloc>]
+let rbtGpuDmaAlloc (ctx: int64) (bytes: int64) (align: int64) : int64 =
+    if ctx = 0L || bytes <= 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let dmaBase = rawRead64 (ctx + CtxDmaBase)
+        let dmaSize = rawRead64 (ctx + CtxDmaSize)
+        if dmaBase = 0L || dmaSize <= 0L then 0L
+        else
+            let a = if align < 16L || (align &&& (align - 1L)) <> 0L then 64L else align
+            let cur = rawRead64 (ctx + CtxDmaCursor)
+            let aligned = (cur + a - 1L) &&& (0L - a)
+            let endOff = aligned + bytes
+            if endOff > dmaSize then 0L
+            else
+                rawWrite64 (ctx + CtxDmaCursor) endOff
+                dmaBase + aligned
+
+/// Convert a CPU VA inside the process's DMA staging pool to its IOMMU/GPU VA, or 0 if outside.
+[<NoAlloc>]
+let rbtGpuDmaGpuVa (ctx: int64) (cpuVa: int64) : int64 =
+    if ctx = 0L || cpuVa = 0L || rawRead32 ctx <> DirectMagic then 0L
+    else
+        let dmaBase = rawRead64 (ctx + CtxDmaBase)
+        let dmaSize = rawRead64 (ctx + CtxDmaSize)
+        if dmaBase = 0L || cpuVa < dmaBase || cpuVa >= dmaBase + dmaSize then 0L
+        else rawRead64 (ctx + CtxDmaGpuVa) + (cpuVa - dmaBase)
+
+/// O(1) open-addressed 256-slot hash lookup for compiled pipeline / shader handles in DirectGpuContext.
+[<NoAlloc>]
+let rbtGpuCacheLookupPipeline (cacheBase: int64) (keyA: int64) (keyB: int64) (keyC: int64) : int64 =
+    if cacheBase = 0L then 0L
+    else
+        let h =
+            (keyA * -7046029254386353131L)
+            ^^^ (keyB * -4658895280553007687L)
+            ^^^ (keyC * -7723592293110705685L)
+        let start = (h ^^^ (h >>> 32)) &&& CacheMask
+        let mutable found = 0L
+        let mutable probe = 0L
+        while found = 0L && probe < CacheMaxProbe do
+            let slot = cacheBase + (((start + probe) &&& CacheMask) * CacheStride)
+            let handle = rawRead64 (slot + 24L)
+            if handle = 0L then
+                probe <- CacheMaxProbe
+            elif rawRead64 slot = keyA && rawRead64 (slot + 8L) = keyB && rawRead64 (slot + 16L) = keyC then
+                found <- handle
+            else
+                probe <- probe + 1L
+        found
+
+/// O(1) insert into the 256-slot direct pipeline cache. Returns evicted handle (or 0 if slot was free/updated).
+[<NoAlloc>]
+let rbtGpuCacheInsertPipeline (cacheBase: int64) (keyA: int64) (keyB: int64) (keyC: int64) (handle: int64) : int64 =
+    if cacheBase = 0L || handle = 0L then 0L
+    else
+        let h =
+            (keyA * -7046029254386353131L)
+            ^^^ (keyB * -4658895280553007687L)
+            ^^^ (keyC * -7723592293110705685L)
+        let start = (h ^^^ (h >>> 32)) &&& CacheMask
+        let mutable placed = false
+        let mutable evicted = 0L
+        let mutable probe = 0L
+        while not placed && probe < CacheMaxProbe do
+            let slot = cacheBase + (((start + probe) &&& CacheMask) * CacheStride)
+            let cur = rawRead64 (slot + 24L)
+            if cur = 0L || (rawRead64 slot = keyA && rawRead64 (slot + 8L) = keyB && rawRead64 (slot + 16L) = keyC) then
+                rawWrite64 slot keyA
+                rawWrite64 (slot + 8L) keyB
+                rawWrite64 (slot + 16L) keyC
+                rawWrite64 (slot + 24L) handle
+                placed <- true
+            else
+                probe <- probe + 1L
+        if not placed then
+            let slot = cacheBase + (start * CacheStride)
+            evicted <- rawRead64 (slot + 24L)
+            rawWrite64 slot keyA
+            rawWrite64 (slot + 8L) keyB
+            rawWrite64 (slot + 16L) keyC
+            rawWrite64 (slot + 24L) handle
+        evicted
 
 // ============================================================================
 // Control Plane: Hardware Context Capability & Zero-Copy SharedBuffer Model
@@ -650,4 +1084,18 @@ let verifyAllAndBenchmark (benchIters: int64) : int64 =
 
 /// Default entry point for `Rbt.Gpu.rbo` and `rbtc --run`.
 let main () : int64 =
-    verifyAllAndBenchmark 200L
+    let mutable keepDirect = 0L
+    if keepDirect <> 0L then
+        keepDirect <-
+            rbtGpuDirectInit 0L 0L 0L 0L 0L 0L
+            + rbtGpuRingEmitCmd 0L 0L 0L 0L 0L 0L
+            + rbtGpuRingSubmitBatch 0L 0L 0L 0L
+            + rbtGpuRingSubmitDraw 0L 0L 0L 0L 0L 0L
+            + rbtGpuRingEmitDmaUpload 0L 0L 0L 0L 0L 0L
+            + rbtGpuRingPresent 0L 0L 0L 0L 0L
+            + rbtGpuRingWaitFence 0L 0L
+            + rbtGpuDmaAlloc 0L 0L 0L
+            + rbtGpuDmaGpuVa 0L 0L
+            + rbtGpuCacheLookupPipeline 0L 0L 0L 0L
+            + rbtGpuCacheInsertPipeline 0L 0L 0L 0L 0L
+    verifyAllAndBenchmark 200L + keepDirect
