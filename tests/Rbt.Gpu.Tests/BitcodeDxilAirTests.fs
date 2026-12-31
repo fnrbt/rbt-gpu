@@ -146,7 +146,7 @@ let private wrapDxbcDxil (progType: int) (major: int) (minor: int) (bc: byte[]) 
 ///       dx.op.rawBufferLoad(139), dx.op.tertiary.f32 FMad(46), dx.op.rawBufferStore(140),
 ///       dx.op.barrier(80), plus an alloca/load/store promoted by Rbt.Compiler.Core mem2reg,
 ///       constant folding (3 + 4 = 7), and a dead mul eliminated by DCE!
-let private buildDxilSaxpyCompute (withMem2RegAndDce: bool) : byte[] =
+let internal buildDxilSaxpyCompute (withMem2RegAndDce: bool) : byte[] =
     let w = BitWriter()
     // BC\xC0\xDE
     w.WriteBits(0xDEC04342UL, 32)
@@ -309,7 +309,7 @@ let private buildDxilSaxpyCompute (withMem2RegAndDce: bool) : byte[] =
     wrapDxbcDxil 5 6 0 (w.ToArray()) Option.None Option.None
 
 /// Build a DXIL SM 6.0 Pixel Shader with texture sampling, derivatives, saturate, and discard.
-let private buildDxilSamplePs () : byte[] =
+let internal buildDxilSamplePs () : byte[] =
     let w = BitWriter()
     w.WriteBits(0xDEC04342UL, 32)
     let modSz = w.EnterSubblock(8, 3, 2)
@@ -448,11 +448,108 @@ let private buildDxilSamplePs () : byte[] =
     w.EndBlock(modSz, 2)
     wrapDxbcDxil 0 6 0 (w.ToArray()) Option.None Option.None
 
+/// Build a DXIL SM 6.0 Vertex Shader: loads pos (vec4) + uniform scale, outputs SV_Position!
+let internal buildDxilSimpleVs () : byte[] =
+    let w = BitWriter()
+    w.WriteBits(0xDEC04342UL, 32)
+    let modSz = w.EnterSubblock(8, 3, 2)
+    w.Record(1, [ 0UL ], 3)
+
+    let tySz = w.EnterSubblock(17, 3, 3)
+    w.Record(1, [ 10UL ], 3)
+    w.Record(2, [], 3)                                           // 0: void
+    w.Record(7, [ 32UL ], 3)                                     // 1: i32
+    w.Record(3, [], 3)                                           // 2: float
+    w.Record(7, [ 8UL ], 3)                                      // 3: i8
+    w.Record(7, [ 1UL ], 3)                                      // 4: i1
+    w.Record(18, [ 0UL; 2UL; 2UL; 2UL; 2UL ], 3)                 // 5: {4xf32}
+    w.Record(21, [ 0UL; 0UL ], 3)                                // 6: void ()
+    w.Record(21, [ 0UL; 2UL; 1UL; 1UL; 1UL; 3UL; 1UL ], 3)       // 7: loadInput.f32
+    w.Record(21, [ 0UL; 0UL; 1UL; 1UL; 1UL; 3UL; 2UL ], 3)       // 8: storeOutput.f32
+    w.Record(21, [ 0UL; 1UL; 1UL; 3UL; 1UL; 1UL; 4UL ], 3)       // 9: createHandle
+    w.EndBlock(tySz, 3)
+
+    w.Record(8, [ 6UL; 0UL; 0UL ], 3) // 0: dxil_simple_vs
+    w.Record(8, [ 7UL; 0UL; 1UL ], 3) // 1: dx.op.loadInput.f32
+    w.Record(8, [ 8UL; 0UL; 1UL ], 3) // 2: dx.op.storeOutput.f32
+
+    let cstSz = w.EnterSubblock(11, 3, 3)
+    w.Record(1, [ 1UL ], 3)
+    let addI32 (v: int64) = w.Record(4, [ encodeSignRotated v ], 3)
+    addI32 0L   // 3: 0
+    addI32 1L   // 4: 1
+    addI32 4L   // 5: 4 (loadInput)
+    addI32 5L   // 6: 5 (storeOutput)
+    addI32 6L   // 7: 6 (SM 6)
+    addI32 9L   // 8: 9 (F32)
+    w.Record(1, [ 3UL ], 3)
+    w.Record(4, [ encodeSignRotated 0L ], 3) // 9: i8 0
+    w.Record(4, [ encodeSignRotated 1L ], 3) // 10: i8 1
+    w.Record(4, [ encodeSignRotated 2L ], 3) // 11: i8 2
+    w.Record(4, [ encodeSignRotated 3L ], 3) // 12: i8 3
+    w.Record(1, [ 2UL ], 3)
+    w.Record(6, [ uint64 (singleToUInt32Bits 2.0f) ], 3) // 13: float 2.0
+    w.Record(6, [ uint64 (singleToUInt32Bits 1.0f) ], 3) // 14: float 1.0
+    w.EndBlock(cstSz, 3)
+
+    let vstSz = w.EnterSubblock(14, 3, 3)
+    w.Record(1, 0UL :: asciiOps "dxil_simple_vs", 3)
+    w.Record(1, 1UL :: asciiOps "dx.op.loadInput.f32", 3)
+    w.Record(1, 2UL :: asciiOps "dx.op.storeOutput.f32", 3)
+    w.EndBlock(vstSz, 3)
+
+    let mdSz = w.EnterSubblock(15, 3, 3)
+    w.Record(1, asciiOps "vs", 3)            // !0
+    w.Record(1, asciiOps "POSITION", 3)      // !1
+    w.Record(1, asciiOps "SV_Position", 3)   // !2
+    w.Record(2, [ 1UL; 3UL ], 3)             // !3 = 0
+    w.Record(2, [ 1UL; 4UL ], 3)             // !4 = 1
+    w.Record(2, [ 1UL; 5UL ], 3)             // !5 = 4
+    w.Record(2, [ 1UL; 7UL ], 3)             // !6 = 6
+    w.Record(2, [ 1UL; 8UL ], 3)             // !7 = 9 (F32)
+    w.Record(2, [ 6UL; 0UL ], 3)             // !8 = @dxil_simple_vs
+    w.Record(3, [ 4UL ], 3)                  // !9 = !{ 0 }
+    // Input 0: POSITION float4 at reg 0
+    w.Record(3, [ 4UL; 2UL; 8UL; 4UL; 10UL; 4UL; 5UL; 6UL; 4UL; 4UL ], 3) // !10
+    w.Record(3, [ 11UL ], 3)                 // !11 = inputs
+    // Output 0: SV_Position float4 at reg 0 (sysInterp/kind=3 -> Position)
+    w.Record(3, [ 4UL; 3UL; 8UL; 7UL; 10UL; 4UL; 5UL; 6UL; 4UL; 4UL ], 3) // !12
+    w.Record(3, [ 13UL ], 3)                 // !13 = outputs
+    w.Record(3, [ 12UL; 14UL; 0UL ], 3)      // !14 = signatures
+    w.Record(3, [ 9UL; 0UL; 15UL; 0UL; 0UL ], 3) // !15 = entryPoint
+    w.Record(3, [ 1UL; 7UL; 4UL ], 3)        // !16 = shaderModel ("vs", 6, 0)
+    w.Record(4, asciiOps "dx.shaderModel", 3)
+    w.Record(10, [ 16UL ], 3)
+    w.Record(4, asciiOps "dx.entryPoints", 3)
+    w.Record(10, [ 15UL ], 3)
+    w.EndBlock(mdSz, 3)
+
+    let fnSz = w.EnterSubblock(12, 3, 3)
+    w.Record(1, [ 1UL ], 3)
+    // 15..17: load x, y, z from input 0
+    w.Record(34, [ 0UL; 0UL; 1UL; 5UL; 3UL; 3UL; 9UL; 3UL ], 3)  // 15: x
+    w.Record(34, [ 0UL; 0UL; 1UL; 5UL; 3UL; 3UL; 10UL; 3UL ], 3) // 16: y
+    w.Record(34, [ 0UL; 0UL; 1UL; 5UL; 3UL; 3UL; 11UL; 3UL ], 3) // 17: z
+    // 18: scale = 2.0 * 1.0 (uniform constant -> folded by SimtOpt!)
+    w.Record(2, [ 13UL; 14UL; uint64 BinOpMul ], 3)
+    // 19: sx = x * scale
+    w.Record(2, [ 15UL; 18UL; uint64 BinOpMul ], 3)
+    // storeOutput(5, 0, 0, col, val)
+    w.Record(34, [ 0UL; 0UL; 2UL; 6UL; 3UL; 3UL; 9UL; 19UL ], 3)
+    w.Record(34, [ 0UL; 0UL; 2UL; 6UL; 3UL; 3UL; 10UL; 16UL ], 3)
+    w.Record(34, [ 0UL; 0UL; 2UL; 6UL; 3UL; 3UL; 11UL; 17UL ], 3)
+    w.Record(34, [ 0UL; 0UL; 2UL; 6UL; 3UL; 3UL; 12UL; 14UL ], 3)
+    w.Record(10, [], 3)
+    w.EndBlock(fnSz, 3)
+
+    w.EndBlock(modSz, 2)
+    wrapDxbcDxil 1 6 0 (w.ToArray()) Option.None Option.None
+
 // =============================================================================
 // 2. Helper: locate tests/fixtures/air
 // =============================================================================
 
-let private airFixturesDir () : string =
+let internal airFixturesDir () : string =
     let rec walk (d: string) : string =
         if isNull d then ""
         else

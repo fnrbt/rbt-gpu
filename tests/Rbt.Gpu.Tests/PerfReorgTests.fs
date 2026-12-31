@@ -7,10 +7,13 @@ module Gpu.PerfReorgTests
 //   - VirglGpu1 zero-alloc packet scan & O(1) resource ID deduplication
 
 open System
+open System.IO
 open System.Diagnostics
 open System.Collections.Generic
 open Gpu.Ir
 open Gpu.Virgl
+open Gpu.SimtOpt
+open Rbt.Compiler.Core
 open Rbt.Gpu.Device
 open Rbt.Gpu.Virgl
 open Rbt.Gpu.VirglGpu1
@@ -705,10 +708,472 @@ let private testVenusLiveIntelVulkanReplay () : Result<unit, string> =
                 Error (sprintf "expected 3 direct SPIR-V modules (CS+VS+FS), got %d" replay.ValidatedSpirVModules)
             else Ok ()
 
+// =============================================================================
+// Phase 3 — Interleaved GPU SIMT Passes (SimtOpt) & Full 6-Frontend Stress
+// =============================================================================
+
+let private verifyMultiBackend (tag: string) (k: Kernel) (alsoAmdGcn3: bool) : Result<unit, string> =
+    match Gpu.Ir.Validate.kernel k with
+    | Error e -> Error (sprintf "%s Validate: %s" tag e)
+    | Ok () ->
+        match Gpu.SpirV.emit k with
+        | Error e -> Error (sprintf "%s SpirV: %s" tag e)
+        | Ok spv when spv.Length < 5 || spv.[0] <> 0x07230203u -> Error (sprintf "%s bad SpirV magic" tag)
+        | Ok _ ->
+            match Gpu.Agx.AgxCompiler.compileKernel Gpu.Agx.AgxIsa.AgxGen.G13G k with
+            | Error e -> Error (sprintf "%s AgxIsa: %s" tag e)
+            | Ok agx when agx.CodeBytes.Length = 0 -> Error (sprintf "%s empty AgxIsa" tag)
+            | Ok _ ->
+                match Rbt.Gpu.Metal.MslCompiler.compile k with
+                | Error e -> Error (sprintf "%s Msl: %s" tag e)
+                | Ok msl when String.IsNullOrWhiteSpace msl.Source -> Error (sprintf "%s empty Msl" tag)
+                | Ok _ ->
+                    if alsoAmdGcn3 then
+                        match Gpu.AmdBackend.compile Gpu.AmdGcn3.Target.Gcn3 k with
+                        | Error e -> Error (sprintf "%s AmdGcn3: %s" tag e)
+                        | Ok gcn when gcn.Words.Length = 0 -> Error (sprintf "%s empty AmdGcn3" tag)
+                        | Ok _ -> Ok ()
+                    else Ok ()
+
+/// Phase 3A: Unit test for Divergence.analyze, Scalarize.hoistUniforms, ExecMask.lowerStructured,
+/// and interleaved Rbt.Compiler.Core.Opt (constProp + computeLiveInstrs DCE).
+let private testSimtPassesUnit () : Result<unit, string> =
+    let b = Builder()
+    let tid = b.Fresh() in b.Emit(Instr.LoadBuiltin(tid, Scalar I32, Builtin.GlobalInvocationIdX))
+    let wgid = b.Fresh() in b.Emit(Instr.LoadBuiltin(wgid, Scalar I32, Builtin.WorkgroupIdX))
+    let four = b.Fresh() in b.Emit(Instr.Const(four, Scalar I32, CI32 4))
+    let off = b.Fresh() in b.Emit(Instr.Bin(off, Scalar I32, BinOp.Mul, tid, four))
+    let x = b.Fresh() in b.Emit(Instr.LoadBuffer(x, Scalar F32, 0, off))
+    let y = b.Fresh() in b.Emit(Instr.LoadBuffer(y, Scalar F32, 1, off))
+    let uVec = b.Fresh() in b.Emit(Instr.LoadUniform(uVec, Vec(F32, 4), 0, 0))
+    let alpha = b.Fresh() in b.Emit(Instr.Extract(alpha, Scalar F32, uVec, 0))
+    // Dead foldable constant math (should be folded by Core.Opt.constProp and removed by DCE!)
+    let c10 = b.Fresh() in b.Emit(Instr.Const(c10, Scalar I32, CI32 10))
+    let c20 = b.Fresh() in b.Emit(Instr.Const(c20, Scalar I32, CI32 20))
+    let deadSum = b.Fresh() in b.Emit(Instr.Bin(deadSum, Scalar I32, BinOp.Add, c10, c20))
+    let deadMul = b.Fresh() in b.Emit(Instr.Bin(deadMul, Scalar I32, BinOp.Mul, deadSum, four))
+    ignore deadMul
+
+    let resSlot = b.Fresh() in b.Emit(Instr.AllocLocal(resSlot, Scalar F32))
+    let cZero = b.Fresh() in b.Emit(Instr.Const(cZero, Scalar I32, CI32 0))
+    let cSixteen = b.Fresh() in b.Emit(Instr.Const(cSixteen, Scalar I32, CI32 16))
+    let cThree = b.Fresh() in b.Emit(Instr.Const(cThree, Scalar F32, CF32 3.0f))
+    let cOne = b.Fresh() in b.Emit(Instr.Const(cOne, Scalar F32, CF32 1.0f))
+    let cTwo = b.Fresh() in b.Emit(Instr.Const(cTwo, Scalar F32, CF32 2.0f))
+
+    // Uniform branch: if (wgid == 0) { ... } -> ExecMask emits UniformBranch (zero EXEC push/pop!)
+    let uniCond = b.Fresh() in b.Emit(Instr.Bin(uniCond, Scalar Bool, BinOp.Eq, wgid, cZero))
+    // Divergent branch: if (tid > 16) { uHoist = alpha * 3.0 + 1.0; res = x * uHoist } else { res = y * 2.0 }
+    let divCond = b.Fresh() in b.Emit(Instr.Bin(divCond, Scalar Bool, BinOp.Gt, tid, cSixteen))
+
+    let uHoist1 = b.Fresh()
+    let uHoist2 = b.Fresh()
+    let tVal = b.Fresh()
+    let thenBlk = {
+        Instrs = [
+            Instr.Bin(uHoist1, Scalar F32, BinOp.Mul, alpha, cThree)
+            Instr.Bin(uHoist2, Scalar F32, BinOp.Add, uHoist1, cOne)
+            Instr.Bin(tVal, Scalar F32, BinOp.Mul, x, uHoist2)
+            Instr.StoreLocal(resSlot, tVal)
+        ]
+    }
+    let eVal = b.Fresh()
+    let elseBlk = {
+        Instrs = [
+            Instr.Bin(eVal, Scalar F32, BinOp.Mul, y, cTwo)
+            Instr.StoreLocal(resSlot, eVal)
+        ]
+    }
+    let outerThen = { Instrs = [ Instr.If(divCond, thenBlk, elseBlk) ] }
+    b.Emit(Instr.If(uniCond, outerThen, { Instrs = [] }))
+    let outV = b.Fresh()
+    b.Emit(Instr.LoadLocal(outV, Scalar F32, resSlot))
+    b.Emit(Instr.StoreBuffer(2, off, outV))
+    b.Emit(Instr.Return)
+
+    let k : Kernel = {
+        Name = "simt_unit_test"; Stage = Stage.Compute(64, 1, 1)
+        Inputs = []; Outputs = []
+        Uniforms = [ { Set = 0; Binding = 0; Ty = Vec(F32, 4); Name = "u" } ]
+        Buffers = [
+            { Binding = 0; ElementTy = Scalar F32; Name = "x" }
+            { Binding = 1; ElementTy = Scalar F32; Name = "y" }
+            { Binding = 2; ElementTy = Scalar F32; Name = "out" }
+        ]
+        Textures = []; SharedBytes = 0; Body = b.Take(); NextId = b.NextId
+    }
+
+    match SimtOpt.optimizeIr k with
+    | Error e -> Error e
+    | Ok r ->
+        let div = r.Divergence
+        let sc = r.Scalarize
+        let em = r.ExecMask
+        if not (DenseBitset.contains div.DivergentValues (VRegId.ofIndex tid)) then
+            Error "expected GlobalInvocationIdX to be divergent"
+        elif not (DenseBitset.contains div.UniformValues (VRegId.ofIndex wgid)) then
+            Error "expected WorkgroupIdX to be uniform"
+        elif not (DenseBitset.contains div.UniformValues (VRegId.ofIndex alpha)) then
+            Error "expected uniform load extract alpha to be uniform"
+        elif not (DenseBitset.contains div.DivergentValues (VRegId.ofIndex outV)) then
+            Error "expected local loaded after divergent branch store to be divergent"
+        elif sc.HoistedInstrCount < 2 then
+            Error (sprintf "expected >= 2 uniform instructions hoisted out of divergent If, got %d" sc.HoistedInstrCount)
+        elif sc.SgprsAllocated <= 0 || sc.VgprReductionPct <= 0.0 then
+            Error (sprintf "expected positive SGPR allocation & VGPR reduction, got sgprs=%d pct=%.1f%%" sc.SgprsAllocated sc.VgprReductionPct)
+        elif em.UniformBranches <> 1 || em.DivergentBranches <> 1 || em.MaxExecNestDepth <> 1 then
+            Error (sprintf "expected 1 uniform + 1 divergent branch (depth 1), got uni=%d div=%d depth=%d" em.UniformBranches em.DivergentBranches em.MaxExecNestDepth)
+        elif r.ConstsFolded < 2 || r.DeadInstrsRemoved < 2 then
+            Error (sprintf "expected const folding & DCE removals, got folded=%d dead=%d" r.ConstsFolded r.DeadInstrsRemoved)
+        else
+            verifyMultiBackend "simt_unit" r.Kernel false
+
+/// Phase 3B: Full Stress Test across ALL 6 Frontends (AIR 7 real Apple M1 .metallibs,
+/// DXIL SM 6.0 VS+PS+CS, D3D9 SM 3.0, DXBC SM 4/5, TGSI, SPIR-V) through SimtOpt ->
+/// SpirV + AgxIsa + Msl + AmdGcn3!
+let private testAll6FrontendsStressThroughSimtOpt () : Result<unit, string> =
+    let dir = BitcodeDxilAirTests.airFixturesDir ()
+    if dir = "" then Error "could not locate tests/fixtures/air"
+    else
+        let results = ResizeArray<string * SimtOptResult>()
+        let mutable err : string option = Option.None
+
+        let runShader (label: string) (k: Kernel) (checkAmdGcn3: bool) =
+            if err.IsNone then
+                match SimtOpt.optimizeIr k with
+                | Error e -> err <- Some (sprintf "%s SimtOpt failed: %s" label e)
+                | Ok r ->
+                    match verifyMultiBackend label r.Kernel checkAmdGcn3 with
+                    | Error e -> err <- Some e
+                    | Ok () -> results.Add(label, r)
+
+        // 1. Apple Metal AIR (AirReader) — ALL 7 real Apple M1 .metallib fixtures (9 entry points!)
+        let airFiles = [
+            "01_triangle.metallib"
+            "02_tex_quad.metallib"
+            "03_pbr_math.metallib"
+            "04_saxpy.metallib"
+            "05_matmul_tg.metallib"
+            "06_simd_sum.metallib"
+            "07_vadd_branch.metallib"
+        ]
+        for fname in airFiles do
+            if err.IsNone then
+                let bs = File.ReadAllBytes(Path.Combine(dir, fname))
+                match Gpu.AirReader.decodeAllWithLocalSize bs (64, 1, 1) with
+                | Error e -> err <- Some (sprintf "AIR %s: %s" fname e)
+                | Ok ks ->
+                    for k in ks do
+                        runShader (sprintf "AIR/%s:%s" fname k.Name) k false
+
+        // 2. D3D12 DXIL SM 6.0 (DxilReader) — VS + PS + CS
+        if err.IsNone then
+            match Gpu.DxilReader.decode (BitcodeDxilAirTests.buildDxilSimpleVs ()),
+                  Gpu.DxilReader.decode (BitcodeDxilAirTests.buildDxilSamplePs ()),
+                  Gpu.DxilReader.decode (BitcodeDxilAirTests.buildDxilSaxpyCompute true) with
+            | Ok vsK, Ok psK, Ok csK ->
+                runShader "DXIL/sm6_vs" vsK false
+                runShader "DXIL/sm6_ps" psK false
+                runShader "DXIL/sm6_cs_saxpy" csK false
+            | Error e, _, _ -> err <- Some ("DXIL VS: " + e)
+            | _, Error e, _ -> err <- Some ("DXIL PS: " + e)
+            | _, _, Error e -> err <- Some ("DXIL CS: " + e)
+
+        // 3. D3D9 SM 3.0 (D3D9Reader) — PS 3.0 mul/add with constant c0
+        if err.IsNone then
+            let d3d9Words = [|
+                0xFFFF0300u // ps_3_0
+                0x0200001Fu; 0x80000005u; 0x900F0000u // dcl_texcoord0 v0.xyzw
+                0x03000005u; 0x800F0800u; 0x90E40000u; 0xA0E40000u // mul oC0, v0, c0
+                0x0000FFFFu // end
+            |]
+            let d3d9Bytes = Array.zeroCreate<byte> (d3d9Words.Length * 4)
+            Buffer.BlockCopy(d3d9Words, 0, d3d9Bytes, 0, d3d9Bytes.Length)
+            match Gpu.D3D9Reader.decodeBytes d3d9Bytes with
+            | Error e -> err <- Some ("D3D9: " + e)
+            | Ok k -> runShader "D3D9/ps_3_0" k false
+
+        // 4. DXBC SM 4/5 (DxbcReader) — minimal valid DXBC pixel shader container (o0 = v0 * cb0[0])
+        if err.IsNone then
+            let buildMinimalDxbcPs () =
+                // SHDR token stream: ps_4_0, dcl_constantbuffer cb0[1], dcl_input_ps linear v0.xyzw,
+                // dcl_output o0.xyzw, mul o0.xyzw, v0.xyzw, cb0[0].xyzw, ret
+                let op0 (opc: uint32) (len: uint32) = (opc &&& 0x7FFu) ||| ((len &&& 0x7Fu) <<< 24)
+                let shdrWords = [|
+                    0x00000040u // ps_4_0 (type=0, major=4, minor=0)
+                    0u          // length placeholder
+                    // dcl_constantbuffer cb0[1], immediateIndexed (opc=89, len=4)
+                    op0 89u 4u; 0x00208E46u; 0u; 1u
+                    // dcl_input_ps linear (2) v0.xyzw (opc=98, len=3)
+                    (op0 98u 3u) ||| (2u <<< 11); 0x001010F2u; 0u
+                    // dcl_output o0.xyzw (opc=101, len=3)
+                    op0 101u 3u; 0x001020F2u; 0u
+                    // mul o0.xyzw, v0.xyzw, cb0[0].xyzw (opc=56, len=8)
+                    op0 56u 8u
+                    0x001020F2u; 0u          // dst o0.xyzw
+                    0x00101E46u; 0u          // src0 v0.xyzw
+                    0x00208E46u; 0u; 0u      // src1 cb0[0].xyzw
+                    // ret (opc=62, len=1)
+                    op0 62u 1u
+                |]
+                shdrWords.[1] <- uint32 shdrWords.Length
+                let shdrBytes = Array.zeroCreate<byte> (shdrWords.Length * 4)
+                Buffer.BlockCopy(shdrWords, 0, shdrBytes, 0, shdrBytes.Length)
+                // Build ISGN (1 elem: COLOR0 mask 0xF reg 0) & OSGN (1 elem: SV_Target0 mask 0xF reg 0)
+                let mkSgn (semName: string) (sysVal: uint32) =
+                    let nameOff = 8 + 24
+                    let nameBytes = System.Text.Encoding.ASCII.GetBytes(semName + "\000")
+                    let total = (nameOff + nameBytes.Length + 3) &&& ~~~3
+                    let b = Array.zeroCreate<byte> total
+                    Gpu.RbtCompat.writeU32LE b 0 1u
+                    Gpu.RbtCompat.writeU32LE b 4 8u
+                    Gpu.RbtCompat.writeU32LE b 8 (uint32 nameOff)
+                    Gpu.RbtCompat.writeU32LE b 12 0u
+                    Gpu.RbtCompat.writeU32LE b 16 sysVal
+                    Gpu.RbtCompat.writeU32LE b 20 3u // float32
+                    Gpu.RbtCompat.writeU32LE b 24 0u // reg 0
+                    b.[28] <- 0x0Fuy; b.[29] <- 0x0Fuy
+                    Array.blit nameBytes 0 b nameOff nameBytes.Length
+                    b
+                let chunks = [| ("ISGN", mkSgn "COLOR" 0u); ("OSGN", mkSgn "SV_Target" 0u); ("SHDR", shdrBytes) |]
+                let hdrLen = 32 + chunks.Length * 4
+                let mutable total = hdrLen
+                let offs = Array.zeroCreate<uint32> chunks.Length
+                for i = 0 to chunks.Length - 1 do
+                    offs.[i] <- uint32 total
+                    total <- total + 8 + (snd chunks.[i]).Length
+                let out = Array.zeroCreate<byte> total
+                out.[0] <- byte 'D'; out.[1] <- byte 'X'; out.[2] <- byte 'B'; out.[3] <- byte 'C'
+                Gpu.RbtCompat.writeU32LE out 20 1u
+                Gpu.RbtCompat.writeU32LE out 24 (uint32 total)
+                Gpu.RbtCompat.writeU32LE out 28 (uint32 chunks.Length)
+                for i = 0 to chunks.Length - 1 do Gpu.RbtCompat.writeU32LE out (32 + i * 4) offs.[i]
+                for i = 0 to chunks.Length - 1 do
+                    let (tag, payload) = chunks.[i]
+                    let o = int offs.[i]
+                    out.[o] <- byte tag.[0]; out.[o + 1] <- byte tag.[1]; out.[o + 2] <- byte tag.[2]; out.[o + 3] <- byte tag.[3]
+                    Gpu.RbtCompat.writeU32LE out (o + 4) (uint32 payload.Length)
+                    Array.blit payload 0 out (o + 8) payload.Length
+                out
+            match Gpu.DxbcReader.decodeBytes (buildMinimalDxbcPs ()) with
+            | Error e -> err <- Some ("DXBC: " + e)
+            | Ok k -> runShader "DXBC/ps_4_0" k false
+
+        // 5. Gallium TGSI (TgsiReader) — fragment shader with CONST + IN
+        if err.IsNone then
+            let tgsi = """FRAG
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL OUT[0], COLOR
+DCL CONST[1][0]
+DCL TEMP[0]
+0: MUL TEMP[0], IN[0], CONST[1][0]
+1: MOV OUT[0], TEMP[0]
+2: END
+"""
+            match Gpu.TgsiReader.read Stage.Fragment tgsi with
+            | Error e -> err <- Some ("TGSI: " + e)
+            | Ok k -> runShader "TGSI/frag_ubo" k false
+
+        // 6. SPIR-V (SpirVReader) — pointwise wave64 compute vadd (also verifies AmdGcn3 backend!)
+        if err.IsNone then
+            let b = Builder()
+            let tid = b.Fresh() in b.Emit(Instr.LoadBuiltin(tid, Scalar I32, Builtin.GlobalInvocationIdX))
+            let four = b.Fresh() in b.Emit(Instr.Const(four, Scalar I32, CI32 4))
+            let off = b.Fresh() in b.Emit(Instr.Bin(off, Scalar I32, BinOp.Mul, tid, four))
+            let a = b.Fresh() in b.Emit(Instr.LoadBuffer(a, Scalar F32, 0, off))
+            let bv = b.Fresh() in b.Emit(Instr.LoadBuffer(bv, Scalar F32, 1, off))
+            let sum = b.Fresh() in b.Emit(Instr.Bin(sum, Scalar F32, BinOp.Add, a, bv))
+            b.Emit(Instr.StoreBuffer(2, off, sum))
+            b.Emit(Instr.Return)
+            let vaddK : Kernel = {
+                Name = "spv_vadd"; Stage = Stage.Compute(64, 1, 1)
+                Inputs = []; Outputs = []; Uniforms = []
+                Buffers = [
+                    { Binding = 0; ElementTy = Scalar F32; Name = "a" }
+                    { Binding = 1; ElementTy = Scalar F32; Name = "b" }
+                    { Binding = 2; ElementTy = Scalar F32; Name = "c" }
+                ]
+                Textures = []; SharedBytes = 0; Body = b.Take(); NextId = b.NextId
+            }
+            // Verify AmdGcn3 directly on SimtOpt-optimized pointwise compute kernel AND SpirVReader roundtrip!
+            runShader "IR/vadd_f32_gcn3" vaddK true
+            match Gpu.SpirV.emit vaddK |> Result.bind Gpu.SpirVReader.decode with
+            | Error e -> err <- Some ("SPIR-V roundtrip: " + e)
+            | Ok rtK -> runShader "SPIRV/vadd_f32" rtK false
+
+        match err with
+        | Some e -> Error e
+        | Option.None ->
+            printfn "    [Phase 3 SimtOpt across ALL 6 Frontends (%d shaders -> SpirV + AgxIsa + Msl + AmdGcn3)]" results.Count
+            let mutable totalBaseVgprs = 0
+            let mutable totalOptVgprs = 0
+            let mutable totalSgprs = 0
+            for (name, r) in results do
+                totalBaseVgprs <- totalBaseVgprs + r.Scalarize.BaselineVgprs
+                totalOptVgprs <- totalOptVgprs + r.Scalarize.OptimizedVgprs
+                totalSgprs <- totalSgprs + r.Scalarize.SgprsAllocated
+                printfn "      %-38s | uni=%2d div=%2d | VGPR %3d->%3d (SGPR=%2d, -%4.1f%%) | exec(divBr=%d uniBr=%d nest=%d) | fold=%d dce=%d"
+                    name r.Divergence.UniformCount r.Divergence.DivergentCount
+                    r.Scalarize.BaselineVgprs r.Scalarize.OptimizedVgprs r.Scalarize.SgprsAllocated r.Scalarize.VgprReductionPct
+                    r.ExecMask.DivergentBranches r.ExecMask.UniformBranches r.ExecMask.MaxExecNestDepth
+                    r.ConstsFolded r.DeadInstrsRemoved
+            let aggPct = if totalBaseVgprs > 0 then 100.0 * float (totalBaseVgprs - totalOptVgprs) / float totalBaseVgprs else 0.0
+            printfn "      TOTAL (%d shaders): VGPRs %d -> %d (SGPRs=%d, -%.1f%% VGPR reduction!)" results.Count totalBaseVgprs totalOptVgprs totalSgprs aggPct
+            if results.Count < 16 then
+                Error (sprintf "expected >= 16 shaders across all 6 frontends, got %d" results.Count)
+            elif totalSgprs <= 0 || aggPct < 10.0 then
+                Error (sprintf "expected >= 10%% aggregate VGPR reduction across corpus, got %.1f%%" aggPct)
+            else Ok ()
+
+/// Phase 3C: Live Intel Arrow Lake Vulkan bit-exact semantic preservation test BEFORE vs AFTER
+/// `SimtOpt.optimizeIr` on real Apple M1 `.metallib` (`04_saxpy`, `07_vadd_branch`) AND DXIL SM 6.0 CS SAXPY!
+let private testSimtOptLiveIntelVulkanBitExact () : Result<unit, string> =
+    let dir = BitcodeDxilAirTests.airFixturesDir ()
+    if dir = "" then Error "could not locate tests/fixtures/air"
+    else
+        let saxpyBs = File.ReadAllBytes(Path.Combine(dir, "04_saxpy.metallib"))
+        let branchBs = File.ReadAllBytes(Path.Combine(dir, "07_vadd_branch.metallib"))
+        match Gpu.AirReader.decodeWithLocalSize saxpyBs (Some "saxpy_cs") (64, 1, 1),
+              Gpu.AirReader.decodeWithLocalSize branchBs (Some "vadd_branch") (64, 1, 1),
+              Gpu.DxilReader.decode (BitcodeDxilAirTests.buildDxilSaxpyCompute true) with
+        | Error e, _, _ -> Error ("AIR saxpy: " + e)
+        | _, Error e, _ -> Error ("AIR branch: " + e)
+        | _, _, Error e -> Error ("DXIL saxpy: " + e)
+        | Ok airSaxpy, Ok airBranch, Ok dxilSaxpy ->
+            match SimtOpt.optimizeIr airSaxpy, SimtOpt.optimizeIr airBranch, SimtOpt.optimizeIr dxilSaxpy with
+            | Error e, _, _ -> Error ("SimtOpt airSaxpy: " + e)
+            | _, Error e, _ -> Error ("SimtOpt airBranch: " + e)
+            | _, _, Error e -> Error ("SimtOpt dxilSaxpy: " + e)
+            | Ok airSaxpyOpt, Ok airBranchOpt, Ok dxilSaxpyOpt ->
+                match VulkanDevice.create () with
+                | Error e -> Error ("Intel Vulkan: " + e)
+                | Ok dev ->
+                    use dev = dev
+                    let n = 64
+                    let byteLen = uint64 (n * 4)
+                    let xs = Array.init n (fun i -> float32 (i + 1) * 0.5f)
+                    let ys = Array.init n (fun i -> float32 (n - i) * 0.25f)
+                    let f2b (fs: float32[]) =
+                        let b = Array.zeroCreate<byte> (fs.Length * 4)
+                        Buffer.BlockCopy(fs, 0, b, 0, b.Length); b
+                    let b2f (bs: byte[]) =
+                        let f = Array.zeroCreate<float32> (bs.Length / 4)
+                        Buffer.BlockCopy(bs, 0, f, 0, bs.Length); f
+
+                    let runUbo3Buf (k: Kernel) (uSlot: uint32) (xSlot: uint32) (ySlot: uint32) (oSlot: uint32) (alpha: float32) =
+                        let sm = dev.CreateShaderModule { Source = IrKernel k; Label = k.Name } |> unwrap "sm"
+                        let bgl = dev.CreateBindGroupLayout {
+                            Label = "bgl"
+                            Entries = [|
+                                { Binding = uSlot; Visibility = ShaderStage.Compute; Type = BindingType.UniformBuffer }
+                                { Binding = xSlot; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+                                { Binding = ySlot; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+                                { Binding = oSlot; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer false }
+                            |]
+                        }
+                        let pipe = dev.CreateComputePipeline { BindGroupLayouts = [| bgl |]; Shader = sm; EntryPoint = "main"; Label = "p" } |> unwrap "p"
+                        let sU = BufferUsage.Storage ||| BufferUsage.CopyDst ||| BufferUsage.CopySrc
+                        let bU = dev.CreateBuffer { Size = 256UL; Usage = BufferUsage.Uniform ||| BufferUsage.CopyDst; Label = "u" }
+                        let bX = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "x" }
+                        let bY = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "y" }
+                        let bO = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "o" }
+                        dev.WriteBuffer(bU, 0UL, f2b [| alpha; 0.0f; 0.0f; 0.0f |])
+                        dev.WriteBuffer(bX, 0UL, f2b xs)
+                        dev.WriteBuffer(bY, 0UL, f2b ys)
+                        let bg = dev.CreateBindGroup {
+                            Layout = bgl; Label = "bg"
+                            Entries = [|
+                                { Binding = uSlot; Resource = BufferBinding(bU, 0UL, 256UL) }
+                                { Binding = xSlot; Resource = BufferBinding(bX, 0UL, byteLen) }
+                                { Binding = ySlot; Resource = BufferBinding(bY, 0UL, byteLen) }
+                                { Binding = oSlot; Resource = BufferBinding(bO, 0UL, byteLen) }
+                            |]
+                        }
+                        let enc = dev.CreateCommandEncoder()
+                        let pass = enc.BeginComputePass k.Name
+                        pass.SetPipeline pipe; pass.SetBindGroup(0u, bg); pass.DispatchWorkgroups(1u, 1u, 1u); pass.End()
+                        let f = dev.Submit [| enc.Finish() |]
+                        if not (dev.WaitFence(f, 5_000_000_000UL)) then failwith "Vulkan timeout"
+                        let outB = Array.zeroCreate<byte> (int byteLen)
+                        dev.ReadBuffer(bO, 0UL, outB)
+                        b2f outB
+
+                    let run3Buf (k: Kernel) =
+                        let sm = dev.CreateShaderModule { Source = IrKernel k; Label = k.Name } |> unwrap "sm"
+                        let bgl = dev.CreateBindGroupLayout {
+                            Label = "bgl"
+                            Entries = [|
+                                { Binding = 0u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+                                { Binding = 1u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer true }
+                                { Binding = 2u; Visibility = ShaderStage.Compute; Type = BindingType.StorageBuffer false }
+                            |]
+                        }
+                        let pipe = dev.CreateComputePipeline { BindGroupLayouts = [| bgl |]; Shader = sm; EntryPoint = "main"; Label = "p" } |> unwrap "p"
+                        let sU = BufferUsage.Storage ||| BufferUsage.CopyDst ||| BufferUsage.CopySrc
+                        let bX = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "x" }
+                        let bY = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "y" }
+                        let bO = dev.CreateBuffer { Size = byteLen; Usage = sU; Label = "o" }
+                        dev.WriteBuffer(bX, 0UL, f2b xs)
+                        dev.WriteBuffer(bY, 0UL, f2b ys)
+                        let bg = dev.CreateBindGroup {
+                            Layout = bgl; Label = "bg"
+                            Entries = [|
+                                { Binding = 0u; Resource = BufferBinding(bX, 0UL, byteLen) }
+                                { Binding = 1u; Resource = BufferBinding(bY, 0UL, byteLen) }
+                                { Binding = 2u; Resource = BufferBinding(bO, 0UL, byteLen) }
+                            |]
+                        }
+                        let enc = dev.CreateCommandEncoder()
+                        let pass = enc.BeginComputePass k.Name
+                        pass.SetPipeline pipe; pass.SetBindGroup(0u, bg); pass.DispatchWorkgroups(1u, 1u, 1u); pass.End()
+                        let f = dev.Submit [| enc.Finish() |]
+                        if not (dev.WaitFence(f, 5_000_000_000UL)) then failwith "Vulkan timeout"
+                        let outB = Array.zeroCreate<byte> (int byteLen)
+                        dev.ReadBuffer(bO, 0UL, outB)
+                        b2f outB
+
+                    let bitExact (name: string) (a: float32[]) (b: float32[]) =
+                        let mutable diffs = 0
+                        for i = 0 to a.Length - 1 do
+                            if BitConverter.SingleToInt32Bits a.[i] <> BitConverter.SingleToInt32Bits b.[i] then
+                                diffs <- diffs + 1
+                        if diffs > 0 then Error (sprintf "%s before/after SimtOpt differed in %d/%d lanes" name diffs a.Length)
+                        else Ok ()
+
+                    let a1Before = runUbo3Buf airSaxpy 0u 1u 2u 3u 2.75f
+                    let a1After  = runUbo3Buf airSaxpyOpt.Kernel 0u 1u 2u 3u 2.75f
+                    let a2Before = run3Buf airBranch
+                    let a2After  = run3Buf airBranchOpt.Kernel
+                    let d1Before =
+                        runUbo3Buf dxilSaxpy
+                            (uint32 (Gpu.DxilReader.constantBinding 0))
+                            (uint32 (Gpu.DxilReader.uavBinding 0))
+                            (uint32 (Gpu.DxilReader.uavBinding 1))
+                            (uint32 (Gpu.DxilReader.uavBinding 2))
+                            3.25f
+                    let d1After =
+                        runUbo3Buf dxilSaxpyOpt.Kernel
+                            (uint32 (Gpu.DxilReader.constantBinding 0))
+                            (uint32 (Gpu.DxilReader.uavBinding 0))
+                            (uint32 (Gpu.DxilReader.uavBinding 1))
+                            (uint32 (Gpu.DxilReader.uavBinding 2))
+                            3.25f
+
+                    match bitExact "AIR/04_saxpy" a1Before a1After,
+                          bitExact "AIR/07_vadd_branch" a2Before a2After,
+                          bitExact "DXIL/sm6_saxpy" d1Before d1After with
+                    | Ok (), Ok (), Ok () ->
+                        printfn "    [Phase 3 Live Intel ARL Vulkan (%s) Before vs After SimtOpt]: BIT-EXACT (0/192 lane diffs across AIR saxpy, AIR vadd_branch, DXIL sm6_saxpy)" dev.DeviceName
+                        Ok ()
+                    | Error e, _, _ | _, Error e, _ | _, _, Error e -> Error e
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
     "perf_phase1_fused_parity_and_fail_closed", testFusedParityAndFailClosed
     "perf_phase1_virgl_ubo_ring_zero_alloc", testVirglUboRingZeroAlloc
     "perf_phase1_crysis_1400_draw_benchmark", testCrysis1400DrawBenchmark
     "perf_phase2_venus_ring_protocol_and_spirv_validation", testVenusRingProtocolAndSpirVValidation
     "perf_phase2_venus_live_intel_vulkan_replay", testVenusLiveIntelVulkanReplay
+    "perf_phase3_simt_divergence_scalarize_execmask_unit", testSimtPassesUnit
+    "perf_phase3_stress_all_6_frontends_air_dxil_d3d9_dxbc_tgsi_spirv", testAll6FrontendsStressThroughSimtOpt
+    "perf_phase3_simt_opt_live_intel_vulkan_bitexact_air_and_dxil", testSimtOptLiveIntelVulkanBitExact
 ]

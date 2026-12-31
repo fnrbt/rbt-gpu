@@ -989,6 +989,21 @@ let verifySpirvAndAllFrontends () : int64 =
             let d2 = match Gpu.DxilReader.decode [| 0x44uy; 0x58uy; 0x42uy; 0x43uy |] with | Error _ -> 1 | Ok _ -> 0
             let d3 = match Gpu.AirReader.decode [| 0x4Duy; 0x54uy; 0x4Cuy; 0x42uy |] with | Error _ -> 1 | Ok _ -> 0
             d1 + d2 + d3
+        // Exercise Phase 3 SimtOpt (Divergence + Scalarize + ExecMask + Core.Opt) & Phase 2 Venus protocol freestanding!
+        let simtAndVenusChecked =
+            let simtScore =
+                match Gpu.SimtOpt.optimizeIr ck with
+                | Ok r -> r.Scalarize.SgprsAllocated + r.AfterInstrCount
+                | Error _ -> -1
+            let vnRing = Gpu.VenusProtocol.VenusShmRing(4096)
+            let vnEnc = Gpu.VenusProtocol.VenusEncoder(vnRing)
+            vnEnc.CreateInstance(1UL, 1u <<< 22)
+            let vnBytes = vnRing.DrainPending()
+            let vnOk =
+                match Gpu.VenusProtocol.VenusDecoder.decodeStream vnBytes with
+                | Ok pkts -> pkts.Length
+                | Error _ -> 0
+            simtScore + vnOk
         // Exercise Mobile backend (validates IR + SPIR-V emit path on freestanding RBT-OS)
         let mobileChecked =
             match Gpu.Mobile.compile (Gpu.Mobile.Mali 0x7212u) ck with
@@ -1002,7 +1017,7 @@ let verifySpirvAndAllFrontends () : int64 =
             match Gpu.IrBinary.decode rgir with
             | Error _ -> -52L
             | Ok _ ->
-                int64 (spvScore + gc.Kernel.Body.Instrs.Length + wep.Kernel.Body.Instrs.Length + nv.Ptx.Length + rgir.Length + dxbcChecked + mobileChecked)
+                int64 (spvScore + gc.Kernel.Body.Instrs.Length + wep.Kernel.Body.Instrs.Length + nv.Ptx.Length + rgir.Length + dxbcChecked + mobileChecked + simtAndVenusChecked)
         | _ -> -53L
 
 let verifySoftwareGles3AndRender () : int64 =
