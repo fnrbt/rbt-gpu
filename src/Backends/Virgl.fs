@@ -1277,6 +1277,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
         // Track constant i32/u32 values, including sums and products of them, for
         // constant UBO offset folding. Frontends add member offsets separately.
         let constInt = Dictionary<ValueId, int>()
+        let aligned16 = HashSet<ValueId>()
 
         let uniformWidth = function
             | Scalar _ -> 1
@@ -1311,7 +1312,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
 
         // An offset that is negative, unaligned or too large reads as zero. Every
         // fetch uses a checked address, so none is ever outside the declaration.
-        let emitLoadUniformDynamic (dst: string) (ty: Ty) (set: int) (binding: int) (offR: string) =
+        let emitLoadUniformDynamic (dst: string) (ty: Ty) (set: int) (binding: int) (offR: string) (isAligned16: bool) =
             let slot = uniMap.[(set, binding)]
             let w = uniformWidth ty
             if slot >= 64 then failwith ("Virgl.TGSI: too many uniform buffers for a dynamic load from slot " + string slot)
@@ -1322,29 +1323,36 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 emit ("USHR " + ctl + ".z, " + byteAddress + ", " + (immU 4u) + ".xxxx")
                 emit ("UARL ADDR[0].x, " + ctl + ".zzzz")
                 emit ("MOV " + reg + ", CONST[" + string slot + "][ADDR[0].x]")
-            // ctl.x: offset is valid (the unsigned compare rejects negatives).
-            // ctl.y: the offset if valid, otherwise 0.
-            emit ("AND " + ctl + ".x, " + offR + ".xxxx, " + (immU 3u) + ".xxxx")
-            emit ("USEQ " + ctl + ".x, " + ctl + ".xxxx, " + (immU 0u) + ".xxxx")
-            emit ("USLT " + ctl + ".y, " + offR + ".xxxx, " + (immU (uint32 (maxUniformBytes - 4 * w + 1))) + ".xxxx")
-            emit ("AND " + ctl + ".x, " + ctl + ".xxxx, " + ctl + ".yyyy")
-            emit ("UCMP " + ctl + ".y, " + ctl + ".xxxx, " + offR + ".xxxx, " + (immU 0u) + ".xxxx")
-            fetch dst (ctl + ".yyyy")
-            if w > 1 then
-                // Fetch the vec4 holding the last component, which may be the same
-                // one. Lanes before the first component can only come from there.
-                let tail = allocTemp ()
-                let before = allocTemp ()
-                emit ("UADD " + ctl + ".z, " + ctl + ".yyyy, " + (immU (uint32 (4 * (w - 1)))) + ".xxxx")
-                fetch tail (ctl + ".zzzz")
-                emit ("AND " + ctl + ".z, " + ctl + ".yyyy, " + (immU 15u) + ".xxxx")
-                emit ("USLT " + before + ", " + (getImm ImmU32 [ "0"; "4"; "8"; "12" ]) + ", " + ctl + ".zzzz")
-                emit ("UCMP " + dst + ", " + before + ", " + tail + ", " + dst)
-            // Rotate the first component into lane x: by two lanes, then by one.
-            emit ("AND " + ctl + ".zw, " + ctl + ".yyyy, " + (getImm ImmU32 [ "8"; "8"; "8"; "4" ]))
-            emit ("UCMP " + dst + ", " + ctl + ".zzzz, " + dst + ".zwxy, " + dst)
-            emit ("UCMP " + dst + ", " + ctl + ".wwww, " + dst + ".yzwx, " + dst)
-            emit ("UCMP " + dst + (writeMask w) + ", " + ctl + ".xxxx, " + dst + ", " + (immU 0u))
+            if isAligned16 && w = 4 then
+                // Offset is provably 16-byte aligned (e.g., D3D9 row * 16): no vec4 straddle or lane rotation.
+                emit ("USLT " + ctl + ".x, " + offR + ".xxxx, " + (immU (uint32 (maxUniformBytes - 15))) + ".xxxx")
+                emit ("UCMP " + ctl + ".y, " + ctl + ".xxxx, " + offR + ".xxxx, " + (immU 0u) + ".xxxx")
+                fetch dst (ctl + ".yyyy")
+                emit ("UCMP " + dst + ", " + ctl + ".xxxx, " + dst + ", " + (immU 0u))
+            else
+                // ctl.x: offset is valid (the unsigned compare rejects negatives).
+                // ctl.y: the offset if valid, otherwise 0.
+                emit ("AND " + ctl + ".x, " + offR + ".xxxx, " + (immU 3u) + ".xxxx")
+                emit ("USEQ " + ctl + ".x, " + ctl + ".xxxx, " + (immU 0u) + ".xxxx")
+                emit ("USLT " + ctl + ".y, " + offR + ".xxxx, " + (immU (uint32 (maxUniformBytes - 4 * w + 1))) + ".xxxx")
+                emit ("AND " + ctl + ".x, " + ctl + ".xxxx, " + ctl + ".yyyy")
+                emit ("UCMP " + ctl + ".y, " + ctl + ".xxxx, " + offR + ".xxxx, " + (immU 0u) + ".xxxx")
+                fetch dst (ctl + ".yyyy")
+                if w > 1 then
+                    // Fetch the vec4 holding the last component, which may be the same
+                    // one. Lanes before the first component can only come from there.
+                    let tail = allocTemp ()
+                    let before = allocTemp ()
+                    emit ("UADD " + ctl + ".z, " + ctl + ".yyyy, " + (immU (uint32 (4 * (w - 1)))) + ".xxxx")
+                    fetch tail (ctl + ".zzzz")
+                    emit ("AND " + ctl + ".z, " + ctl + ".yyyy, " + (immU 15u) + ".xxxx")
+                    emit ("USLT " + before + ", " + (getImm ImmU32 [ "0"; "4"; "8"; "12" ]) + ", " + ctl + ".zzzz")
+                    emit ("UCMP " + dst + ", " + before + ", " + tail + ", " + dst)
+                // Rotate the first component into lane x: by two lanes, then by one.
+                emit ("AND " + ctl + ".zw, " + ctl + ".yyyy, " + (getImm ImmU32 [ "8"; "8"; "8"; "4" ]))
+                emit ("UCMP " + dst + ", " + ctl + ".zzzz, " + dst + ".zwxy, " + dst)
+                emit ("UCMP " + dst + ", " + ctl + ".wwww, " + dst + ".yzwx, " + dst)
+                emit ("UCMP " + dst + (writeMask w) + ", " + ctl + ".xxxx, " + dst + ", " + (immU 0u))
 
         let rec emitBlock (blk: Block) =
             for ins in blk.Instrs do
@@ -1469,7 +1477,7 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                 let dst = allocTemp ()
                 match constInt.TryGetValue offV with
                 | true, offBytes -> emitLoadUniform dst t set binding offBytes
-                | _ -> emitLoadUniformDynamic dst t set binding offR
+                | _ -> emitLoadUniformDynamic dst t set binding offR (aligned16.Contains offV)
                 setVal v dst t
 
             | Instr.LoadBuffer(v, t, binding, offV) ->
@@ -1771,6 +1779,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     | BinOp.Sub -> constInt.[v] <- a - b
                     | BinOp.Mul -> constInt.[v] <- a * b
                     | _ -> ()
+                | Scalar (I32 | U32), _, (true, b) when (op = BinOp.Mul && b % 16 = 0) || (op = BinOp.Shl && b >= 4) ->
+                    aligned16.Add v |> ignore
+                | Scalar (I32 | U32), (true, a), _ when op = BinOp.Mul && a % 16 = 0 ->
+                    aligned16.Add v |> ignore
                 | _ -> ()
 
             | Instr.Un(v, t, op, xV) ->

@@ -197,8 +197,10 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             let valid = e.Lt(e.Select(e.Ge(row,zero),row,count),count)
             let safe = e.Convert(U32,UnOp.FToU,e.Select(valid,row,zero))
             let offset = e.Mul(safe,e.Uint 16u)
+            usesConstants <- true
+            let data = e.Value(F32,fun v -> Instr.LoadUniformOffset(v,float4,0,constantBinding,offset.Id))
             let shadows = [for KeyValue(i,values) in floats -> struct(e.Eq(row,e.Float(float32 i)),values)]
-            let address = struct(valid,offset,shadows)
+            let address = struct(valid,data,shadows)
             addresses.Add(key,address)
             address
     let constant (s:Source) channel =
@@ -208,9 +210,8 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             | true,values -> e.Float(values[channel])
             | _ -> load (e.Uint(uint32 (16*s.Index + 4*channel)))
         | ValueSome relative ->
-            let struct(valid,offset,shadows) = relativeRow s.Index relative
-            let data = load (if channel = 0 then offset else e.Add(offset,e.Uint(uint32 (4*channel))))
-            let mutable x = e.Select(valid,data,e.Float 0f)
+            let struct(valid,data,shadows) = relativeRow s.Index relative
+            let mutable x = e.Select(valid,e.Extract(data.Id,channel),e.Float 0f)
             for struct(hit,values) in shadows do x <- e.Select(hit,e.Float(values[channel]),x)
             x
     let read (s:Source) lane : Value =
