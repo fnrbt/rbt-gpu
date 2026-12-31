@@ -293,7 +293,20 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
             err <- Some (sprintf "amd wgsl mul[%d]: expected %d got %d" i exp got.[i])
     match err with Some e -> Error e | Option.None -> Ok ()
 
+let private testIntelCflGt2PciIds () =
+    let gen9Ids = [| 0x1916; 0x5916; 0x5917; 0x3e91; 0x3e92; 0x3e96; 0x3e98; 0x3e9a; 0x3ea0 |]
+    let bad =
+        gen9Ids
+        |> Array.tryFind (fun did -> Rbt.Gpu.IntelTransport.tryGfxVersion did <> Some 900)
+    match bad with
+    | Some did -> Error (sprintf "expected Gen9 (900) for 8086:%04x" did)
+    | Option.None ->
+        if Rbt.Gpu.IntelTransport.tryGfxVersion 0x56a0 <> Option.None then
+            Error "Xe-HPG 8086:56a0 must not dispatch as Gen9/Xe-LP"
+        else Ok ()
+
 let tests : (string * (unit -> Result<unit, string>)) list = [
+    "hw_intel_cfl_gt2_pci_ids", testIntelCflGt2PciIds
     "hw_intel_gen8_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen8Device(Gen8EmuTransport()))
     "hw_intel_gen11_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelGen11Device(Gen11EmuTransport()))
     "hw_intel_dg2_ir_vadd_i32", fun () -> testDeviceIrVadd (new IntelXeHpgDevice(XeHpgEmuTransport()))

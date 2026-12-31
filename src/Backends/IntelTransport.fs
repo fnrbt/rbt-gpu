@@ -35,6 +35,19 @@ let private request fd (cmd: uint32) (arg: byte[]) =
         let err = Marshal.GetLastPInvokeError()
         raise (Win32Exception(err, sprintf "i915 ioctl 0x%08x: %s" number (Win32Exception(err).Message)))
 
+/// Maps a supported Intel i915 PCI device ID to its GfxVersion (900/1100/1200).
+/// Only integrated parts with the media walker, LLC and known thread limits are
+/// accepted; in particular Xe-HPG must never be dispatched as Xe-LP.
+let tryGfxVersion (did: int) : int option =
+    match did with
+    | 0x1916 | 0x5916 | 0x5917
+    | 0x3e91 | 0x3e92 | 0x3e96 | 0x3e98 | 0x3e9a | 0x3ea0 -> Some 900
+    | 0x8a52 -> Some 1100
+    | 0x4680 | 0x4682 | 0x4688 | 0x468a | 0x4690 | 0x4692 | 0x4693
+    | 0x46a6 | 0x46a8 | 0x46aa | 0x462a | 0x4626 | 0x4628 | 0x46b0 | 0x46b1
+    | 0x46b2 | 0x46b3 | 0x46c0 | 0x46c1 | 0x46c2 | 0x46c3 -> Some 1200
+    | _ -> Option.None
+
 let private identify fd =
     let name = Array.zeroCreate<byte> 16
     let version = Array.zeroCreate<byte> 64
@@ -50,15 +63,9 @@ let private identify fd =
         get answer 0
     if param 37 = 0 || param 17 = 0 then raise (NotSupportedException "i915 softpin and coherent LLC required")
     let did = param 4
-    // Only integrated parts with the media walker, LLC and known thread
-    // limits. In particular Xe-HPG must never be dispatched as Xe-LP.
-    match did with
-    | 0x1916 | 0x5916 | 0x5917 | 0x3ea0 -> 900, did
-    | 0x8a52 -> 1100, did
-    | 0x4680 | 0x4682 | 0x4688 | 0x468a | 0x4690 | 0x4692 | 0x4693
-    | 0x46a6 | 0x46a8 | 0x46aa | 0x462a | 0x4626 | 0x4628 | 0x46b0 | 0x46b1
-    | 0x46b2 | 0x46b3 | 0x46c0 | 0x46c1 | 0x46c2 | 0x46c3 -> 1200, did
-    | _ -> raise (NotSupportedException(sprintf "unsupported Intel PCI ID 8086:%04x" did))
+    match tryGfxVersion did with
+    | Some gfx -> gfx, did
+    | Option.None -> raise (NotSupportedException(sprintf "unsupported Intel PCI ID 8086:%04x" did))
 
 let private isaOffset = 0x6000
 
