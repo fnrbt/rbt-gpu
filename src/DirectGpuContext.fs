@@ -983,11 +983,12 @@ let verifySpirvAndAllFrontends () : int64 =
     else
         let glsl = "#version 300 es\nprecision mediump float;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(0.25, 0.5, 0.75, 1.0); }\n"
         let wgsl = "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }"
-        // Exercise DxbcReader (verifies DXBC header/chunk validation cleanly fails on short buffer)
+        // Exercise DxbcReader, DxilReader, and AirReader (verifies container validation cleanly fails on short buffer)
         let dxbcChecked =
-            match Gpu.DxbcReader.decodeBytes [| 0x44uy; 0x58uy; 0x42uy; 0x43uy |] with
-            | Error _ -> 1
-            | Ok _ -> 0
+            let d1 = match Gpu.DxbcReader.decodeBytes [| 0x44uy; 0x58uy; 0x42uy; 0x43uy |] with | Error _ -> 1 | Ok _ -> 0
+            let d2 = match Gpu.DxilReader.decode [| 0x44uy; 0x58uy; 0x42uy; 0x43uy |] with | Error _ -> 1 | Ok _ -> 0
+            let d3 = match Gpu.AirReader.decode [| 0x4Duy; 0x54uy; 0x4Cuy; 0x42uy |] with | Error _ -> 1 | Ok _ -> 0
+            d1 + d2 + d3
         // Exercise Mobile backend (validates IR + SPIR-V emit path on freestanding RBT-OS)
         let mobileChecked =
             match Gpu.Mobile.compile (Gpu.Mobile.Mali 0x7212u) ck with

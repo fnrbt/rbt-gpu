@@ -947,6 +947,7 @@ let private tests : Test list =
     @ [ for (n, f) in SemanticAuditRegressionTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in AgxTests.tests -> { Name = n; Run = f } ]
     @ [ for (n, f) in ComputeMlTests.tests -> { Name = n; Run = f } ]
+    @ [ for (n, f) in BitcodeDxilAirTests.tests -> { Name = n; Run = f } ]
 
 let runAll (filter: string) : int =
     let mutable failed = 0
