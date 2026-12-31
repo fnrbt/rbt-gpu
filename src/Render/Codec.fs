@@ -1658,11 +1658,266 @@ let private readCommand (decoders: ShaderDecoders) (r: Reader) : Command =
     | 0x0302us -> Command.WaitIdle
     | opcode -> bad ("unknown opcode " + opcode.ToString())
 
+// --- Streaming Zero-Alloc Decoder (Phase 1 Single-Pass Fused Fast Path) -----
+
+/// Typed callback sink for zero-alloc streaming decode: hot draw/state opcodes
+/// dispatch directly without allocating Command[] or Command DU instances.
+type ICommandSink =
+    abstract OnWriteBuffer : bufId: uint64 * offset: uint64 * grantIndex: int * isLast: bool -> unit
+    abstract OnBeginEncoder : isLast: bool -> unit
+    abstract OnFinish : cmdBufId: uint64 * isLast: bool -> unit
+    abstract OnEndRenderPass : isLast: bool -> unit
+    abstract OnEndComputePass : isLast: bool -> unit
+    abstract OnSetRenderPipeline : pipeId: uint64 * isLast: bool -> unit
+    abstract OnSetComputePipeline : pipeId: uint64 * isLast: bool -> unit
+    abstract OnSetBindGroup : slot: uint32 * groupId: uint64 * isLast: bool -> unit
+    abstract OnSetVertexBuffer : slot: uint32 * bufId: uint64 * offset: uint64 * isLast: bool -> unit
+    abstract OnSetIndexBuffer : bufId: uint64 * format: IndexFormat * offset: uint64 * isLast: bool -> unit
+    abstract OnSetViewport : x: float32 * y: float32 * w: float32 * h: float32 * near: float32 * far: float32 * isLast: bool -> unit
+    abstract OnSetScissorRect : x: uint32 * y: uint32 * w: uint32 * h: uint32 * isLast: bool -> unit
+    abstract OnSetBlendConstant : r: float32 * g: float32 * b: float32 * a: float32 * isLast: bool -> unit
+    abstract OnSetStencilReference : value: uint32 * isLast: bool -> unit
+    abstract OnSetStencilReferences : front: byte * back: byte * isLast: bool -> unit
+    abstract OnDraw : count: uint32 * instances: uint32 * first: uint32 * firstInstance: uint32 * isLast: bool -> unit
+    abstract OnDrawIndexed : count: uint32 * instances: uint32 * first: uint32 * baseVertex: int32 * firstInstance: uint32 * isLast: bool -> unit
+    abstract OnDispatchWorkgroups : x: uint32 * y: uint32 * z: uint32 * isLast: bool -> unit
+    abstract OnWaitIdle : isLast: bool -> unit
+    /// Cold / resource-lifecycle commands fall back to Command DU dispatch.
+    abstract OnCommand : cmd: Command * isLast: bool -> unit
+
+let private streamDispatchOne (decoders: ShaderDecoders) (r: Reader) (sink: ICommandSink) (isLast: bool) : unit =
+    let opcode = r.U16()
+    match opcode with
+    // hot path: zero Command DU allocation!
+    | 0x0003us ->
+        let bufId = r.Handle()
+        let offset = r.U64()
+        let g = readGrantIndex r
+        sink.OnWriteBuffer(bufId, offset, g, isLast)
+    | 0x0101us -> sink.OnBeginEncoder(isLast)
+    | 0x0102us -> sink.OnFinish(r.Handle(), isLast)
+    | 0x0105us -> sink.OnEndRenderPass(isLast)
+    | 0x0106us -> sink.OnEndComputePass(isLast)
+    | 0x0201us -> sink.OnSetRenderPipeline(r.Handle(), isLast)
+    | 0x0202us -> sink.OnSetComputePipeline(r.Handle(), isLast)
+    | 0x0203us ->
+        let index = r.U32()
+        let groupId = r.Handle()
+        sink.OnSetBindGroup(index, groupId, isLast)
+    | 0x0204us ->
+        let slot = r.U32()
+        let bufId = r.Handle()
+        let offset = r.U64()
+        sink.OnSetVertexBuffer(slot, bufId, offset, isLast)
+    | 0x0205us ->
+        let bufId = r.Handle()
+        let fmt = readIndexFormat r
+        let offset = r.U64()
+        sink.OnSetIndexBuffer(bufId, fmt, offset, isLast)
+    | 0x0206us ->
+        let x = r.F32()
+        let y = r.F32()
+        let w = r.F32()
+        let h = r.F32()
+        let near = r.F32()
+        let far = r.F32()
+        sink.OnSetViewport(x, y, w, h, near, far, isLast)
+    | 0x0207us ->
+        let x = r.U32()
+        let y = r.U32()
+        let w = r.U32()
+        let h = r.U32()
+        sink.OnSetScissorRect(x, y, w, h, isLast)
+    | 0x0208us ->
+        let cr = r.F32()
+        let cg = r.F32()
+        let cb = r.F32()
+        let ca = r.F32()
+        sink.OnSetBlendConstant(cr, cg, cb, ca, isLast)
+    | 0x0209us -> sink.OnSetStencilReference(r.U32(), isLast)
+    | 0x020Aus ->
+        let a = r.U32()
+        let b = r.U32()
+        let c = r.U32()
+        let d = r.U32()
+        sink.OnDraw(a, b, c, d, isLast)
+    | 0x020Bus ->
+        let a = r.U32()
+        let b = r.U32()
+        let c = r.U32()
+        let baseVertex = r.I32()
+        let d = r.U32()
+        sink.OnDrawIndexed(a, b, c, baseVertex, d, isLast)
+    | 0x020Cus ->
+        let x = r.U32()
+        let y = r.U32()
+        let z = r.U32()
+        sink.OnDispatchWorkgroups(x, y, z, isLast)
+    | 0x020Dus ->
+        let front = r.U8()
+        let back = r.U8()
+        sink.OnSetStencilReferences(front, back, isLast)
+    | 0x0302us -> sink.OnWaitIdle(isLast)
+    // cold resource / pass-begin / copy / submit commands
+    | 0x0001us ->
+        let h = readBuffer r
+        sink.OnCommand(Command.CreateBuffer(h, readBufferDescriptor r), isLast)
+    | 0x0002us -> sink.OnCommand(Command.DestroyBuffer(readBuffer r), isLast)
+    | 0x0004us ->
+        let h = readBuffer r
+        let offset = r.U64()
+        let length = r.Bounded("read length", MaxGrantBytes)
+        sink.OnCommand(Command.ReadBuffer(h, offset, length), isLast)
+    | 0x0005us ->
+        let h = readTexture r
+        sink.OnCommand(Command.CreateTexture(h, readTextureDescriptor r), isLast)
+    | 0x0006us -> sink.OnCommand(Command.DestroyTexture(readTexture r), isLast)
+    | 0x0007us ->
+        let h = readTexture r
+        let grant = readGrantIndex r
+        let a = r.U32()
+        let b = r.U32()
+        let c = r.U32()
+        sink.OnCommand(Command.WriteTexture(h, grant, a, b, c), isLast)
+    | 0x0008us ->
+        let h = readView r
+        let texture = readTexture r
+        sink.OnCommand(Command.CreateTextureView(h, texture, readViewDescriptor r), isLast)
+    | 0x0009us -> sink.OnCommand(Command.DestroyTextureView(readView r), isLast)
+    | 0x000Aus ->
+        let h = readSampler r
+        sink.OnCommand(Command.CreateSampler(h, readSamplerDescriptor r), isLast)
+    | 0x000Bus -> sink.OnCommand(Command.DestroySampler(readSampler r), isLast)
+    | 0x000Cus ->
+        let h = readShader r
+        sink.OnCommand(Command.CreateShaderModule(h, readShaderDescriptor decoders r), isLast)
+    | 0x000Dus -> sink.OnCommand(Command.DestroyShaderModule(readShader r), isLast)
+    | 0x000Eus ->
+        let h = readLayout r
+        sink.OnCommand(Command.CreateBindGroupLayout(h, readLayoutDescriptor r), isLast)
+    | 0x000Fus -> sink.OnCommand(Command.DestroyBindGroupLayout(readLayout r), isLast)
+    | 0x0010us ->
+        let h = readGroup r
+        sink.OnCommand(Command.CreateBindGroup(h, readBindGroupDescriptor r), isLast)
+    | 0x0011us -> sink.OnCommand(Command.DestroyBindGroup(readGroup r), isLast)
+    | 0x0012us ->
+        let h = readRenderPipeline r
+        sink.OnCommand(Command.CreateRenderPipeline(h, readRenderPipelineDescriptor r), isLast)
+    | 0x0013us -> sink.OnCommand(Command.DestroyRenderPipeline(readRenderPipeline r), isLast)
+    | 0x0014us ->
+        let h = readComputePipeline r
+        sink.OnCommand(Command.CreateComputePipeline(h, readComputePipelineDescriptor r), isLast)
+    | 0x0015us -> sink.OnCommand(Command.DestroyComputePipeline(readComputePipeline r), isLast)
+    | 0x0016us ->
+        let h = readRenderPipeline r
+        let d = readRenderPipelineDescriptor r
+        sink.OnCommand(Command.CreateStencilRenderPipeline(h, d, readStencilState r), isLast)
+    | 0x0017us ->
+        let h = readTexture r
+        let layer = r.U32()
+        let grant = readGrantIndex r
+        let offset = r.U64()
+        let pitch = r.U32()
+        let x = r.U32()
+        let y = r.U32()
+        let width = r.U32()
+        let height = r.U32()
+        sink.OnCommand(Command.WriteTextureLayer(h, layer, grant, offset, pitch, x, y, width, height), isLast)
+    | 0x0103us -> sink.OnCommand(Command.BeginRenderPass(readRenderPass r), isLast)
+    | 0x0104us -> sink.OnCommand(Command.BeginComputePass(r.Str()), isLast)
+    | 0x0107us -> sink.OnCommand(Command.PrepareSampledTexture(readTexture r), isLast)
+    | 0x0108us ->
+        let src = readBuffer r
+        let srcOffset = r.U64()
+        let dst = readBuffer r
+        let dstOffset = r.U64()
+        let size = r.U64()
+        sink.OnCommand(Command.CopyBufferToBuffer(src, srcOffset, dst, dstOffset, size), isLast)
+    | 0x0109us ->
+        let src = readBuffer r
+        let offset = r.U64()
+        let a = r.U32()
+        let dst = readTexture r
+        let b = r.U32()
+        let c = r.U32()
+        let d = r.U32()
+        let e = r.U32()
+        sink.OnCommand(Command.CopyBufferToTexture(src, offset, a, dst, b, c, d, e), isLast)
+    | 0x010Aus ->
+        let src = readTexture r
+        let a = r.U32()
+        let b = r.U32()
+        let c = r.U32()
+        let d = r.U32()
+        let dst = readBuffer r
+        let offset = r.U64()
+        let e = r.U32()
+        sink.OnCommand(Command.CopyTextureToBuffer(src, a, b, c, d, dst, offset, e), isLast)
+    | 0x010Bus ->
+        let src = readTexture r
+        let dst = readTexture r
+        let a = r.U32()
+        let b = r.U32()
+        sink.OnCommand(Command.CopyTextureToTexture(src, dst, a, b), isLast)
+    | 0x0301us -> sink.OnCommand(Command.Submit(readArray r "command buffer" 8 readCommandBuffer), isLast)
+    | other -> bad ("unknown opcode " + other.ToString())
+
 // --- public API -------------------------------------------------------------
 
 let private failure (index: int) (message: string) : string =
     if index < 0 then "Render codec: " + message
     else "Render codec: command " + index.ToString() + ": " + message
+
+/// Stream-decode a command buffer range directly into `sink` without allocating a Command[].
+/// Returns the number of commands decoded, or Error on malformed wire input.
+let streamDecodeRange
+    (decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (bytes: byte[])
+    (offset: int)
+    (length: int)
+    (sink: ICommandSink)
+    : Result<int, string> =
+    let decoders = { Dxbc = decodeDxbc; Spirv = decodeSpirV }
+    let mutable index = -1
+    try
+        if isNull bytes then bad "input is null"
+        if offset < 0 || length < 0 || offset > bytes.Length - length then bad "slice out of bounds"
+        if length > MaxCommandBytes then bad "command stream exceeds max size"
+        if length < HeaderBytes then bad "input too short for header"
+        let r = Reader(bytes, offset, length)
+        if r.U32() <> Magic then bad "invalid RGCS magic"
+        if r.U16() <> FormatVersion then bad "unsupported version"
+        if r.U16() <> 0us then bad "reserved flags are not zero"
+        let count = r.Count("command", MaxCommands, 2)
+        let lastIdx = count - 1
+        let mutable i = 0
+        while i < count do
+            index <- i
+            streamDispatchOne decoders r sink (i = lastIdx)
+            i <- i + 1
+        index <- -1
+        if r.Remaining <> 0 then bad "trailing bytes after last command"
+        Ok count
+    with
+    | CodecError message -> Error(failure index message)
+    | ex -> Error(failure index ex.Message)
+
+#if !RBT
+/// Zero-copy streaming decode from ReadOnlyMemory<byte> into `sink`.
+let streamDecodeMemoryWithShaders
+    (decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>) option)
+    (bytes: ReadOnlyMemory<byte>)
+    (sink: ICommandSink)
+    : Result<int, string> =
+    let mutable seg = ArraySegment<byte>()
+    if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(bytes, &seg) then
+        streamDecodeRange decodeDxbc decodeSpirV seg.Array seg.Offset seg.Count sink
+    else
+        let arr = bytes.ToArray()
+        streamDecodeRange decodeDxbc decodeSpirV arr 0 arr.Length sink
+#endif
 
 /// Encode a command stream. Every limit decode enforces is enforced here too.
 let encode (commands: Command array) : Result<byte[], string> =

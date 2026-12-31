@@ -122,10 +122,77 @@ type private PipelineInfo =
       /// Cube bindings the fragment shader samples, all in group 0.
       ExpectedCubes: CubeSlots
       VertexLayouts: VertexBufferLayout array
+      /// Precomputed max(a.Offset + vertexBytes a.Format) per vertex layout slot.
+      VertexExtents: uint64 array
+      /// Precomputed ReferenceBytes * (VertexLayouts.Length + sum layout.Info.Length).
+      BindingChargeBytes: uint64
       ColorFormats: TextureFormat array
       DepthFormat: TextureFormat option
       /// Invocations per workgroup; zero for render pipelines.
       Invocations: uint64 }
+
+/// Integer-indexed flat wire-handle table: O(1) array lookup for handles < 65536
+/// (zero hashing on hot draw paths) with Dictionary fallback for sparse/high IDs.
+type private FlatTable<'T>() =
+    [<Literal>]
+    let MaxFlat = 65536
+    let mutable slots : 'T[] = Array.zeroCreate<'T> 128
+    let mutable present : byte[] = Array.zeroCreate<byte> 128
+    let mutable highWater = 0
+    let mutable overflow : Dictionary<uint64, 'T> = null
+
+    let growTo (idx: int) =
+        let mutable cap = slots.Length
+        while cap <= idx && cap < MaxFlat do cap <- cap * 2
+        if cap > MaxFlat then cap <- MaxFlat
+        let ns = Array.zeroCreate<'T> cap
+        let np = Array.zeroCreate<byte> cap
+        Array.blit slots 0 ns 0 slots.Length
+        Array.blit present 0 np 0 present.Length
+        slots <- ns
+        present <- np
+
+    member _.TryFind(id: uint64) : 'T voption =
+        if id < uint64 slots.Length then
+            let idx = int id
+            if present.[idx] <> 0uy then ValueSome slots.[idx] else ValueNone
+        elif not (isNull overflow) then
+            match overflow.TryGetValue id with
+            | true, v -> ValueSome v
+            | _ -> ValueNone
+        else ValueNone
+
+    member _.Add(id: uint64, v: 'T) : unit =
+        if id < uint64 MaxFlat then
+            let idx = int id
+            if idx >= slots.Length then growTo idx
+            present.[idx] <- 1uy
+            slots.[idx] <- v
+            if idx >= highWater then highWater <- idx + 1
+        else
+            if isNull overflow then overflow <- Dictionary<uint64, 'T>()
+            overflow.Add(id, v)
+
+    member _.Remove(id: uint64) : bool =
+        if id < uint64 slots.Length then
+            let idx = int id
+            if present.[idx] <> 0uy then
+                present.[idx] <- 0uy
+                slots.[idx] <- Unchecked.defaultof<'T>
+                true
+            else false
+        elif not (isNull overflow) then overflow.Remove id
+        else false
+
+    member _.Clear() : unit =
+        let mutable i = 0
+        while i < highWater do
+            if present.[i] <> 0uy then
+                present.[i] <- 0uy
+                slots.[i] <- Unchecked.defaultof<'T>
+            i <- i + 1
+        highWater <- 0
+        if not (isNull overflow) then overflow.Clear()
 
 /// A validated binding; Make builds the backend resource during execution.
 type private Bound =
@@ -145,6 +212,22 @@ type private Recording() =
     member val Bytes = 0UL with get, set
     member val Real = 0UL with get, set
 
+let private sameFormats (a: TextureFormat array) (b: TextureFormat array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < a.Length do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let private sameDepthOpt (a: TextureFormat option) (b: TextureFormat option) : bool =
+    match a, b with
+    | Option.None, _ -> true
+    | Some x, Some y -> x = y
+    | Some _, Option.None -> false
+
 type private Pass(compute: bool, width: uint32, height: uint32,
                   colors: TextureFormat array, depth: TextureFormat option, targets: HashSet<Node>) =
     member _.Compute = compute
@@ -154,11 +237,34 @@ type private Pass(compute: bool, width: uint32, height: uint32,
     member _.Depth = depth
     member _.Targets = targets
     member val Pipeline: PipelineInfo voption = ValueNone with get, set
-    member val Groups = Dictionary<uint32, Entry<GroupInfo>>()
-    /// Groups the backend already has for the current pipeline.
-    member val Sent = Dictionary<uint32, Node>()
-    /// Bytes available past the bound offset, per vertex slot.
-    member val VertexBytes = Dictionary<uint32, uint64>()
+    member val PipelineId = 0UL with get, set
+    /// Flat integer-indexed bind groups (0..MaxBindGroups-1) + bitmask.
+    member val Groups = Array.zeroCreate<Entry<GroupInfo>> MaxBindGroups
+    member val GroupsMask = 0UL with get, set
+    /// Flat integer-indexed groups already sent to backend for current pipeline + bitmask.
+    member val Sent = Array.zeroCreate<Node> MaxBindGroups
+    member val SentMask = 0UL with get, set
+    /// Bytes available past the bound offset, per vertex slot (0..MaxVertexBuffers-1) + bitmask.
+    member val VertexBytes = Array.zeroCreate<uint64> MaxVertexBuffers
+    member val VertexMask = 0UL with get, set
+    /// Cached last VB/IB/viewport/scissor state for zero-redundant-forward diffing on fused fast path.
+    member val LastVbId = Array.zeroCreate<uint64> MaxVertexBuffers
+    member val LastVbOff = Array.zeroCreate<uint64> MaxVertexBuffers
+    member val LastIbId = 0UL with get, set
+    member val LastIbFmt = IndexFormat.Uint16 with get, set
+    member val LastIbOff = 0UL with get, set
+    member val HasVp = false with get, set
+    member val LastVpX = 0.0f with get, set
+    member val LastVpY = 0.0f with get, set
+    member val LastVpW = 0.0f with get, set
+    member val LastVpH = 0.0f with get, set
+    member val LastVpNear = 0.0f with get, set
+    member val LastVpFar = 0.0f with get, set
+    member val HasScissor = false with get, set
+    member val LastScX = 0u with get, set
+    member val LastScY = 0u with get, set
+    member val LastScW = 0u with get, set
+    member val LastScH = 0u with get, set
     /// Index size and bytes available past the bound offset.
     member val Index: struct (uint64 * uint64) voption = ValueNone with get, set
 
@@ -447,16 +553,16 @@ type Connection
     let mutable objects = 0
     let mutable liveBytes = 0UL
 
-    let buffers = Dictionary<uint64, Entry<BufferDescriptor>>()
-    let textures = Dictionary<uint64, Entry<TextureDescriptor>>()
-    let views = Dictionary<uint64, Entry<ViewInfo>>()
+    let buffers = FlatTable<Entry<BufferDescriptor>>()
+    let textures = FlatTable<Entry<TextureDescriptor>>()
+    let views = FlatTable<Entry<ViewInfo>>()
     /// Whether each sampler may be used with a cube.
-    let samplers = Dictionary<uint64, Entry<bool>>()
-    let shaders = Dictionary<uint64, Entry<ShaderInfo>>()
-    let layouts = Dictionary<uint64, Entry<BindGroupLayoutEntry array>>()
-    let groups = Dictionary<uint64, Entry<GroupInfo>>()
-    let renderPipelines = Dictionary<uint64, Entry<PipelineInfo>>()
-    let computePipelines = Dictionary<uint64, Entry<PipelineInfo>>()
+    let samplers = FlatTable<Entry<bool>>()
+    let shaders = FlatTable<Entry<ShaderInfo>>()
+    let layouts = FlatTable<Entry<BindGroupLayoutEntry array>>()
+    let groups = FlatTable<Entry<GroupInfo>>()
+    let renderPipelines = FlatTable<Entry<PipelineInfo>>()
+    let computePipelines = FlatTable<Entry<PipelineInfo>>()
     let commandBuffers = Dictionary<uint64, Recording>()
 
     // Planning state. Finished command buffers persist across batches, but an
@@ -473,6 +579,9 @@ type Connection
     let mutable pass: Pass voption = ValueNone
     let mutable batchWork = 0UL
     let mutable pendingWork = 0UL
+    /// When true, ExecuteFused executes validated ops immediately in a single pass.
+    let mutable fusedDirect = false
+    let mutable sawReadBuffer = false
 
     // Execution state.
     let fences = SimpleQueue<GpuFence>()
@@ -482,14 +591,15 @@ type Connection
     let mutable renderPass = Unchecked.defaultof<IGpuRenderPass>
     let mutable computePass = Unchecked.defaultof<IGpuComputePass>
 
-    let emit (op: unit -> unit) = ops.Add op
+    let emit (op: unit -> unit) =
+        if fusedDirect then op () else ops.Add op
 
     // --- handles and lifetime ---
 
-    let find (table: Dictionary<uint64, Entry<'T>>) (id: uint64) : Entry<'T> =
-        match table.TryGetValue id with
-        | true, entry -> entry
-        | _ -> invalidOp "Unknown, stale or wrong-kind handle"
+    let find (table: FlatTable<Entry<'T>>) (id: uint64) : Entry<'T> =
+        match table.TryFind id with
+        | ValueSome entry -> entry
+        | ValueNone -> invalidOp "Unknown, stale or wrong-kind handle"
 
     /// Handles share one increasing space, so an ID is never reused or retyped.
     let claim (id: uint64) =
@@ -512,7 +622,7 @@ type Connection
             emit (fun () -> node.Destroy())
             for dependency in node.Dependencies do release dependency
 
-    let create (table: Dictionary<uint64, Entry<'T>>) id cost (dependencies: Node array) destroy (info: 'T) (build: unit -> uint64) =
+    let create (table: FlatTable<Entry<'T>>) id cost (dependencies: Node array) destroy (info: 'T) (build: unit -> uint64) =
         claim id
         require (objects < MaxObjects) "Too many live objects"
         allocate cost
@@ -522,7 +632,7 @@ type Connection
         table.Add(id, { Node = node; Info = info })
         emit (fun () -> node.Real <- build ())
 
-    let destroy (table: Dictionary<uint64, Entry<'T>>) id =
+    let destroy (table: FlatTable<Entry<'T>>) id =
         let entry = find table id
         table.Remove id |> ignore
         release entry.Node
@@ -654,7 +764,7 @@ type Connection
         record 0UL
         hold pipeline.Node
         p.Pipeline <- ValueSome pipeline.Info
-        p.Sent.Clear()
+        p.SentMask <- 0UL
 
     /// Check the groups the current pipeline needs and send any the backend lacks.
     /// Binding is deferred to here because clients may bind before setting a
@@ -663,32 +773,39 @@ type Connection
         match p.Pipeline with
         | ValueNone -> invalidOp "No pipeline set"
         | ValueSome pipeline ->
-            // Backends may resolve every binding afresh for each draw or dispatch.
-            let mutable bindings = pipeline.VertexLayouts.Length
-            for layout in pipeline.Layouts do bindings <- bindings + layout.Info.Length
-            recordBytes (ReferenceBytes * uint64 bindings)
-            for i in 0 .. pipeline.Layouts.Length - 1 do
+            recordBytes pipeline.BindingChargeBytes
+            let layouts = pipeline.Layouts
+            let mutable i = 0
+            while i < layouts.Length do
                 let slot = uint32 i
-                let layout = pipeline.Layouts[i]
-                match p.Groups.TryGetValue slot with
-                | true, group when Object.ReferenceEquals(group.Info.GroupLayout, layout.Node) ->
-                    let sent =
-                        match p.Sent.TryGetValue slot with
-                        | true, node -> Object.ReferenceEquals(node, group.Node)
-                        | _ -> false
-                    if not sent then
-                        checkGroupCubes pipeline slot group.Info
-                        for image in group.Info.Images do
-                            require (not (p.Targets.Contains image)) "Render attachment feedback loop"
-                        p.Sent[slot] <- group.Node
-                        if p.Compute then emit (fun () -> computePass.SetBindGroup(slot, groupOf group.Node))
-                        else emit (fun () -> renderPass.SetBindGroup(slot, groupOf group.Node))
-                | _ -> require (layout.Info.Length = 0) "Missing or incompatible bind group"
+                let bit = 1UL <<< i
+                let layout = layouts.[i]
+                if (p.GroupsMask &&& bit) <> 0UL then
+                    let group = p.Groups.[i]
+                    if Object.ReferenceEquals(group.Info.GroupLayout, layout.Node) then
+                        let sent = (p.SentMask &&& bit) <> 0UL && Object.ReferenceEquals(p.Sent.[i], group.Node)
+                        if not sent then
+                            checkGroupCubes pipeline slot group.Info
+                            let imgs = group.Info.Images
+                            let mutable ii = 0
+                            while ii < imgs.Length do
+                                require (not (p.Targets.Contains imgs.[ii])) "Render attachment feedback loop"
+                                ii <- ii + 1
+                            p.Sent.[i] <- group.Node
+                            p.SentMask <- p.SentMask ||| bit
+                            if fusedDirect then
+                                if p.Compute then computePass.SetBindGroup(slot, groupOf group.Node)
+                                else renderPass.SetBindGroup(slot, groupOf group.Node)
+                            else
+                                if p.Compute then emit (fun () -> computePass.SetBindGroup(slot, groupOf group.Node))
+                                else emit (fun () -> renderPass.SetBindGroup(slot, groupOf group.Node))
+                    else require (layout.Info.Length = 0) "Missing or incompatible bind group"
+                else require (layout.Info.Length = 0) "Missing or incompatible bind group"
+                i <- i + 1
             pipeline
 
-    /// Vertices reached through an index buffer depend on GPU data, so for indexed
-    /// draws only the index range and per-instance buffers are checked in full.
-    let draw indexed (count: uint32) (instances: uint32) (first: uint32) (firstInstance: uint32) (op: unit -> unit) =
+    /// Validate vertex/index bounds for a draw call (shared by both 2-phase and fused paths).
+    let validateDraw indexed (count: uint32) (instances: uint32) (first: uint32) (firstInstance: uint32) : bool =
         let p = insidePass false
         let vertexEnd = uint64 first + uint64 count
         let instanceEnd = uint64 firstInstance + uint64 instances
@@ -699,20 +816,28 @@ type Connection
             match p.Index with
             | ValueSome(struct (size, available)) -> require (vertexEnd * size <= available) "Draw exceeds index buffer"
             | ValueNone -> invalidOp "Missing index buffer"
-        for i in 0 .. pipeline.VertexLayouts.Length - 1 do
-            let layout = pipeline.VertexLayouts[i]
-            match p.VertexBytes.TryGetValue(uint32 i) with
-            | true, available ->
+        let vLayouts = pipeline.VertexLayouts
+        let vExtents = pipeline.VertexExtents
+        let mutable i = 0
+        while i < vLayouts.Length do
+            let bit = 1UL <<< i
+            if (p.VertexMask &&& bit) <> 0UL then
                 if count > 0u && instances > 0u then
+                    let layout = vLayouts.[i]
+                    let available = p.VertexBytes.[i]
                     let last =
                         match layout.StepMode with
                         | VertexStepMode.Instance -> instanceEnd - 1UL
                         | VertexStepMode.Vertex -> if indexed then 0UL else vertexEnd - 1UL
-                    let mutable extent = 0UL
-                    for a in layout.Attributes do extent <- max extent (a.Offset + vertexBytes a.Format)
-                    require (inRange available (last * layout.ArrayStride) extent) "Draw exceeds vertex buffer"
-            | _ -> invalidOp "Missing vertex buffer"
-        if count > 0u && instances > 0u then emit op
+                    require (inRange available (last * layout.ArrayStride) vExtents.[i]) "Draw exceeds vertex buffer"
+            else invalidOp "Missing vertex buffer"
+            i <- i + 1
+        count > 0u && instances > 0u
+
+    /// Vertices reached through an index buffer depend on GPU data, so for indexed
+    /// draws only the index range and per-instance buffers are checked in full.
+    let draw indexed (count: uint32) (instances: uint32) (first: uint32) (firstInstance: uint32) (op: unit -> unit) =
+        if validateDraw indexed count instances first firstInstance then emit op
 
     // --- resource creation ---
 
@@ -883,8 +1008,17 @@ type Connection
         let nodes =
             let extra = match fragment with Some f -> [| vertex; f |] | Option.None -> [| vertex |]
             Array.append layoutNodes extra
+        let vertexExtents =
+            d.VertexBuffers |> Array.map (fun layout ->
+                let mutable extent = 0UL
+                for a in layout.Attributes do extent <- max extent (a.Offset + vertexBytes a.Format)
+                extent)
+        let mutable bindingCount = d.VertexBuffers.Length
+        for l in groupLayouts do bindingCount <- bindingCount + l.Info.Length
         let info =
             { Layouts = groupLayouts; ExpectedCubes = cubes; VertexLayouts = d.VertexBuffers
+              VertexExtents = vertexExtents
+              BindingChargeBytes = ReferenceBytes * uint64 bindingCount
               ColorFormats = d.Targets |> Array.map (fun (t: ColorTargetState) -> t.Format)
               DepthFormat = d.DepthStencil |> Option.map (fun (s: DepthStencilState) -> s.Format)
               Invocations = 0UL }
@@ -909,8 +1043,12 @@ type Connection
         let shader = entry.Node
         let layoutNodes = groupLayouts |> Array.map (fun l -> l.Node)
         let nodes = Array.append layoutNodes [| shader |]
+        let mutable bindingCount = 0
+        for l in groupLayouts do bindingCount <- bindingCount + l.Info.Length
         let info =
-            { Layouts = groupLayouts; ExpectedCubes = noCubes; VertexLayouts = [||]; ColorFormats = [||]
+            { Layouts = groupLayouts; ExpectedCubes = noCubes; VertexLayouts = [||]; VertexExtents = [||]
+              BindingChargeBytes = ReferenceBytes * uint64 bindingCount
+              ColorFormats = [||]
               DepthFormat = Option.None; Invocations = invocations }
         charge CompileWork
         let cost = metadata (d.Label + d.EntryPoint) nodes.Length
@@ -1181,7 +1319,8 @@ type Connection
                 let group = find groups h.Id
                 record 0UL
                 hold group.Node
-                p.Groups[slot] <- group
+                p.Groups.[int slot] <- group
+                p.GroupsMask <- p.GroupsMask ||| (1UL <<< int slot)
         | Command.SetVertexBuffer(slot, h, offset) ->
             let p = insidePass false
             require (slot < uint32 MaxVertexBuffers) "Invalid vertex buffer slot"
@@ -1189,7 +1328,8 @@ type Connection
             require (offset < b.Info.Size) "Vertex buffer offset out of bounds"
             record 0UL
             hold b.Node
-            p.VertexBytes[slot] <- b.Info.Size - offset
+            p.VertexBytes.[int slot] <- b.Info.Size - offset
+            p.VertexMask <- p.VertexMask ||| (1UL <<< int slot)
             emit (fun () -> renderPass.SetVertexBuffer(slot, bufferOf b.Node, offset))
         | Command.SetIndexBuffer(h, format, offset) ->
             let p = insidePass false
@@ -1411,6 +1551,249 @@ type Connection
                 closed <- closed + "; " + failure.Message
                 Some(failure :> exn)
 
+    /// Single-pass streaming ICommandSink: validates every hot draw/state command
+    /// inline and dispatches directly to device/encoder/renderPass/computePass with
+    /// zero Command[] allocation, zero Command DU allocations, and zero closure ops.
+    let fusedSink =
+        { new Codec.ICommandSink with
+            member _.OnWriteBuffer(bufId, offset, index, _isLast) =
+                let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.CopyDst
+                let data = grant index
+                let size = uint64 data.Length
+                require (inRange b.Info.Size offset size) "Buffer write out of bounds"
+                charge (size / 4UL)
+                if size > 0UL then
+                    settle ()
+#if RBT
+                    device.WriteBuffer(bufferOf b.Node, offset, data)
+#else
+                    match sliceTransfer with
+                    | Some st -> st.WriteBufferMemory(bufferOf b.Node, offset, data)
+                    | Option.None -> device.WriteBuffer(bufferOf b.Node, offset, asFullArray data)
+#endif
+            member _.OnBeginEncoder(_isLast) =
+                require recording.IsNone "An encoder is already active"
+                recording <- ValueSome(Recording())
+                record 0UL
+                encoder <- device.CreateCommandEncoder()
+            member _.OnFinish(cmdBufId, _isLast) =
+                outsidePass ()
+                claim cmdBufId
+                let r = current ()
+                commandBuffers.Add(cmdBufId, r)
+                recording <- ValueNone
+                let real = encoder.Finish()
+                r.Real <- real.Id
+            member _.OnEndRenderPass(_isLast) =
+                insidePass false |> ignore
+                pass <- ValueNone
+                renderPass.End()
+            member _.OnEndComputePass(_isLast) =
+                insidePass true |> ignore
+                pass <- ValueNone
+                computePass.End()
+            member _.OnSetRenderPipeline(pipeId, _isLast) =
+                let p = insidePass false
+                if p.PipelineId = pipeId then
+                    record 0UL
+                else
+                    let pipeline = find renderPipelines pipeId
+                    require (sameFormats pipeline.Info.ColorFormats p.Colors) "Pipeline color targets do not match the pass"
+                    require (sameDepthOpt pipeline.Info.DepthFormat p.Depth) "Pipeline depth format does not match the pass"
+                    setPipeline p pipeline
+                    p.PipelineId <- pipeId
+                    renderPass.SetPipeline(renderPipelineOf pipeline.Node)
+            member _.OnSetComputePipeline(pipeId, _isLast) =
+                let p = insidePass true
+                if p.PipelineId = pipeId then
+                    record 0UL
+                else
+                    let pipeline = find computePipelines pipeId
+                    setPipeline p pipeline
+                    p.PipelineId <- pipeId
+                    computePass.SetPipeline(computePipelineOf pipeline.Node)
+            member _.OnSetBindGroup(slot, groupId, _isLast) =
+                match pass with
+                | ValueNone -> invalidOp "SetBindGroup requires an active pass"
+                | ValueSome p ->
+                    require (slot < uint32 MaxBindGroups) "Invalid bind group slot"
+                    let idx = int slot
+                    let bit = 1UL <<< idx
+                    let group = find groups groupId
+                    record 0UL
+                    if (p.GroupsMask &&& bit) = 0UL || not (Object.ReferenceEquals(p.Groups.[idx].Node, group.Node)) then
+                        hold group.Node
+                        p.Groups.[idx] <- group
+                        p.GroupsMask <- p.GroupsMask ||| bit
+            member _.OnSetVertexBuffer(slot, bufId, offset, _isLast) =
+                let p = insidePass false
+                require (slot < uint32 MaxVertexBuffers) "Invalid vertex buffer slot"
+                let idx = int slot
+                let bit = 1UL <<< idx
+                if (p.VertexMask &&& bit) <> 0UL && p.LastVbId.[idx] = bufId && p.LastVbOff.[idx] = offset then
+                    record 0UL
+                else
+                    let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Vertex
+                    require (offset < b.Info.Size) "Vertex buffer offset out of bounds"
+                    record 0UL
+                    hold b.Node
+                    p.VertexBytes.[idx] <- b.Info.Size - offset
+                    p.VertexMask <- p.VertexMask ||| bit
+                    p.LastVbId.[idx] <- bufId
+                    p.LastVbOff.[idx] <- offset
+                    renderPass.SetVertexBuffer(slot, bufferOf b.Node, offset)
+            member _.OnSetIndexBuffer(bufId, format, offset, _isLast) =
+                let p = insidePass false
+                if p.Index.IsSome && p.LastIbId = bufId && p.LastIbFmt = format && p.LastIbOff = offset then
+                    record 0UL
+                else
+                    let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Index
+                    let size = match format with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
+                    require (offset < b.Info.Size && offset % size = 0UL) "Invalid index buffer offset"
+                    record 0UL
+                    hold b.Node
+                    p.Index <- ValueSome(struct (size, b.Info.Size - offset))
+                    p.LastIbId <- bufId
+                    p.LastIbFmt <- format
+                    p.LastIbOff <- offset
+                    renderPass.SetIndexBuffer(bufferOf b.Node, format, offset)
+            member _.OnSetViewport(x, y, w, height, near, far, _isLast) =
+                let p = insidePass false
+                require (singleIsFinite x && singleIsFinite y && singleIsFinite w && singleIsFinite height
+                         && w >= 0.f && height >= 0.f && unit01 near && unit01 far) "Invalid viewport"
+                record 0UL
+                if not p.HasVp || p.LastVpX <> x || p.LastVpY <> y || p.LastVpW <> w || p.LastVpH <> height || p.LastVpNear <> near || p.LastVpFar <> far then
+                    p.HasVp <- true
+                    p.LastVpX <- x; p.LastVpY <- y; p.LastVpW <- w; p.LastVpH <- height; p.LastVpNear <- near; p.LastVpFar <- far
+                    renderPass.SetViewport(x, y, w, height, near, far)
+            member _.OnSetScissorRect(x, y, w, height, _isLast) =
+                let p = insidePass false
+                require (inRange (uint64 p.Width) (uint64 x) (uint64 w) && inRange (uint64 p.Height) (uint64 y) (uint64 height)) "Scissor exceeds render target"
+                record 0UL
+                if not p.HasScissor || p.LastScX <> x || p.LastScY <> y || p.LastScW <> w || p.LastScH <> height then
+                    p.HasScissor <- true
+                    p.LastScX <- x; p.LastScY <- y; p.LastScW <- w; p.LastScH <- height
+                    renderPass.SetScissorRect(x, y, w, height)
+            member _.OnSetBlendConstant(r, g, b, a, _isLast) =
+                insidePass false |> ignore
+                require (singleIsFinite r && singleIsFinite g && singleIsFinite b && singleIsFinite a) "Invalid blend constant"
+                record 0UL
+                renderPass.SetBlendConstant { R = r; G = g; B = b; A = a }
+            member _.OnSetStencilReference(value, _isLast) =
+                insidePass false |> ignore
+                record 0UL
+                renderPass.SetStencilReference value
+            member _.OnSetStencilReferences(front, back, _isLast) =
+                let p = insidePass false
+                require (p.Depth = Some Depth24PlusStencil8) "Stencil references require a Depth24PlusStencil8 attachment"
+#if !RBT
+                stencilDevice () |> ignore
+#endif
+                record 0UL
+#if RBT
+                renderPass.SetStencilReferences(front, back)
+#else
+                match box renderPass with
+                | :? IStencilRenderPass as extension -> extension.SetStencilReferences(front, back)
+                | _ -> invalidOp "Render pass does not support separate stencil references"
+#endif
+            member _.OnDraw(count, instances, first, firstInstance, _isLast) =
+                if validateDraw false count instances first firstInstance then
+                    renderPass.Draw(count, instances, first, firstInstance)
+            member _.OnDrawIndexed(count, instances, first, baseVertex, firstInstance, _isLast) =
+                if validateDraw true count instances first firstInstance then
+                    renderPass.DrawIndexed(count, instances, first, baseVertex, firstInstance)
+            member _.OnDispatchWorkgroups(x, y, z, _isLast) =
+                let p = insidePass true
+                require (x <= 65535u && y <= 65535u && z <= 65535u) "Dispatch dimensions too large"
+                let pipeline = bindGroups p
+                let invocations = uint64 x * uint64 y * uint64 z * pipeline.Invocations
+                record invocations
+                if invocations > 0UL then computePass.DispatchWorkgroups(x, y, z)
+            member _.OnWaitIdle(_isLast) =
+                settle ()
+                device.WaitIdle()
+            member _.OnCommand(cmd, isLast) =
+                match cmd with
+                | Command.ReadBuffer _ -> sawReadBuffer <- true
+                | _ -> ()
+                plan cmd isLast }
+
+    /// Single-pass fused execution over raw byte[] command stream: streams, validates,
+    /// and dispatches directly to the backend device with zero Command[] and zero ops closures.
+    let runFusedBytes (serial: uint64) (cmdBytes: byte[]) (cmdOffset: int) (cmdLen: int) (present: uint64 voption)
+        : byte[] option * (GpuTexture * TextureDescriptor) option =
+        require (serial <> 0UL && serial = lastSerial + 1UL) "Unexpected batch serial"
+        lastSerial <- serial
+        require (cmdLen <= MaxCommandBytes) "Invalid command stream"
+        nextGrant <- 0
+        batchWork <- 0UL
+        fenceBudget <- FenceBudgetNs
+        readback <- Option.None
+        sawReadBuffer <- false
+        fusedDirect <- true
+        try
+            let count = unwrap (Codec.streamDecodeRange decodeDxbc decodeSpirV cmdBytes cmdOffset cmdLen fusedSink)
+            require (count <= MaxCommands) "Too many commands"
+            require (recording.IsNone && pass.IsNone) "Batch ends with an open encoder or pass"
+            require (nextGrant = grants.Length) "Unused grant"
+            let target =
+                match present with
+                | ValueSome id when id <> 0UL ->
+                    if sawReadBuffer then invalidOp "Cannot read back and present in the same batch"
+                    Some(texture ({ Id = id } : GpuTexture) TextureUsage.RenderAttachment)
+                | _ -> Option.None
+            settle ()
+            if present.IsSome then device.WaitIdle()
+            dropEncoder ()
+            grants <- [||]
+            let result = readback
+            readback <- Option.None
+            result, (target |> Option.map (fun t -> (textureOf t.Node, t.Info)))
+        finally
+            fusedDirect <- false
+
+#if !RBT
+    let runViewFused (view: BatchView) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
+        require (not (isNull view.Grants) && view.Grants.Length <= MaxGrants) "Invalid grant table"
+        grants <- view.Grants
+        let mutable granted = 0UL
+        for i = 0 to grants.Length - 1 do
+            granted <- granted + uint64 grants.[i].Length
+        require (granted <= uint64 MaxGrantBytes) "Grants too large"
+        let mutable seg = ArraySegment<byte>()
+        if System.Runtime.InteropServices.MemoryMarshal.TryGetArray(view.Commands, &seg) then
+            runFusedBytes view.Serial seg.Array seg.Offset seg.Count present
+        else
+            let arr = view.Commands.ToArray()
+            runFusedBytes view.Serial arr 0 arr.Length present
+#endif
+
+    let runFused (batch: Batch) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
+        require (not (isNull (box batch))) "Missing batch"
+        require (not (isNull batch.Commands) && batch.Commands.Length <= MaxCommandBytes) "Invalid command stream"
+        require (not (isNull batch.Grants) && batch.Grants.Length <= MaxGrants) "Invalid grant table"
+#if RBT
+        let mutable granted = 0UL
+        for g in batch.Grants do
+            require (not (isNull g)) "Missing grant"
+            granted <- granted + uint64 g.Length
+        require (granted <= uint64 MaxGrantBytes) "Grants too large"
+        grants <- batch.Grants
+        runFusedBytes batch.Serial batch.Commands 0 batch.Commands.Length present
+#else
+        let mems = Array.zeroCreate<ReadOnlyMemory<byte>> batch.Grants.Length
+        for i in 0 .. batch.Grants.Length - 1 do
+            let g = batch.Grants.[i]
+            require (not (isNull g)) "Missing grant"
+            mems.[i] <- ReadOnlyMemory<byte>(g)
+        let view: BatchView =
+            { Serial = batch.Serial
+              Commands = ReadOnlyMemory<byte>(batch.Commands)
+              Grants = mems }
+        runViewFused view present
+#endif
+
 #if !RBT
     let executeView (view: BatchView) (present: uint64 voption) =
         lock gate (fun () ->
@@ -1419,6 +1802,15 @@ type Connection
                 try Ok(runView view present)
                 with error ->
                     close error.Message |> ignore // closed includes any cleanup failure
+                    Error closed)
+
+    let executeViewFused (view: BatchView) (present: uint64 voption) =
+        lock gate (fun () ->
+            if not (isNull closed) then Error("Connection closed: " + closed)
+            else
+                try Ok(runViewFused view present)
+                with error ->
+                    close error.Message |> ignore
                     Error closed)
 #endif
 
@@ -1431,6 +1823,15 @@ type Connection
                     close error.Message |> ignore // closed includes any cleanup failure
                     Error closed)
 
+    let executeFused (batch: Batch) (present: uint64 voption) =
+        withLock gate (fun () ->
+            if not (isNull closed) then Error("Connection closed: " + closed)
+            else
+                try Ok(runFused batch present)
+                with error ->
+                    close error.Message |> ignore
+                    Error closed)
+
     /// Validate and run one batch, returning after its backend work has completed.
     /// Any error closes the connection, and every later batch is refused. The error
     /// is the original failure, followed by any failure to clean up the device.
@@ -1439,10 +1840,23 @@ type Connection
         let outcome = execute batch ValueNone |> resultMap fst
         { Serial = serial; Outcome = outcome }
 
+    /// Single-pass fused streaming Execute: decodes, validates, and dispatches
+    /// directly to the backend device without intermediate Command[] or ops closures.
+    /// Any error still fails closed and disposes the connection.
+    member _.ExecuteFused(batch: Batch) : Completion =
+        let serial = if isNull (box batch) then 0UL else batch.Serial
+        let outcome = executeFused batch ValueNone |> resultMap fst
+        { Serial = serial; Outcome = outcome }
+
 #if !RBT
     /// Zero-copy slice-based Execute over ReadOnlyMemory<byte> commands and grants.
     member _.ExecuteView(view: BatchView) : Completion =
         let outcome = executeView view ValueNone |> Result.map fst
+        { Serial = view.Serial; Outcome = outcome }
+
+    /// Zero-copy single-pass fused streaming Execute over ReadOnlyMemory<byte>.
+    member _.ExecuteViewFused(view: BatchView) : Completion =
+        let outcome = executeViewFused view ValueNone |> Result.map fst
         { Serial = view.Serial; Outcome = outcome }
 #endif
 
@@ -1455,11 +1869,20 @@ type Connection
         : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
         execute batch (ValueSome presentId)
 
+    member internal _.ExecuteFusedForPresent(batch: Batch, presentId: uint64)
+        : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
+        executeFused batch (ValueSome presentId)
+
 #if !RBT
     /// Zero-copy slice-based ExecuteForPresent over ReadOnlyMemory<byte>.
     member internal _.ExecuteViewForPresent(view: BatchView, presentId: uint64)
         : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
         executeView view (ValueSome presentId)
+
+    /// Zero-copy single-pass fused ExecuteViewForPresent.
+    member internal _.ExecuteViewFusedForPresent(view: BatchView, presentId: uint64)
+        : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
+        executeViewFused view (ValueSome presentId)
 #endif
 
     /// Whether idling or disposing the device raised when the connection closed, on

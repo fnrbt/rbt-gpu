@@ -333,11 +333,14 @@ type Session
                 Some error
 
 #if !RBT
-    let runView (view: BatchView) (presentId: uint64) : struct (Output * uint32 * uint32) =
+    let runViewCore (fused: bool) (view: BatchView) (presentId: uint64) : struct (Output * uint32 * uint32) =
         // The nonzero check also stops the expected serial from wrapping.
         if view.Serial = 0UL || view.Serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
         lastSerial <- view.Serial
-        match unwrap (connection.ExecuteViewForPresent(view, presentId)) with
+        let res =
+            if fused then connection.ExecuteViewFusedForPresent(view, presentId)
+            else connection.ExecuteViewForPresent(view, presentId)
+        match unwrap res with
         | Option.None, Option.None when presentId = 0UL -> struct (Done, 0u, 0u)
         | Some data, Option.None when presentId = 0UL -> struct (Bytes data, 0u, 0u)
         | Option.None, Some(texture, descriptor) when presentId <> 0UL ->
@@ -347,10 +350,17 @@ type Session
                 struct (Bytes(readPixels device texture descriptor), descriptor.Width, descriptor.Height)
         | _ -> invalidOp "Provider returned an inconsistent result"
 
+    let runView (view: BatchView) (presentId: uint64) = runViewCore false view presentId
+
     let run (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
         if isNull frame || length < 0 || length > frame.Length then invalidOp "Render frame: invalid length"
         let struct (view, presentId) = unwrap (decodeView serial (ReadOnlyMemory<byte>(frame, 0, length)))
-        runView view presentId
+        runViewCore false view presentId
+
+    let runFused (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
+        if isNull frame || length < 0 || length > frame.Length then invalidOp "Render frame: invalid length"
+        let struct (view, presentId) = unwrap (decodeView serial (ReadOnlyMemory<byte>(frame, 0, length)))
+        runViewCore true view presentId
 
     /// Zero-copy slice handoff: executes a BatchView directly without wire encode/decode copies.
     member _.SubmitView(view: BatchView, presentId: uint64)
@@ -359,17 +369,33 @@ type Session
             if not (isNull closed) then Error("Render session closed: " + closed)
             else
                 try
-                    let output = runView view presentId
+                    let output = runViewCore false view presentId
+                    if isNull closed then Ok output else Error("Render session closed: " + closed)
+                with error ->
+                    close error.Message |> ignore
+                    Error closed)
+
+    /// Zero-copy single-pass fused slice handoff: streaming decode -> validate -> direct backend dispatch.
+    member _.SubmitViewFused(view: BatchView, presentId: uint64)
+        : Result<struct (Output * uint32 * uint32), string> =
+        lock gate (fun () ->
+            if not (isNull closed) then Error("Render session closed: " + closed)
+            else
+                try
+                    let output = runViewCore true view presentId
                     if isNull closed then Ok output else Error("Render session closed: " + closed)
                 with error ->
                     close error.Message |> ignore
                     Error closed)
 #else
-    let run (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
+    let runCore (fused: bool) (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
         if serial = 0UL || serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
         lastSerial <- serial
         let struct (batch, presentId) = unwrap (decode serial frame length)
-        match unwrap (connection.ExecuteForPresent(batch, presentId)) with
+        let res =
+            if fused then connection.ExecuteFusedForPresent(batch, presentId)
+            else connection.ExecuteForPresent(batch, presentId)
+        match unwrap res with
         | Option.None, Option.None when presentId = 0UL -> struct (Done, 0u, 0u)
         | Some data, Option.None when presentId = 0UL -> struct (Bytes data, 0u, 0u)
         | Option.None, Some(texture, descriptor) when presentId <> 0UL ->
@@ -378,7 +404,22 @@ type Session
             | Option.None ->
                 struct (Bytes(readPixels device texture descriptor), descriptor.Width, descriptor.Height)
         | _ -> invalidOp "Provider returned an inconsistent result"
+
+    let run (serial: uint64) (frame: byte[]) (length: int) = runCore false serial frame length
+    let runFused (serial: uint64) (frame: byte[]) (length: int) = runCore true serial frame length
 #endif
+
+    /// Run one frame to completion via single-pass fused streaming execution.
+    member _.SubmitFused(serial: uint64, frame: byte[], length: int) : Result<Output, string> =
+        withLock gate (fun () ->
+            if not (isNull closed) then Error("Render session closed: " + closed)
+            else
+                try
+                    let struct (output, _, _) = runFused serial frame length
+                    if isNull closed then Ok output else Error("Render session closed: " + closed)
+                with error ->
+                    close error.Message |> ignore
+                    Error closed)
 
     /// Run one frame to completion. Serials are contiguous from 1. Any error,
     /// including a malformed or out of order frame, closes the session.

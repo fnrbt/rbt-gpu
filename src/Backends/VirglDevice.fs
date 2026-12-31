@@ -60,7 +60,256 @@ type IVirglGeometryTransport =
 type IVirglLayerTransport =
     abstract UploadLayer : id: uint32 * layer: uint32 * data: byte[] * offset: uint64 * pitch: uint32 * x: uint32 * y: uint32 * width: uint32 * height: uint32 -> unit
 
+// --- 64-bit Dirty Bitmask & Flat Handle Table (Phase 1 Fast Path) -----------
+
+[<RequireQualifiedAccess>]
+module VirglDirty =
+    [<Literal>]
+    let None     = 0UL
+    [<Literal>]
+    let Pipeline = 1UL <<< 0
+    [<Literal>]
+    let Vb       = 1UL <<< 1
+    [<Literal>]
+    let Ib       = 1UL <<< 2
+    [<Literal>]
+    let Ubo      = 1UL <<< 3
+    [<Literal>]
+    let Samplers = 1UL <<< 4
+    [<Literal>]
+    let Viewport = 1UL <<< 5
+    [<Literal>]
+    let Scissor  = 1UL <<< 6
+    [<Literal>]
+    let Blend    = 1UL <<< 7
+    [<Literal>]
+    let Stencil  = 1UL <<< 8
+    [<Literal>]
+    let All      = 0x1FFUL
+
+/// Integer-indexed flat handle table with O(1) array lookup for dense sequential
+/// handle IDs (zero hashing on hot draw paths) and automatic Dictionary fallback
+/// for sparse/out-of-window handles. 100% freestanding (#if RBT clean).
+type private FlatHandleTable<'T>() =
+    [<Literal>]
+    let MaxFlatSlots = 65536
+    let mutable baseId = 0UL
+    let mutable hasBase = false
+    let mutable slots : 'T[] = Array.zeroCreate<'T> 64
+    let mutable present : byte[] = Array.zeroCreate<byte> 64
+    let mutable highWater = 0
+    let mutable count = 0
+    let mutable overflow : Dictionary<uint64, 'T> = null
+
+    let growTo (needed: int) =
+        let mutable cap = slots.Length
+        while cap <= needed && cap < MaxFlatSlots do cap <- cap * 2
+        if cap > MaxFlatSlots then cap <- MaxFlatSlots
+        let ns = Array.zeroCreate<'T> cap
+        let np = Array.zeroCreate<byte> cap
+        Array.blit slots 0 ns 0 slots.Length
+        Array.blit present 0 np 0 present.Length
+        slots <- ns
+        present <- np
+
+    member _.Count = count
+
+    member this.TryFind(id: uint64) : 'T voption =
+        if hasBase && id >= baseId then
+            let delta = id - baseId
+            if delta < uint64 slots.Length then
+                let idx = int delta
+                if present.[idx] <> 0uy then ValueSome slots.[idx]
+                else ValueNone
+            elif not (isNull overflow) then
+                match overflow.TryGetValue id with
+                | true, v -> ValueSome v
+                | _ -> ValueNone
+            else ValueNone
+        elif not (isNull overflow) then
+            match overflow.TryGetValue id with
+            | true, v -> ValueSome v
+            | _ -> ValueNone
+        else ValueNone
+
+    member this.ContainsKey(id: uint64) : bool =
+        match this.TryFind id with ValueSome _ -> true | ValueNone -> false
+
+    member this.Item
+        with get (id: uint64) : 'T =
+            match this.TryFind id with
+            | ValueSome v -> v
+            | ValueNone -> invalidOp ("Unknown VirGL handle " + string id)
+        and set (id: uint64) (v: 'T) =
+            if not hasBase then
+                baseId <- id
+                hasBase <- true
+            if id >= baseId then
+                let delta = id - baseId
+                if delta < uint64 MaxFlatSlots then
+                    let idx = int delta
+                    if idx >= slots.Length then growTo idx
+                    if present.[idx] = 0uy then
+                        present.[idx] <- 1uy
+                        count <- count + 1
+                    if idx >= highWater then highWater <- idx + 1
+                    slots.[idx] <- v
+                else
+                    if isNull overflow then overflow <- Dictionary<uint64, 'T>()
+                    if not (overflow.ContainsKey id) then count <- count + 1
+                    overflow.[id] <- v
+            else
+                if isNull overflow then overflow <- Dictionary<uint64, 'T>()
+                if not (overflow.ContainsKey id) then count <- count + 1
+                overflow.[id] <- v
+
+    member _.Remove(id: uint64) : bool =
+        if hasBase && id >= baseId then
+            let delta = id - baseId
+            if delta < uint64 slots.Length then
+                let idx = int delta
+                if present.[idx] <> 0uy then
+                    present.[idx] <- 0uy
+                    slots.[idx] <- Unchecked.defaultof<'T>
+                    count <- count - 1
+                    true
+                else false
+            elif not (isNull overflow) && overflow.Remove id then
+                count <- count - 1
+                true
+            else false
+        elif not (isNull overflow) && overflow.Remove id then
+            count <- count - 1
+            true
+        else false
+
+    member _.Iter(f: uint64 -> 'T -> unit) : unit =
+        let mutable i = 0
+        while i < highWater do
+            if present.[i] <> 0uy then f (baseId + uint64 i) slots.[i]
+            i <- i + 1
+        if not (isNull overflow) then
+            for kv in overflow do f kv.Key kv.Value
+
+    member _.Clear() : unit =
+        let mutable i = 0
+        while i < highWater do
+            if present.[i] <> 0uy then
+                present.[i] <- 0uy
+                slots.[i] <- Unchecked.defaultof<'T>
+            i <- i + 1
+        highWater <- 0
+        count <- 0
+        if not (isNull overflow) then overflow.Clear()
+
+/// Contiguous bump-appended UBO streaming ring buffer: eliminates per-draw
+/// uniform buffer allocations and copies. Callers bump-append aligned uniform
+/// slices into one contiguous staging slab and flush once per frame.
+type VirglUboRing(device: IGpuDevice, capacityBytes: int, alignment: int) =
+    let align = max 16 alignment
+    let cap = max align ((capacityBytes + align - 1) &&& ~~~(align - 1))
+    let staging = Array.zeroCreate<byte> cap
+    let gpuBuf =
+        device.CreateBuffer
+            { Size = uint64 cap
+              Usage = BufferUsage.Uniform ||| BufferUsage.CopyDst
+              Label = "virgl-ubo-ring" }
+    let mutable cursor = 0
+    let mutable flushedCursor = 0
+    let mutable drawSlices = 0
+
+    member _.Buffer : GpuBuffer = gpuBuf
+    member _.Capacity : int = cap
+    member _.UsedBytes : int = cursor
+    member _.SliceCount : int = drawSlices
+    member _.StagingBytes : byte[] = staging
+
+    /// Reset bump cursor at frame start (zero allocations).
+    member _.Reset() : unit =
+        cursor <- 0
+        flushedCursor <- 0
+        drawSlices <- 0
+
+    /// Bump-allocate an aligned slice of `byteLen` bytes inside the ring and return its byte offset.
+    member _.Alloc(byteLen: int) : int =
+        let alignedLen = (byteLen + align - 1) &&& ~~~(align - 1)
+        if cursor + alignedLen > cap then
+            invalidOp ("VirglUboRing overflow: needed " + string (cursor + alignedLen) + " > " + string cap)
+        let off = cursor
+        cursor <- cursor + alignedLen
+        drawSlices <- drawSlices + 1
+        off
+
+    /// Bump-append raw bytes into the ring (zero allocations). Returns (byteOffset, alignedSize).
+    member this.AppendBytes(src: byte[], srcOff: int, len: int) : struct (uint64 * uint64) =
+        let alignedLen = (len + align - 1) &&& ~~~(align - 1)
+        let off = this.Alloc(len)
+        if len > 0 then Array.blit src srcOff staging off len
+        struct (uint64 off, uint64 alignedLen)
+
+    /// Bump-append 4 floats (16 bytes, 1 vec4) directly into the ring with zero allocations.
+    member this.AppendVec4(x: float32, y: float32, z: float32, w: float32) : struct (uint64 * uint64) =
+        let off = this.Alloc(16)
+        Gpu.RbtCompat.writeF32LE staging off x
+        Gpu.RbtCompat.writeF32LE staging (off + 4) y
+        Gpu.RbtCompat.writeF32LE staging (off + 8) z
+        Gpu.RbtCompat.writeF32LE staging (off + 12) w
+        struct (uint64 off, uint64 align)
+
+    /// Bump-append a 4x4 float matrix (64 bytes) directly into the ring with zero allocations.
+    member this.AppendMat4(m: float32[], srcOff: int) : struct (uint64 * uint64) =
+        let off = this.Alloc(64)
+        let mutable i = 0
+        while i < 16 do
+            Gpu.RbtCompat.writeF32LE staging (off + i * 4) m.[srcOff + i]
+            i <- i + 1
+        struct (uint64 off, uint64 ((64 + align - 1) &&& ~~~(align - 1)))
+
+    /// Upload all newly appended bytes in ONE single contiguous transfer.
+    member _.Flush() : unit =
+        let dirtyLen = cursor - flushedCursor
+        if dirtyLen > 0 then
+            if flushedCursor = 0 && dirtyLen = cap then
+                device.WriteBuffer(gpuBuf, 0UL, staging)
+            else
+                // Upload contiguous [flushedCursor .. cursor) slice in one call
+                let slice =
+                    if flushedCursor = 0 && dirtyLen = staging.Length then staging
+                    else
+                        let tmp = Array.zeroCreate<byte> dirtyLen
+                        Array.blit staging flushedCursor tmp 0 dirtyLen
+                        tmp
+                device.WriteBuffer(gpuBuf, uint64 flushedCursor, slice)
+            flushedCursor <- cursor
+
+    /// Zero-alloc flush when caller uses a transport/device supporting direct range upload.
+    member _.FlushTo(uploadFn: GpuBuffer -> uint64 -> byte[] -> int -> int -> unit) : unit =
+        let dirtyLen = cursor - flushedCursor
+        if dirtyLen > 0 then
+            uploadFn gpuBuf (uint64 flushedCursor) staging flushedCursor dirtyLen
+            flushedCursor <- cursor
+
+    member _.Destroy() : unit =
+        device.DestroyBuffer gpuBuf
+
 // --- Internal handle records ------------------------------------------------
+
+[<Struct>]
+type private UniformSlotSpec = {
+    SetIdx: uint32
+    Binding: uint32
+    Slot: uint32
+    RequiredBytes: uint64
+    IsDynamic: bool
+}
+
+[<Struct>]
+type private TexSlotSpec = {
+    TexBinding: uint32
+    SampBinding: uint32
+    Slot: int
+    IsCube: bool
+}
 
 type private VBuffer = {
     ResId: uint32
@@ -99,6 +348,10 @@ type private VShader = {
     DynamicUniforms: uint64
     /// Texture bindings the shader samples as cubes.
     CubeTextures: Set<int>
+    /// Pre-flattened uniform binding specs (avoids Map iteration on every draw).
+    UniformSpecs: UniformSlotSpec[]
+    /// Pre-flattened texture/sampler binding specs (avoids Map iteration on every draw).
+    TexSpecs: TexSlotSpec[]
     Handle: uint32
     mutable References: int
 }
@@ -107,10 +360,25 @@ type private VBindGroupLayout = {
     Entries: BindGroupLayoutEntry[]
 }
 
+[<Literal>]
+let private MaxFastBgBindings = 32
+
 type private VBindGroup = {
     Layout: BindGroupLayoutEntry[]
     Entries: Map<uint32, BindGroupResource>
+    /// Flat integer-indexed binding slots 0..31 for O(1) lookup without Map traversal.
+    FastMask: uint32
+    FastSlots: BindGroupResource[]
 }
+
+let inline private tryGetBgEntry (bg: VBindGroup) (binding: uint32) : BindGroupResource voption =
+    if binding < uint32 MaxFastBgBindings then
+        if ((bg.FastMask >>> int binding) &&& 1u) <> 0u then ValueSome bg.FastSlots.[int binding]
+        else ValueNone
+    else
+        match bg.Entries.TryFind binding with
+        | Some r -> ValueSome r
+        | Option.None -> ValueNone
 
 type private VRenderPipeline = {
     Desc: RenderPipelineDescriptor
@@ -121,7 +389,8 @@ type private VRenderPipeline = {
     DsaHandle: uint32
     UsesStencil: bool
     VeHandle: uint32
-    VbLocations: (uint32 * uint64)[] // (slot, arrayStride)
+    VbSlots: uint32[]
+    VbStrides: uint32[]
 }
 
 type private VComputePipeline = {
@@ -129,57 +398,123 @@ type private VComputePipeline = {
     Cs: VShader
 }
 
+// Compact struct-packed pass operation (eliminates per-draw DU + linked-list cons allocations).
+[<Literal>]
+let private OpSetPipeline     = 1uy
+[<Literal>]
+let private OpSetBindGroup    = 2uy
+[<Literal>]
+let private OpSetVertexBuffer = 3uy
+[<Literal>]
+let private OpSetIndexBuffer  = 4uy
+[<Literal>]
+let private OpSetViewport     = 5uy
+[<Literal>]
+let private OpSetScissor      = 6uy
+[<Literal>]
+let private OpSetBlendColor   = 7uy
+[<Literal>]
+let private OpSetStencilRef   = 8uy
+[<Literal>]
+let private OpDraw            = 9uy
+[<Literal>]
+let private OpDrawIndexed     = 10uy
+[<Literal>]
+let private OpSetUboSlice     = 11uy
+
+[<Struct>]
+type private PassOpStruct = {
+    Kind: byte
+    U0: uint32
+    U1: uint32
+    U2: uint32
+    U3: uint32
+    I0: int32
+    L0: uint64
+    L1: uint64
+}
+
 type private CmdOp =
-    | CmdRenderPass of RenderPassDescriptor * PassOp list
+    | CmdRenderPass of RenderPassDescriptor * PassOpStruct[] * int
     | CmdComputePass of ComputeOp list
     | CmdCopyBufToBuf of src: uint64 * srcOff: uint64 * dst: uint64 * dstOff: uint64 * size: uint64
     | CmdCopyBufToTex of src: uint64 * srcOff: uint64 * rowStride: uint32 * dst: uint64 * x: uint32 * y: uint32 * w: uint32 * h: uint32
     | CmdCopyTexToBuf of src: uint64 * x: uint32 * y: uint32 * w: uint32 * h: uint32 * dst: uint64 * dstOff: uint64 * rowStride: uint32
     | CmdCopyTexToTex of src: uint64 * dst: uint64 * w: uint32 * h: uint32
 
-and private PassOp =
-    | PSetPipeline of uint64
-    | PSetBindGroup of uint32 * uint64
-    | PSetVertexBuffer of uint32 * uint64 * uint64
-    | PSetIndexBuffer of uint64 * IndexFormat * uint64
-    | PSetViewport of float32 * float32 * float32 * float32 * float32 * float32
-    | PSetScissor of uint32 * uint32 * uint32 * uint32
-    | PSetBlendColor of Color4
-    | PSetStencilRef of front: byte * back: byte
-    | PDraw of count: uint32 * inst: uint32 * firstV: uint32 * firstInst: uint32
-    | PDrawIndexed of count: uint32 * inst: uint32 * firstIdx: uint32 * bias: int32 * firstInst: uint32
-
 and private ComputeOp =
     | CSetPipeline of uint64
     | CSetBindGroup of uint32 * uint64
     | CDispatch of uint32 * uint32 * uint32
 
+let inline private mkOp (kind: byte) (u0: uint32) (u1: uint32) (u2: uint32) (u3: uint32) (i0: int32) (l0: uint64) (l1: uint64) : PassOpStruct =
+    { Kind = kind; U0 = u0; U1 = u1; U2 = u2; U3 = u3; I0 = i0; L0 = l0; L1 = l1 }
+
 type private VirglRenderPass
     (
         ops: List<CmdOp>,
         desc: RenderPassDescriptor,
-        requireStencilBacking: RenderPassDescriptor -> GpuRenderPipeline -> unit
+        requireStencilBacking: RenderPassDescriptor -> GpuRenderPipeline -> unit,
+        borrowBuf: unit -> PassOpStruct[],
+        returnBuf: PassOpStruct[] -> unit
     ) =
-    let pops = List<PassOp>()
+    let mutable arr = borrowBuf ()
+    let mutable len = 0
+    let push (op: PassOpStruct) =
+        if len >= arr.Length then
+            let grown = Array.zeroCreate<PassOpStruct> (arr.Length * 2)
+            Array.blit arr 0 grown 0 len
+            arr <- grown
+            returnBuf arr
+        arr.[len] <- op
+        len <- len + 1
+
+    /// Fast-path direct UBO slice bind (for VirglUboRing bump-appended per-draw uniforms).
+    member _.SetUniformSlice(pipeShaderType: uint32, constSlot: uint32, buf: GpuBuffer, offset: uint64, size: uint64) =
+        push (mkOp OpSetUboSlice pipeShaderType constSlot (uint32 offset) (uint32 size) 0 buf.Id 0UL)
+
     interface IGpuRenderPass with
         member _.SetPipeline(p) =
             requireStencilBacking desc p
-            pops.Add(PSetPipeline p.Id)
-        member _.SetBindGroup(s, bg) = pops.Add(PSetBindGroup(s, bg.Id))
-        member _.SetVertexBuffer(s, b, o) = pops.Add(PSetVertexBuffer(s, b.Id, o))
-        member _.SetIndexBuffer(b, f, o) = pops.Add(PSetIndexBuffer(b.Id, f, o))
-        member _.SetViewport(x, y, w, h, mn, mx) = pops.Add(PSetViewport(x, y, w, h, mn, mx))
-        member _.SetScissorRect(x, y, w, h) = pops.Add(PSetScissor(x, y, w, h))
-        member _.SetBlendConstant(c) = pops.Add(PSetBlendColor c)
-        member _.SetStencilReference(r) = pops.Add(PSetStencilRef(byte r, byte r))
+            push (mkOp OpSetPipeline 0u 0u 0u 0u 0 p.Id 0UL)
+        member _.SetBindGroup(s, bg) =
+            push (mkOp OpSetBindGroup s 0u 0u 0u 0 bg.Id 0UL)
+        member _.SetVertexBuffer(s, b, o) =
+            push (mkOp OpSetVertexBuffer s 0u 0u 0u 0 b.Id o)
+        member _.SetIndexBuffer(b, f, o) =
+            let fmtTag = match f with IndexFormat.Uint16 -> 2u | IndexFormat.Uint32 -> 4u
+            push (mkOp OpSetIndexBuffer fmtTag 0u 0u 0u 0 b.Id o)
+        member _.SetViewport(x, y, w, h, mn, mx) =
+            let b0 = Gpu.RbtCompat.singleToUInt32Bits x
+            let b1 = Gpu.RbtCompat.singleToUInt32Bits y
+            let b2 = Gpu.RbtCompat.singleToUInt32Bits w
+            let b3 = Gpu.RbtCompat.singleToUInt32Bits h
+            let b4 = Gpu.RbtCompat.singleToUInt32Bits mn
+            let b5 = Gpu.RbtCompat.singleToUInt32Bits mx
+            push (mkOp OpSetViewport b0 b1 b2 b3 0 (uint64 b4 ||| (uint64 b5 <<< 32)) 0UL)
+        member _.SetScissorRect(x, y, w, h) =
+            push (mkOp OpSetScissor x y w h 0 0UL 0UL)
+        member _.SetBlendConstant(c) =
+            let r = Gpu.RbtCompat.singleToUInt32Bits c.R
+            let g = Gpu.RbtCompat.singleToUInt32Bits c.G
+            let b = Gpu.RbtCompat.singleToUInt32Bits c.B
+            let a = Gpu.RbtCompat.singleToUInt32Bits c.A
+            push (mkOp OpSetBlendColor r g b a 0 0UL 0UL)
+        member _.SetStencilReference(r) =
+            let b = uint32 (byte r)
+            push (mkOp OpSetStencilRef b b 0u 0u 0 0UL 0UL)
 #if RBT
-        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back))
+        member _.SetStencilReferences(front, back) =
+            push (mkOp OpSetStencilRef (uint32 front) (uint32 back) 0u 0u 0 0UL 0UL)
 #endif
-        member _.Draw(c, i, fv, fi) = pops.Add(PDraw(c, i, fv, fi))
-        member _.DrawIndexed(c, i, fi, bias, fInst) = pops.Add(PDrawIndexed(c, i, fi, bias, fInst))
-        member _.End() = ops.Add(CmdRenderPass(desc, List.ofSeq pops))
+        member _.Draw(c, i, fv, fi) =
+            push (mkOp OpDraw c i fv fi 0 0UL 0UL)
+        member _.DrawIndexed(c, i, fi, bias, fInst) =
+            push (mkOp OpDrawIndexed c i fi fInst bias 0UL 0UL)
+        member _.End() = ops.Add(CmdRenderPass(desc, arr, len))
     interface IStencilRenderPass with
-        member _.SetStencilReferences(front, back) = pops.Add(PSetStencilRef(front, back))
+        member _.SetStencilReferences(front, back) =
+            push (mkOp OpSetStencilRef (uint32 front) (uint32 back) 0u 0u 0 0UL 0UL)
 
 type private VirglComputePass(ops: List<CmdOp>) =
     let cops = List<ComputeOp>()
@@ -194,13 +529,22 @@ type private VirglCommandEncoder
         rejectCubeAttachments: RenderPassDescriptor -> unit,
         requireStencilBacking: RenderPassDescriptor -> GpuRenderPipeline -> unit,
         rejectCubeCopy: GpuTexture -> unit,
+        borrowBuf: unit -> PassOpStruct[],
+        returnBuf: PassOpStruct[] -> unit,
         finishFn: List<CmdOp> -> GpuCommandBuffer
     ) =
     let ops = List<CmdOp>()
+    let mutable passUsedScratch = false
     interface IGpuCommandEncoder with
         member _.BeginRenderPass(desc) =
             rejectCubeAttachments desc
-            VirglRenderPass(ops, desc, requireStencilBacking) :> IGpuRenderPass
+            let borrow, ret =
+                if not passUsedScratch then
+                    passUsedScratch <- true
+                    borrowBuf, returnBuf
+                else
+                    (fun () -> Array.zeroCreate<PassOpStruct> 64), (fun _ -> ())
+            VirglRenderPass(ops, desc, requireStencilBacking, borrow, ret) :> IGpuRenderPass
         member _.BeginComputePass(_label) =
             VirglComputePass(ops) :> IGpuComputePass
         member _.PrepareSampledTexture(_tex) = ()
@@ -246,7 +590,9 @@ module internal DrawBudget =
     let split (maxWords: int) (words: uint32[]) : uint32[][] =
         let fail reason = invalidOp ("Cannot split VirGL stream: " + reason)
         let require ok reason = if not ok then fail reason
-        let packets = match decodeAndValidateStream words with Ok p -> p | Error e -> fail e
+        match validateStreamOnly words with
+        | Error e -> fail e
+        | Ok _ -> ()
         let sizeList (segments: List<WordSeg>) =
             let mutable total = 0
             for i = 0 to segments.Count - 1 do total <- total + segments.[i].Count
@@ -266,11 +612,16 @@ module internal DrawBudget =
         let parts = List<List<uint32>>()
         // Offset of the index buffer packet in effect in the last part.
         let mutable boundIndex = -1
+        let emptySegs : WordSeg[] = [||]
 
-        for p in packets do
-            let cmd = p.Cmd
-            let packet : WordSeg = { Array = words; Offset = p.Offset; Count = p.PayloadLen + 1 }
-            let at i = words.[p.Offset + i]
+        let mutable pktOff = 0
+        while pktOff < words.Length do
+            let hdr = words.[pktOff]
+            let cmd = int (hdr &&& 0xFFu)
+            let pObjType = int ((hdr >>> 8) &&& 0xFFu)
+            let pPayloadLen = int ((hdr >>> 16) &&& 0xFFFFu)
+            let packet : WordSeg = { Array = words; Offset = pktOff; Count = pPayloadLen + 1 }
+            let at i = words.[pktOff + i]
             let isObject kind handle =
                 match objects.TryGetValue handle with
                 | true, k -> k = kind
@@ -294,12 +645,12 @@ module internal DrawBudget =
                 | _ -> set order stage 0u
 
             if cmd = ContextCmd.CreateObject then
-                require (p.ObjType <= ObjectType.Surface) "unsupported object type"
-                require (Gpu.RbtCompat.dictTryAdd objects (at 1) p.ObjType) "object handle created twice"
+                require (pObjType <= ObjectType.Surface) "unsupported object type"
+                require (Gpu.RbtCompat.dictTryAdd objects (at 1) pObjType) "object handle created twice"
                 creates.Add packet
                 pending.Add packet
             elif cmd = ContextCmd.SetFramebufferState then
-                for i in 2 .. p.PayloadLen do
+                for i in 2 .. pPayloadLen do
                     require (at i = 0u || isObject ObjectType.Surface (at i)) "unknown surface"
                 // Clears can use other framebuffers before the first draw.
                 if parts.Count = 0 then set 0 0 0u else setFixed 0 0 "framebuffer"
@@ -307,7 +658,7 @@ module internal DrawBudget =
                 require (parts.Count = 0) "clear after a draw"
                 pending.Add packet
             elif cmd = ContextCmd.BindObject then
-                let kind = p.ObjType
+                let kind = pObjType
                 require (kind = ObjectType.Blend || kind = ObjectType.Rasterizer ||
                          kind = ObjectType.Dsa || kind = ObjectType.VertexElements) "unsupported object binding"
                 require (isObject kind (at 1)) "unknown pipeline object"
@@ -320,13 +671,13 @@ module internal DrawBudget =
             elif cmd = ContextCmd.SetViewportState then
                 // virglrenderer interprets viewport depth using the *bound* rasterizer.
                 require (state.ContainsKey(struct (1, ObjectType.Rasterizer, 0u))) "viewport set before the rasterizer"
-                require (p.PayloadLen = 7 && at 1 = 0u) "unsupported viewport"
+                require (pPayloadLen = 7 && at 1 = 0u) "unsupported viewport"
                 set 3 0 0u
             elif cmd = ContextCmd.SetScissorState then
-                require (p.PayloadLen = 3 && at 1 = 0u) "unsupported scissor"
+                require (pPayloadLen = 3 && at 1 = 0u) "unsupported scissor"
                 set 4 0 0u
             elif cmd = ContextCmd.SetConstantBuffer then
-                require (p.PayloadLen = 6 && at 1 = Pipe.ShaderVertex && at 2 = 0u) "inline constants other than the viewport correction"
+                require (pPayloadLen = 6 && at 1 = Pipe.ShaderVertex && at 2 = 0u) "inline constants other than the viewport correction"
                 set 5 0 0u
             elif cmd = ContextCmd.SetUniformBuffer then
                 require (at 1 <= Pipe.ShaderFragment) "unsupported uniform buffer stage"
@@ -341,7 +692,7 @@ module internal DrawBudget =
                     | true, old -> old.Count = packet.Count
                     | _ -> true
                 require (at 2 = 0u && sameLength) "partial sampler update"
-                for i in 3 .. p.PayloadLen do
+                for i in 3 .. pPayloadLen do
                     require (at i = 0u || isObject kind (at i)) "unknown sampler object"
                 set order stage 0u
             elif cmd = ContextCmd.SetVertexBuffers then set 9 0 0u
@@ -349,7 +700,7 @@ module internal DrawBudget =
             elif cmd = ContextCmd.SetStencilRef then set 11 0 0u
             elif cmd = ContextCmd.SetIndexBuffer then index <- packet
             elif cmd = ContextCmd.DrawVbo then
-                require (p.PayloadLen = 12 && at 4 <= 1u && at 12 = 0u) "unsupported draw"
+                require (pPayloadLen = 12 && at 4 <= 1u && at 12 = 0u) "unsupported draw"
                 let indexed = at 4 = 1u
                 require (not indexed || index.Count = 4) "indexed draw without an index buffer"
                 let newIndex = if indexed && boundIndex <> index.Offset then index else emptyWordSeg
@@ -357,7 +708,8 @@ module internal DrawBudget =
                     parts.Count > 0 &&
                     parts.[parts.Count - 1].Count + sizeList pending + newIndex.Count + packet.Count <= maxWords
                 let setup =
-                    if fits || parts.Count = 0 then pending.ToArray()
+                    if fits || parts.Count = 0 then
+                        if pending.Count = 0 then emptySegs else pending.ToArray()
                     else
                         let arr = ResizeArray<struct (int * int * uint32) * WordSeg>()
                         for kv in state do arr.Add(kv.Key, kv.Value)
@@ -375,16 +727,18 @@ module internal DrawBudget =
                 if not fits then
                     require (parts.Count < maxParts) "too many parts"
                     require (sizeArr setup + indexSetup.Count + packet.Count <= maxWords) "a single draw exceeds the budget"
-                    parts.Add(List<uint32>())
+                    parts.Add(List<uint32>(min maxWords 4096))
                     boundIndex <- -1
                 let part = parts.[parts.Count - 1]
-                for segment in setup do
+                for si = 0 to setup.Length - 1 do
+                    let segment = setup.[si]
                     for wi = 0 to segment.Count - 1 do part.Add segment.Array.[segment.Offset + wi]
                 for wi = 0 to indexSetup.Count - 1 do part.Add indexSetup.Array.[indexSetup.Offset + wi]
                 for wi = 0 to packet.Count - 1 do part.Add packet.Array.[packet.Offset + wi]
                 if indexed then boundIndex <- index.Offset
                 pending.Clear()
             else fail ("unsupported command " + string cmd)
+            pktOff <- pktOff + 1 + pPayloadLen
 
         require (parts.Count > 0) "it draws nothing"
         Array.init parts.Count (fun i -> parts.[i].ToArray())
@@ -442,16 +796,29 @@ type VirglDevice(transport: IVirglTransport) =
     let allocRes () = let r = nextResId in nextResId <- nextResId + 1u; r
     let allocObj () = let h = nextObjHandle in nextObjHandle <- nextObjHandle + 1u; h
 
-    let buffers = Dictionary<uint64, VBuffer>()
-    let textures = Dictionary<uint64, VTexture>()
-    let views = Dictionary<uint64, VTextureView>()
-    let samplers = Dictionary<uint64, VSampler>()
-    let shaders = Dictionary<uint64, VShader>()
-    let bgls = Dictionary<uint64, VBindGroupLayout>()
-    let bgs = Dictionary<uint64, VBindGroup>()
-    let renderPipes = Dictionary<uint64, VRenderPipeline>()
-    let computePipes = Dictionary<uint64, VComputePipeline>()
+    let buffers = FlatHandleTable<VBuffer>()
+    let textures = FlatHandleTable<VTexture>()
+    let views = FlatHandleTable<VTextureView>()
+    let samplers = FlatHandleTable<VSampler>()
+    let shaders = FlatHandleTable<VShader>()
+    let bgls = FlatHandleTable<VBindGroupLayout>()
+    let bgs = FlatHandleTable<VBindGroup>()
+    let renderPipes = FlatHandleTable<VRenderPipeline>()
+    let computePipes = FlatHandleTable<VComputePipeline>()
     let cmdBufs = Dictionary<uint64, CmdOp list>()
+
+    // Reusable per-device scratch arrays (eliminates per-draw allocations on hot path).
+    let vbStridesScratch = Array.zeroCreate<uint32> 16
+    let vbOffsetsScratch = Array.zeroCreate<uint32> 16
+    let vbResScratch     = Array.zeroCreate<uint32> 16
+    let viewHandlesScratch = Array.zeroCreate<uint32> 32
+    let sampHandlesScratch = Array.zeroCreate<uint32> 32
+    let boundBgsArr = Array.zeroCreate<VBindGroup> 8
+    let boundVbIds  = Array.zeroCreate<uint64> 16
+    let boundVbOffs = Array.zeroCreate<uint64> 16
+    let reusableCb = VirglCommandBuffer()
+    let mutable reusablePassOps = Array.zeroCreate<PassOpStruct> 1024
+    let mutable passOpsInUse = false
 
     // Pending object lifecycle commands flushed at the start of Submit3d
     let pendingCmds = VirglCommandBuffer()
@@ -571,20 +938,23 @@ type VirglDevice(transport: IVirglTransport) =
             v.SamplerViewHandle <- h
         v.SamplerViewHandle
 
-    /// Bind exactly the uniform bytes that `shader` can read.
-    let bindUniforms (cb: VirglCommandBuffer) (shader: VShader) (groups: Dictionary<uint32, VBindGroup>) =
-        for KeyValue((setIdx, binding), slot) in shader.Tgsi.UniformMap do
-            let required = uint64 shader.UniformBytes.[slot]
+    /// Bind exactly the uniform bytes that `shader` can read using flat precomputed specs.
+    let bindUniformsFlat (cb: VirglCommandBuffer) (shader: VShader) (groups: VBindGroup[]) (groupMask: uint32) =
+        let specs = shader.UniformSpecs
+        let mutable i = 0
+        while i < specs.Length do
+            let sp = specs.[i]
+            let required = sp.RequiredBytes
             if required > 0UL then
-                let inline where () = " at set " + string setIdx + ", binding " + string binding
+                let inline where () = " at set " + string sp.SetIdx + ", binding " + string sp.Binding
                 let resource =
-                    match groups.TryGetValue(uint32 setIdx) with
-                    | true, bg -> bg.Entries.TryFind(uint32 binding)
-                    | _ -> Option.None
+                    if sp.SetIdx < 8u && ((groupMask >>> int sp.SetIdx) &&& 1u) <> 0u then
+                        tryGetBgEntry groups.[int sp.SetIdx] sp.Binding
+                    else ValueNone
                 match resource with
-                | Some (BufferBinding(gb, off, sz)) ->
-                    match buffers.TryGetValue gb.Id with
-                    | true, bo ->
+                | ValueSome (BufferBinding(gb, off, sz)) ->
+                    match buffers.TryFind gb.Id with
+                    | ValueSome bo ->
                         if not (bo.Usage.HasFlag BufferUsage.Uniform) then
                             invalidOp ("VirGL buffer lacks uniform usage" + where ())
                         if off % 16UL <> 0UL then
@@ -594,35 +964,68 @@ type VirglDevice(transport: IVirglTransport) =
                         let available = if sz = 0UL then bo.Size - off else sz
                         if available < required then
                             invalidArg "binding" ("VirGL shader needs " + string required + " uniform bytes but has " + string available + where ())
-                        // A runtime-indexed slot requires the backend's whole addressable
-                        // range. Loads beyond it would read as zero despite being in bounds.
-                        if available > required && ((shader.DynamicUniforms >>> slot) &&& 1UL) <> 0UL then
+                        if available > required && sp.IsDynamic then
                             invalidArg "binding" ("Unsupported VirGL uniform range: dynamically indexed uniforms are limited to " + string required + " bytes but the binding has " + string available + where ())
-                        cb.SetUniformBuffer(shader.Tgsi.PipeShaderType, uint32 slot, uint32 off, uint32 required, bo.ResId)
-                    | _ -> invalidOp ("Unknown or destroyed VirGL uniform buffer" + where ())
-                | Some _ -> invalidOp ("Expected a VirGL uniform buffer" + where ())
-                | Option.None -> invalidOp ("Missing VirGL uniform buffer" + where ())
+                        cb.SetUniformBuffer(shader.Tgsi.PipeShaderType, sp.Slot, uint32 off, uint32 required, bo.ResId)
+                    | ValueNone -> invalidOp ("Unknown or destroyed VirGL uniform buffer" + where ())
+                | ValueSome _ -> invalidOp ("Expected a VirGL uniform buffer" + where ())
+                | ValueNone -> invalidOp ("Missing VirGL uniform buffer" + where ())
+            i <- i + 1
+
+    /// Bind exactly the uniform bytes that `shader` can read (Dictionary path for compute).
+    let bindUniforms (cb: VirglCommandBuffer) (shader: VShader) (groups: Dictionary<uint32, VBindGroup>) =
+        let specs = shader.UniformSpecs
+        let mutable i = 0
+        while i < specs.Length do
+            let sp = specs.[i]
+            let required = sp.RequiredBytes
+            if required > 0UL then
+                let inline where () = " at set " + string sp.SetIdx + ", binding " + string sp.Binding
+                let resource =
+                    match groups.TryGetValue sp.SetIdx with
+                    | true, bg -> tryGetBgEntry bg sp.Binding
+                    | _ -> ValueNone
+                match resource with
+                | ValueSome (BufferBinding(gb, off, sz)) ->
+                    match buffers.TryFind gb.Id with
+                    | ValueSome bo ->
+                        if not (bo.Usage.HasFlag BufferUsage.Uniform) then
+                            invalidOp ("VirGL buffer lacks uniform usage" + where ())
+                        if off % 16UL <> 0UL then
+                            invalidArg "binding" ("VirGL uniform offset is not a multiple of 16" + where ())
+                        if off > bo.Size || sz > bo.Size - off then
+                            invalidArg "binding" ("VirGL uniform range exceeds buffer" + where ())
+                        let available = if sz = 0UL then bo.Size - off else sz
+                        if available < required then
+                            invalidArg "binding" ("VirGL shader needs " + string required + " uniform bytes but has " + string available + where ())
+                        if available > required && sp.IsDynamic then
+                            invalidArg "binding" ("Unsupported VirGL uniform range: dynamically indexed uniforms are limited to " + string required + " bytes but the binding has " + string available + where ())
+                        cb.SetUniformBuffer(shader.Tgsi.PipeShaderType, sp.Slot, uint32 off, uint32 required, bo.ResId)
+                    | ValueNone -> invalidOp ("Unknown or destroyed VirGL uniform buffer" + where ())
+                | ValueSome _ -> invalidOp ("Expected a VirGL uniform buffer" + where ())
+                | ValueNone -> invalidOp ("Missing VirGL uniform buffer" + where ())
+            i <- i + 1
 
     /// Everything is validated before any state changes. Stencil is enabled only if given.
     let createRenderPipeline (desc: RenderPipelineDescriptor) (stencil: StencilState option) : Result<GpuRenderPipeline, string> =
-        match shaders.TryGetValue desc.VertexShader.Id with
-        | false, _ -> Error "missing vertex shader module"
-        | true, vs when vs.Tgsi.Stage <> Stage.Vertex -> Error "expected a vertex shader module"
-        | true, _ when desc.FragmentShader |> Option.exists (fun fm ->
+        match shaders.TryFind desc.VertexShader.Id with
+        | ValueNone -> Error "missing vertex shader module"
+        | ValueSome vs when vs.Tgsi.Stage <> Stage.Vertex -> Error "expected a vertex shader module"
+        | ValueSome _ when desc.FragmentShader |> Option.exists (fun fm ->
             not (shaders.ContainsKey fm.Id) || shaders.[fm.Id].Tgsi.Stage <> Stage.Fragment) ->
             Error "missing or invalid fragment shader module"
-        | true, vs when vs.Tgsi.InputMap |> Map.exists (fun location _ ->
+        | ValueSome vs when vs.Tgsi.InputMap |> Map.exists (fun location _ ->
             not (desc.VertexBuffers |> Array.exists (fun vb ->
                 vb.Attributes |> Array.exists (fun a -> a.ShaderLocation = uint32 location)))) ->
             Error "missing VirGL vertex input"
         // CreateBlend encodes one state for all targets.
-        | true, _ when desc.Targets |> Array.exists (fun t ->
+        | ValueSome _ when desc.Targets |> Array.exists (fun t ->
             t.WriteMask <> desc.Targets.[0].WriteMask || t.Blend <> desc.Targets.[0].Blend) ->
             Error "VirGL color targets must share their blend state and write mask"
-        | true, _ when stencil.IsSome && desc.DepthStencil |> Option.forall (fun ds ->
+        | ValueSome _ when stencil.IsSome && desc.DepthStencil |> Option.forall (fun ds ->
             ds.Format <> TextureFormat.Depth24PlusStencil8) ->
             Error "VirGL stencil pipelines require a Depth24PlusStencil8 target"
-        | true, vs ->
+        | ValueSome vs ->
             let fsOpt = desc.FragmentShader |> Option.map (fun fm -> shaders.[fm.Id])
             retainShader vs
             Option.iter retainShader fsOpt
@@ -647,37 +1050,41 @@ type VirglDevice(transport: IVirglTransport) =
             | Option.None -> pendingCmds.CreateDsa(dsaH, false, false, CompareFunction.Always)
 
             let elements = Array.zeroCreate<uint32 * uint32 * uint32 * uint32> vs.Tgsi.InputMap.Count
-            let vbLocs = List<uint32 * uint64>()
-            desc.VertexBuffers |> Array.iteri (fun slotIdx vbl ->
+            let vbCount = desc.VertexBuffers.Length
+            let vbSlots = Array.zeroCreate<uint32> vbCount
+            let vbStrides = Array.zeroCreate<uint32> vbCount
+            for slotIdx = 0 to vbCount - 1 do
+                let vbl = desc.VertexBuffers.[slotIdx]
                 let slot = uint32 slotIdx
                 let divisor = match vbl.StepMode with VertexStepMode.Instance -> 1u | VertexStepMode.Vertex -> 0u
-                vbLocs.Add(slot, vbl.ArrayStride)
+                vbSlots.[slotIdx] <- slot
+                vbStrides.[slotIdx] <- uint32 vbl.ArrayStride
                 for attr in vbl.Attributes do
                     match vs.Tgsi.InputMap.TryFind(int attr.ShaderLocation) with
                     | Some input -> elements.[input] <- uint32 attr.Offset, divisor, slot, vertexFormatToVirgl attr.Format
-                    | Option.None -> ())
+                    | Option.None -> ()
             pendingCmds.CreateVertexElements(veH, elements)
 
             renderPipes.[id] <- {
                 Desc = desc; Vs = vs; Fs = fsOpt
                 BlendHandle = blendH; RasterHandle = rasterH; DsaHandle = dsaH; UsesStencil = stencil.IsSome; VeHandle = veH
-                VbLocations = vbLocs.ToArray()
+                VbSlots = vbSlots; VbStrides = vbStrides
             }
             Ok { Id = id }
 
     /// Refuse a stencil pipeline in a pass without stencil storage. This runs while the
     /// pass is encoded, so a bad pass cannot fail a submission that has other work in it.
     let requireStencilBacking (pass: RenderPassDescriptor) (pipeline: GpuRenderPipeline) =
-        match renderPipes.TryGetValue pipeline.Id with
-        | true, rp when rp.UsesStencil ->
+        match renderPipes.TryFind pipeline.Id with
+        | ValueSome rp when rp.UsesStencil ->
             let isBacked (attachment: RenderPassDepthStencilAttachment) =
-                match views.TryGetValue attachment.View.Id with
-                | true, v ->
+                match views.TryFind attachment.View.Id with
+                | ValueSome v ->
                     v.Format = TextureFormat.Depth24PlusStencil8 &&
-                    (match textures.TryGetValue v.TexId with
-                     | true, t -> t.Desc.Format = TextureFormat.Depth24PlusStencil8
-                     | _ -> false)
-                | _ -> false
+                    (match textures.TryFind v.TexId with
+                     | ValueSome t -> t.Desc.Format = TextureFormat.Depth24PlusStencil8
+                     | ValueNone -> false)
+                | ValueNone -> false
             if not (Option.exists isBacked pass.DepthStencilAttachment) then
                 invalidOp "VirGL stencil pipelines require a Depth24PlusStencil8 attachment"
         | _ -> ()
@@ -685,38 +1092,39 @@ type VirglDevice(transport: IVirglTransport) =
     // Cubes are only sampled and written by layer. As with stencil backing, other uses
     // are refused while encoding, so they cannot fail a submission.
     let rejectCubeCopy (texture: GpuTexture) =
-        match textures.TryGetValue texture.Id with
-        | true, t when t.Target = Pipe.TextureCube ->
+        match textures.TryFind texture.Id with
+        | ValueSome t when t.Target = Pipe.TextureCube ->
             invalidArg "texture" "VirGL cube textures can only be written with WriteTextureLayer"
         | _ -> ()
 
     let rejectCubeAttachments (pass: RenderPassDescriptor) =
         let check (view: GpuTextureView) =
-            match views.TryGetValue view.Id with
-            | true, v ->
-                match textures.TryGetValue v.TexId with
-                | true, t when t.Target = Pipe.TextureCube ->
+            match views.TryFind view.Id with
+            | ValueSome v ->
+                match textures.TryFind v.TexId with
+                | ValueSome t when t.Target = Pipe.TextureCube ->
                     invalidArg "desc" "VirGL cube textures cannot be render attachments"
                 | _ -> ()
-            | _ -> ()
+            | ValueNone -> ()
         for ca in pass.ColorAttachments do check ca.View
         match pass.DepthStencilAttachment with
         | Some da -> check da.View
         | Option.None -> ()
 
-    let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOp list) =
+    let recordRenderPass (cb: VirglCommandBuffer) (rpDesc: RenderPassDescriptor) (ops: PassOpStruct[]) (opCount: int) =
         // Resolve color & depth surfaces and dimensions
         let mutable fbW = 1u
         let mutable fbH = 1u
-        let cbufHandles = List<uint32>()
+        let colorCount = rpDesc.ColorAttachments.Length
+        let cbufHandles = Array.zeroCreate<uint32> colorCount
         let surface viewId =
             let v = views.[viewId]
             let t = textures.[v.TexId]
             fbW <- max 1u (t.Desc.Width >>> int v.BaseMip)
             fbH <- max 1u (t.Desc.Height >>> int v.BaseMip)
             ensureSurface t v cb
-        for ca in rpDesc.ColorAttachments do
-            cbufHandles.Add(surface ca.View.Id)
+        for ci = 0 to colorCount - 1 do
+            cbufHandles.[ci] <- surface rpDesc.ColorAttachments.[ci].View.Id
         let zHandle =
             match rpDesc.DepthStencilAttachment with
             | Some da -> surface da.View.Id
@@ -724,26 +1132,23 @@ type VirglDevice(transport: IVirglTransport) =
 
         // CLEAR has one color for all the buffers it names, and hosts differ in whether
         // they clear only those. So clear each of several targets while it alone is bound.
-        let several = cbufHandles.Count > 1
+        let several = colorCount > 1
         if several && rpDesc.ColorAttachments |> Array.exists (fun ca -> ca.LoadOp = LoadOp.Clear) then
             cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
-            rpDesc.ColorAttachments |> Array.iteri (fun i ca ->
+            for i = 0 to colorCount - 1 do
+                let ca = rpDesc.ColorAttachments.[i]
                 if ca.LoadOp = LoadOp.Clear then
                     let cv = ca.ClearValue
                     cb.SetFramebufferState(0u, [| cbufHandles.[i] |])
-                    cb.Clear(Pipe.ClearColor0, cv.R, cv.G, cv.B, cv.A, 1.0, 0u))
+                    cb.Clear(Pipe.ClearColor0, cv.R, cv.G, cv.B, cv.A, 1.0, 0u)
 
-        cb.SetFramebufferState(zHandle, cbufHandles.ToArray())
+        cb.SetFramebufferState(zHandle, cbufHandles)
 
-        // Default full-target viewport
+        // Default full-target viewport & scissor
         let mutable viewport = struct (0.0f, 0.0f, float32 fbW, float32 fbH, 0.0f, 1.0f)
-        // A viewport without any pixel centers draws nothing.
         let mutable viewportEmpty = false
-        // The last correction sent in this pass. Starts invalid so the first
-        // viewport always sends one, even if an earlier pass did.
         let mutable correctionValid = false
         let mutable correction = struct (0.0f, 0.0f, 0.0f, 0.0f)
-        // virglrenderer interprets viewport depth using the *bound* rasterizer.
         let emitViewport () =
             let struct (x, y, w, h, minD, maxD) = viewport
             let struct (halfW, centerX, scaleX, offsetX) = fitViewportAxis x w fbW
@@ -757,13 +1162,17 @@ type VirglDevice(transport: IVirglTransport) =
                     correction <- struct (scaleX, scaleY, offsetX, offsetY)
                     cb.SetViewportCorrection(scaleX, scaleY, offsetX, offsetY)
         cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
+        let mutable lastScX = 0u
+        let mutable lastScY = 0u
+        let mutable lastScW = fbW
+        let mutable lastScH = fbH
 
         // Clears of depth, stencil and a single color target
         let mutable clearMask = 0u
         let mutable cr, cg, cb_, ca_ = 0.0f, 0.0f, 0.0f, 0.0f
         let mutable cd = 1.0
         let mutable cs = 0u
-        if rpDesc.ColorAttachments.Length = 1 && rpDesc.ColorAttachments.[0].LoadOp = LoadOp.Clear then
+        if colorCount = 1 && rpDesc.ColorAttachments.[0].LoadOp = LoadOp.Clear then
             let cv = rpDesc.ColorAttachments.[0].ClearValue
             clearMask <- clearMask ||| Pipe.ClearColor0
             cr <- cv.R; cg <- cv.G; cb_ <- cv.B; ca_ <- cv.A
@@ -779,9 +1188,9 @@ type VirglDevice(transport: IVirglTransport) =
         if clearMask <> 0u then
             cb.Clear(clearMask, cr, cg, cb_, ca_, cd, cs)
 
-        // Replay pass ops with per-pass state deduplication to avoid re-emitting
-        // unchanged CSO binds, shader binds, viewport, bind groups, and vertex buffers.
-        let mutable curPipe : VRenderPipeline option = Option.None
+        // 64-bit dirty-bitset state tracker + flat integer-indexed binding arrays (zero heap allocs)
+        let mutable dirty = VirglDirty.All
+        let mutable curPipe : VRenderPipeline voption = ValueNone
         let mutable curPipeId = 0UL
         let mutable lastBlendHandle = 0u
         let mutable lastRasterHandle = 0u
@@ -790,19 +1199,31 @@ type VirglDevice(transport: IVirglTransport) =
         let mutable lastVsHandle = 0u
         let mutable lastFsHandle = UInt32.MaxValue
         let mutable lastVpSent = false
-        let mutable bgsDirty = true
-        let mutable vbsDirty = true
         let mutable lastBgPipeId = 0UL
         let mutable lastVbPipeId = 0UL
-        let mutable indexBinding = ValueNone
-        // The context keeps references from earlier passes, so until this pass sets
-        // them, its first stencil draw must reset them to zero.
+        let mutable indexBufValid = false
+        let mutable indexBo = Unchecked.defaultof<VBuffer>
+        let mutable indexSize = 0UL
+        let mutable indexOff = 0UL
+        let mutable lastIbResId = 0u
+        let mutable lastIbSize = 0u
+        let mutable lastIbOff = UInt32.MaxValue
+        let mutable lastBlendBits0 = 0u
+        let mutable lastBlendBits1 = 0u
+        let mutable lastBlendBits2 = 0u
+        let mutable lastBlendBits3 = 0u
+        let mutable blendSet = false
         let mutable stencilRefsSet = false
+        let mutable lastStencilFront = 0uy
+        let mutable lastStencilBack = 0uy
+        let mutable boundBgMask = 0u
+        let mutable boundVbMask = 0u
         let setStencilRefs (front: byte) (back: byte) =
-            stencilRefsSet <- true
-            cb.SetStencilRef(uint32 front, uint32 back)
-        let boundVbs = Dictionary<uint32, uint64 * uint64>() // slot -> (bufId, offset)
-        let boundBgs = Dictionary<uint32, VBindGroup>()
+            if not stencilRefsSet || front <> lastStencilFront || back <> lastStencilBack then
+                stencilRefsSet <- true
+                lastStencilFront <- front
+                lastStencilBack <- back
+                cb.SetStencilRef(uint32 front, uint32 back)
 #if RBT_GPU_QA
         let mutable qaDraws = 0
         let mutable qaIndices = 0UL
@@ -810,69 +1231,101 @@ type VirglDevice(transport: IVirglTransport) =
 
         let bindResources (rp: VRenderPipeline) =
             let bindStage (shader: VShader) (shaderType: uint32) =
-                bindUniforms cb shader boundBgs
-                let tgsi = shader.Tgsi
-                if not tgsi.TextureMap.IsEmpty then
-                    let viewHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
-                    let sampHandles = Array.zeroCreate<uint32> tgsi.TextureMap.Count
-                    for KeyValue((textureBinding, samplerBinding), slot) in tgsi.TextureMap do
-                        let isCube = not shader.CubeTextures.IsEmpty && shader.CubeTextures.Contains textureBinding
+                if shader.UniformSpecs.Length > 0 then
+                    bindUniformsFlat cb shader boundBgsArr boundBgMask
+                let texSpecs = shader.TexSpecs
+                let texCount = texSpecs.Length
+                if texCount > 0 then
+                    let vArr = if texCount <= viewHandlesScratch.Length then viewHandlesScratch else Array.zeroCreate<uint32> texCount
+                    let sArr = if texCount <= sampHandlesScratch.Length then sampHandlesScratch else Array.zeroCreate<uint32> texCount
+                    let mutable ti = 0
+                    while ti < texCount do
+                        vArr.[ti] <- 0u
+                        sArr.[ti] <- 0u
+                        ti <- ti + 1
+                    ti <- 0
+                    while ti < texCount do
+                        let ts = texSpecs.[ti]
+                        let isCube = ts.IsCube
                         let mutable viewIsCube = false
                         let mutable cubeSamplerValid = false
-                        for bg in boundBgs.Values do
-                            match bg.Entries.TryFind(uint32 textureBinding) with
-                            | Some (CombinedImageSamplerBinding(tv, _) | TextureViewBinding tv) ->
-                                let v = views.[tv.Id]
-                                let t = textures.[v.TexId]
-                                viewIsCube <- (t.Target = Pipe.TextureCube)
-                                viewHandles.[slot] <- ensureSamplerView t v cb
-                            | _ -> ()
-                            match bg.Entries.TryFind(uint32 samplerBinding) with
-                            | Some (CombinedImageSamplerBinding(_, gs) | SamplerBinding gs) ->
-                                let s = samplers.[gs.Id]
-                                if isCube then cubeSamplerValid <- CubeRules.validSampler s.Desc
-                                sampHandles.[slot] <- s.Handle
-                            | _ -> ()
-                        if viewHandles.[slot] = 0u || ((isCube || textureBinding <> samplerBinding) && sampHandles.[slot] = 0u) then
+                        let mutable m = boundBgMask
+                        let mutable gi = 0
+                        while m <> 0u do
+                            if (m &&& 1u) <> 0u then
+                                let bg = boundBgsArr.[gi]
+                                match tryGetBgEntry bg ts.TexBinding with
+                                | ValueSome (CombinedImageSamplerBinding(tv, _) | TextureViewBinding tv) ->
+                                    let v = views.[tv.Id]
+                                    let t = textures.[v.TexId]
+                                    viewIsCube <- (t.Target = Pipe.TextureCube)
+                                    vArr.[ts.Slot] <- ensureSamplerView t v cb
+                                | _ -> ()
+                                match tryGetBgEntry bg ts.SampBinding with
+                                | ValueSome (CombinedImageSamplerBinding(_, gs) | SamplerBinding gs) ->
+                                    let s = samplers.[gs.Id]
+                                    if isCube then cubeSamplerValid <- CubeRules.validSampler s.Desc
+                                    sArr.[ts.Slot] <- s.Handle
+                                | _ -> ()
+                            m <- m >>> 1
+                            gi <- gi + 1
+                        if vArr.[ts.Slot] = 0u || ((isCube || ts.TexBinding <> ts.SampBinding) && sArr.[ts.Slot] = 0u) then
                             invalidOp "Missing VirGL texture or sampler binding"
                         if isCube <> viewIsCube then
-                            invalidOp ("VirGL texture binding " + string textureBinding +
+                            invalidOp ("VirGL texture binding " + string ts.TexBinding +
                                        (if isCube then " needs a cube view" else " cannot use a cube view"))
                         if isCube && not cubeSamplerValid then
-                            invalidOp ("VirGL cube sampler binding " + string samplerBinding + " must use nearest or linear filtering and clamp to edge")
-                    cb.SetSamplerViews(shaderType, 0u, viewHandles)
-                    cb.BindSamplerStates(shaderType, 0u, sampHandles)
+                            invalidOp ("VirGL cube sampler binding " + string ts.SampBinding + " must use nearest or linear filtering and clamp to edge")
+                        ti <- ti + 1
+                    cb.SetSamplerViewsSlice(shaderType, 0u, vArr, texCount)
+                    cb.BindSamplerStatesSlice(shaderType, 0u, sArr, texCount)
 
             if rp.UsesStencil && not stencilRefsSet then setStencilRefs 0uy 0uy
-            if bgsDirty || lastBgPipeId <> curPipeId then
+            if ((dirty &&& (VirglDirty.Ubo ||| VirglDirty.Samplers ||| VirglDirty.Pipeline)) <> 0UL) || lastBgPipeId <> curPipeId then
                 bindStage rp.Vs Pipe.ShaderVertex
                 match rp.Fs with
                 | Some fs -> bindStage fs Pipe.ShaderFragment
                 | Option.None -> ()
-                bgsDirty <- false
+                dirty <- dirty &&& ~~~(VirglDirty.Ubo ||| VirglDirty.Samplers ||| VirglDirty.Pipeline)
                 lastBgPipeId <- curPipeId
 
-            if (vbsDirty || lastVbPipeId <> curPipeId) && rp.VbLocations.Length > 0 then
-                let vbArr =
-                    rp.VbLocations |> Array.map (fun (slot, stride) ->
-                        match boundVbs.TryGetValue slot with
-                        | true, (bufId, off) ->
-                            match buffers.TryGetValue bufId with
-                            | true, bo -> (uint32 stride, uint32 off, bo.ResId)
-                            | _ -> (uint32 stride, uint32 off, 0u)
-                        | _ -> (uint32 stride, 0u, 0u))
-                cb.SetVertexBuffers vbArr
-                vbsDirty <- false
+            let vbCount = rp.VbSlots.Length
+            if vbCount > 0 && (((dirty &&& VirglDirty.Vb) <> 0UL) || lastVbPipeId <> curPipeId) then
+                let mutable vi = 0
+                while vi < vbCount do
+                    let slot = rp.VbSlots.[vi]
+                    let stride = rp.VbStrides.[vi]
+                    vbStridesScratch.[vi] <- stride
+                    if slot < 16u && ((boundVbMask >>> int slot) &&& 1u) <> 0u then
+                        let bufId = boundVbIds.[int slot]
+                        let off = boundVbOffs.[int slot]
+                        match buffers.TryFind bufId with
+                        | ValueSome bo ->
+                            vbOffsetsScratch.[vi] <- uint32 off
+                            vbResScratch.[vi] <- bo.ResId
+                        | ValueNone ->
+                            vbOffsetsScratch.[vi] <- uint32 off
+                            vbResScratch.[vi] <- 0u
+                    else
+                        vbOffsetsScratch.[vi] <- 0u
+                        vbResScratch.[vi] <- 0u
+                    vi <- vi + 1
+                cb.SetVertexBuffersFlat(vbCount, vbStridesScratch, vbOffsetsScratch, vbResScratch)
+                dirty <- dirty &&& ~~~VirglDirty.Vb
                 lastVbPipeId <- curPipeId
 
-        for op in ops do
-            match op with
-            | PSetPipeline pid ->
+        let mutable oi = 0
+        while oi < opCount do
+            let op = ops.[oi]
+            match op.Kind with
+            | OpSetPipeline ->
+                let pid = op.L0
                 if pid <> curPipeId then
-                    match renderPipes.TryGetValue pid with
-                    | true, rp ->
-                        curPipe <- Some rp
+                    match renderPipes.TryFind pid with
+                    | ValueSome rp ->
+                        curPipe <- ValueSome rp
                         curPipeId <- pid
+                        dirty <- dirty ||| VirglDirty.Pipeline
                         if rp.BlendHandle <> lastBlendHandle then
                             cb.BindObject(ObjectType.Blend, rp.BlendHandle)
                             lastBlendHandle <- rp.BlendHandle
@@ -895,95 +1348,157 @@ type VirglDevice(transport: IVirglTransport) =
                         if fsH <> lastFsHandle then
                             cb.BindShader(fsH, Pipe.ShaderFragment)
                             lastFsHandle <- fsH
-                    | _ -> ()
-            | PSetBindGroup(setIdx, bgId) ->
-                match bgs.TryGetValue bgId with
-                | true, bg ->
-                    match boundBgs.TryGetValue setIdx with
-                    | true, prev when obj.ReferenceEquals(prev, bg) -> ()
-                    | _ ->
-                        boundBgs.[setIdx] <- bg
-                        bgsDirty <- true
-                | _ ->
-                    if boundBgs.Remove setIdx then bgsDirty <- true
-            | PSetVertexBuffer(slot, bufId, off) ->
-                match boundVbs.TryGetValue slot with
-                | true, (pb, po) when pb = bufId && po = off -> ()
-                | _ ->
-                    boundVbs.[slot] <- (bufId, off)
-                    vbsDirty <- true
-            | PSetIndexBuffer(bufId, iFmt, off) ->
+                    | ValueNone -> ()
+            | OpSetBindGroup ->
+                let setIdx = op.U0
+                let bgId = op.L0
+                if setIdx < 8u then
+                    let bit = 1u <<< int setIdx
+                    match bgs.TryFind bgId with
+                    | ValueSome bg ->
+                        if (boundBgMask &&& bit) = 0u || not (obj.ReferenceEquals(boundBgsArr.[int setIdx], bg)) then
+                            boundBgsArr.[int setIdx] <- bg
+                            boundBgMask <- boundBgMask ||| bit
+                            dirty <- dirty ||| VirglDirty.Ubo ||| VirglDirty.Samplers
+                    | ValueNone ->
+                        if (boundBgMask &&& bit) <> 0u then
+                            boundBgsArr.[int setIdx] <- Unchecked.defaultof<VBindGroup>
+                            boundBgMask <- boundBgMask &&& ~~~bit
+                            dirty <- dirty ||| VirglDirty.Ubo ||| VirglDirty.Samplers
+            | OpSetUboSlice ->
+                // Direct bump-appended UBO ring slice bind (bypasses BindGroup indirection!)
+                let pipeShaderType = op.U0
+                let constSlot = op.U1
+                let uboOff = op.U2
+                let uboLen = op.U3
+                match buffers.TryFind op.L0 with
+                | ValueSome bo ->
+                    cb.SetUniformBuffer(pipeShaderType, constSlot, uboOff, uboLen, bo.ResId)
+                | ValueNone -> ()
+            | OpSetVertexBuffer ->
+                let slot = op.U0
+                let bufId = op.L0
+                let off = op.L1
+                if slot < 16u then
+                    let bit = 1u <<< int slot
+                    let idx = int slot
+                    if (boundVbMask &&& bit) = 0u || boundVbIds.[idx] <> bufId || boundVbOffs.[idx] <> off then
+                        boundVbIds.[idx] <- bufId
+                        boundVbOffs.[idx] <- off
+                        boundVbMask <- boundVbMask ||| bit
+                        dirty <- dirty ||| VirglDirty.Vb
+            | OpSetIndexBuffer ->
+                let bufId = op.L0
+                let iSize = uint64 op.U0
+                let off = op.L1
                 let bo = buffers.[bufId]
-                let iSize = match iFmt with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
                 if not (bo.Usage.HasFlag BufferUsage.Index) || off > bo.Size || off % iSize <> 0UL then
                     invalidArg "off" "Invalid VirGL index buffer binding"
-                indexBinding <- ValueSome(struct (bo, iSize, off))
-            | PSetViewport(x, y, w, h, minD, maxD) ->
+                indexBufValid <- true
+                indexBo <- bo
+                indexSize <- iSize
+                indexOff <- off
+                dirty <- dirty ||| VirglDirty.Ib
+            | OpSetViewport ->
+                let x = Gpu.RbtCompat.uint32BitsToSingle op.U0
+                let y = Gpu.RbtCompat.uint32BitsToSingle op.U1
+                let w = Gpu.RbtCompat.uint32BitsToSingle op.U2
+                let h = Gpu.RbtCompat.uint32BitsToSingle op.U3
+                let minD = Gpu.RbtCompat.uint32BitsToSingle (uint32 (op.L0 &&& 0xFFFFFFFFUL))
+                let maxD = Gpu.RbtCompat.uint32BitsToSingle (uint32 (op.L0 >>> 32))
                 let nextVp = struct (x, y, w, h, minD, maxD)
                 if not lastVpSent || viewport <> nextVp then
                     viewport <- nextVp
                     if curPipe.IsSome then
                         emitViewport ()
                         lastVpSent <- true
-            | PSetScissor(x, y, w, h) ->
-                cb.SetScissorState(0u, x, y, x + w, y + h)
-            | PSetBlendColor c ->
-                cb.SetBlendColor(c.R, c.G, c.B, c.A)
-            | PSetStencilRef(front, back) ->
-                setStencilRefs front back
-            | PDraw(count, inst, firstV, firstInst) ->
+            | OpSetScissor ->
+                let x = op.U0
+                let y = op.U1
+                let w = op.U2
+                let h = op.U3
+                if x <> lastScX || y <> lastScY || w <> lastScW || h <> lastScH then
+                    lastScX <- x; lastScY <- y; lastScW <- w; lastScH <- h
+                    cb.SetScissorState(0u, x, y, x + w, y + h)
+            | OpSetBlendColor ->
+                if not blendSet || op.U0 <> lastBlendBits0 || op.U1 <> lastBlendBits1 || op.U2 <> lastBlendBits2 || op.U3 <> lastBlendBits3 then
+                    blendSet <- true
+                    lastBlendBits0 <- op.U0; lastBlendBits1 <- op.U1; lastBlendBits2 <- op.U2; lastBlendBits3 <- op.U3
+                    cb.SetBlendColor(
+                        Gpu.RbtCompat.uint32BitsToSingle op.U0,
+                        Gpu.RbtCompat.uint32BitsToSingle op.U1,
+                        Gpu.RbtCompat.uint32BitsToSingle op.U2,
+                        Gpu.RbtCompat.uint32BitsToSingle op.U3)
+            | OpSetStencilRef ->
+                setStencilRefs (byte op.U0) (byte op.U1)
+            | OpDraw ->
                 match curPipe with
-                | Some rp ->
+                | ValueSome rp ->
                     bindResources rp
                     let mode = topologyToPipe rp.Desc.Primitive.Topology
+                    let count = op.U0
+                    let inst = op.U1
+                    let firstV = op.U2
+                    let firstInst = op.U3
                     let maxIdx = if count > 0u then firstV + count - 1u else 0u
                     if not viewportEmpty then
                         cb.DrawVbo(firstV, count, mode, false, inst, 0, firstInst, firstV, maxIdx)
-                | Option.None -> ()
-            | PDrawIndexed(count, inst, firstIdx, bias, firstInst) ->
+                | ValueNone -> ()
+            | OpDrawIndexed ->
                 match curPipe with
-                | Some rp ->
-                    match indexBinding with
-                    | ValueNone -> invalidOp "Missing VirGL index buffer"
-                    | ValueSome(struct (bo, iSize, off)) ->
-                        if (uint64 firstIdx + uint64 count) * iSize > bo.Size - off then
-                            invalidArg "count" "VirGL draw exceeds index buffer"
-                        bindResources rp
-                        // virglrenderer uses DRAW_VBO.start only for non-indexed
-                        // draws. Indexed draws start at SET_INDEX_BUFFER.offset.
-                        cb.SetIndexBuffer(Some (bo.ResId, uint32 iSize, uint32 (off + uint64 firstIdx * iSize)))
-                        let mode = topologyToPipe rp.Desc.Primitive.Topology
-                        if not viewportEmpty then
-                            cb.DrawVbo(0u, count, mode, true, inst, bias, firstInst, 0u, UInt32.MaxValue)
+                | ValueSome rp ->
+                    if not indexBufValid then invalidOp "Missing VirGL index buffer"
+                    let count = op.U0
+                    let inst = op.U1
+                    let firstIdx = op.U2
+                    let firstInst = op.U3
+                    let bias = op.I0
+                    if (uint64 firstIdx + uint64 count) * indexSize > indexBo.Size - indexOff then
+                        invalidArg "count" "VirGL draw exceeds index buffer"
+                    bindResources rp
+                    let ibByteOff = uint32 (indexOff + uint64 firstIdx * indexSize)
+                    let ibSz = uint32 indexSize
+                    if indexBo.ResId <> lastIbResId || ibSz <> lastIbSize || ibByteOff <> lastIbOff then
+                        lastIbResId <- indexBo.ResId
+                        lastIbSize <- ibSz
+                        lastIbOff <- ibByteOff
+                        cb.SetIndexBufferDirect(indexBo.ResId, ibSz, ibByteOff)
+                    let mode = topologyToPipe rp.Desc.Primitive.Topology
+                    if not viewportEmpty then
+                        cb.DrawVbo(0u, count, mode, true, inst, bias, firstInst, 0u, UInt32.MaxValue)
 #if RBT_GPU_QA
-                            if count > 0u && inst > 0u && zHandle <> 0u && qaTestsDepth rp then
-                                qaDraws <- qaDraws + 1
-                                qaIndices <- qaIndices + uint64 count
+                        if count > 0u && inst > 0u && zHandle <> 0u && qaTestsDepth rp then
+                            qaDraws <- qaDraws + 1
+                            qaIndices <- qaIndices + uint64 count
 #endif
-                | Option.None -> ()
+                | ValueNone -> ()
+            | _ -> ()
+            oi <- oi + 1
+        // Clear references in scratch array so GC can reclaim destroyed bind groups
+        for ci = 0 to 7 do boundBgsArr.[ci] <- Unchecked.defaultof<VBindGroup>
 #if RBT_GPU_QA
         for ca in rpDesc.ColorAttachments do
             qaRecorded.Add(struct (views.[ca.View.Id].TexId, (ca.LoadOp = LoadOp.Clear), qaDraws, qaIndices))
 #endif
 
     let recordComputePass (cb: VirglCommandBuffer) (ops: ComputeOp list) =
-        let mutable curPipe : VComputePipeline option = Option.None
+        let mutable curPipe : VComputePipeline voption = ValueNone
         let boundBgs = Dictionary<uint32, VBindGroup>()
         for op in ops do
             match op with
             | CSetPipeline pid ->
-                match computePipes.TryGetValue pid with
-                | true, cp ->
-                    curPipe <- Some cp
+                match computePipes.TryFind pid with
+                | ValueSome cp ->
+                    curPipe <- ValueSome cp
                     cb.BindShader(cp.Cs.Handle, Pipe.ShaderCompute)
-                | _ -> ()
+                | ValueNone -> ()
             | CSetBindGroup(setIdx, bgId) ->
-                match bgs.TryGetValue bgId with
-                | true, bg -> boundBgs.[setIdx] <- bg
-                | _ -> boundBgs.Remove setIdx |> ignore // don't dispatch with the previous group
+                match bgs.TryFind bgId with
+                | ValueSome bg -> boundBgs.[setIdx] <- bg
+                | ValueNone -> boundBgs.Remove setIdx |> ignore // don't dispatch with the previous group
             | CDispatch(gx, gy, gz) ->
                 match curPipe with
-                | Some cp ->
+                | ValueSome cp ->
                     let (lx, ly, lz) = match cp.Cs.Tgsi.Stage with Stage.Compute s -> s | _ -> (1, 1, 1)
                     bindUniforms cb cp.Cs boundBgs
                     let ssbos = Dictionary<int, uint32 * uint32 * uint32>()
@@ -993,14 +1508,14 @@ type VirglDevice(transport: IVirglTransport) =
                             let b = int ekv.Key
                             match ekv.Value with
                             | BufferBinding(gb, off, sz) when not (cp.Cs.Tgsi.UniformMap.ContainsKey((setIdx, b))) ->
-                                match buffers.TryGetValue gb.Id with
-                                | true, bo ->
+                                match buffers.TryFind gb.Id with
+                                | ValueSome bo ->
                                     match cp.Cs.Tgsi.BufferMap.TryFind b with
                                     | Some slot ->
                                         let len = if sz > 0UL then uint32 sz else uint32 bo.Size
                                         ssbos.[slot] <- (uint32 off, len, bo.ResId)
                                     | Option.None -> ()
-                                | _ -> ()
+                                | ValueNone -> ()
                             | _ -> ()
                     if ssbos.Count > 0 then
                         let mutable maxSlot = 0
@@ -1010,7 +1525,7 @@ type VirglDevice(transport: IVirglTransport) =
                         for kv in ssbos do arr.[kv.Key] <- kv.Value
                         cb.SetShaderBuffers(Pipe.ShaderCompute, 0u, arr)
                     cb.LaunchGrid(uint32 lx, uint32 ly, uint32 lz, gx, gy, gz)
-                | Option.None -> ()
+                | ValueNone -> ()
 
     /// Snapshot the image last rendered into `texture` and return its ticket.
     /// Requires a transport with image export. Each rendered image can be
@@ -1035,9 +1550,9 @@ type VirglDevice(transport: IVirglTransport) =
 #if RBT_GPU_QA
         qaExported <- struct (0, 0UL)
 #endif
-        match textures.TryGetValue texture.Id with
-        | false, _ -> invalidArg "texture" "Unknown or destroyed VirGL texture"
-        | true, t ->
+        match textures.TryFind texture.Id with
+        | ValueNone -> invalidArg "texture" "Unknown or destroyed VirGL texture"
+        | ValueSome t ->
             if isDepthFormat t.Desc.Format || not (t.Desc.Usage.HasFlag TextureUsage.RenderAttachment) then
                 invalidArg "texture" "VirGL image export requires a color render attachment"
             let imgOpt =
@@ -1079,9 +1594,9 @@ type VirglDevice(transport: IVirglTransport) =
     interface ITextureLayerWriter with
         member _.WriteTextureLayer(texture: GpuTexture, layer: uint32, data: byte[], offset: uint64, pitch: uint32,
                                    x: uint32, y: uint32, width: uint32, height: uint32) : unit =
-            match textures.TryGetValue texture.Id with
-            | false, _ -> invalidArg "texture" "Unknown or destroyed VirGL texture"
-            | true, t ->
+            match textures.TryFind texture.Id with
+            | ValueNone -> invalidArg "texture" "Unknown or destroyed VirGL texture"
+            | ValueSome t ->
                 if not (CubeRules.validWrite t.Desc layer (uint64 data.Length) offset pitch x y width height) then
                     invalidArg "data" "Invalid VirGL texture layer write"
                 waitForSubmission ()
@@ -1118,21 +1633,21 @@ type VirglDevice(transport: IVirglTransport) =
             disposed <- true
             let errors = List<exn>()
             let attempt action = try action () with e -> errors.Add e
-            for v in views.Values do releaseView v
+            views.Iter (fun _ v -> releaseView v)
             views.Clear()
-            for p in renderPipes.Values do releasePipeline p
-            for p in computePipes.Values do releaseShader p.Cs
-            for s in shaders.Values do releaseShader s
-            for s in samplers.Values do pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
+            renderPipes.Iter (fun _ p -> releasePipeline p)
+            computePipes.Iter (fun _ p -> releaseShader p.Cs)
+            shaders.Iter (fun _ s -> releaseShader s)
+            samplers.Iter (fun _ s -> pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle))
             renderPipes.Clear()
             computePipes.Clear()
             shaders.Clear()
             samplers.Clear()
             attempt flushPendingOnly
             attempt waitForSubmission
-            for t in textures.Values do attempt (fun () -> transport.DestroyResource t.ResId)
+            textures.Iter (fun _ t -> attempt (fun () -> transport.DestroyResource t.ResId))
             textures.Clear()
-            for b in buffers.Values do attempt (fun () -> transport.DestroyResource b.ResId)
+            buffers.Iter (fun _ b -> attempt (fun () -> transport.DestroyResource b.ResId))
             buffers.Clear()
             if errors.Count > 0 then
 #if RBT
@@ -1140,6 +1655,22 @@ type VirglDevice(transport: IVirglTransport) =
 #else
                 raise (AggregateException("VirGL device disposal failed", errors))
 #endif
+
+    /// Create a contiguous bump-appended UBO streaming ring on this VirglDevice.
+    member this.CreateUboRing(capacityBytes: int) : VirglUboRing =
+        new VirglUboRing(this :> IGpuDevice, capacityBytes, 16)
+
+    /// Zero-alloc slice upload of [0..len) from a caller-owned staging buffer (used by VirglUboRing).
+    member _.WriteBufferPrefix(buf: GpuBuffer, offset: uint64, data: byte[], len: int) : unit =
+        if len > 0 then
+            match buffers.TryFind buf.Id with
+            | ValueSome bo ->
+                if offset > bo.Size || uint64 len > bo.Size - offset || len > data.Length then
+                    invalidArg "offset" "VirGL write out of bounds"
+                waitForSubmission ()
+                let n = uint32 len
+                transport.UploadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, data)
+            | ValueNone -> ()
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
@@ -1184,16 +1715,16 @@ type VirglDevice(transport: IVirglTransport) =
             { Id = id }
 
         member _.DestroyBuffer(buf) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo ->
+            match buffers.TryFind buf.Id with
+            | ValueSome bo ->
                 waitForSubmission ()
                 transport.DestroyResource bo.ResId
                 buffers.Remove buf.Id |> ignore
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.WriteBuffer(buf, offset, data) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo when data.Length > 0 ->
+            match buffers.TryFind buf.Id with
+            | ValueSome bo when data.Length > 0 ->
                 if offset > bo.Size || uint64 data.Length > bo.Size - offset then invalidArg "offset" "VirGL write out of bounds"
                 waitForSubmission ()
                 let n = uint32 data.Length
@@ -1201,8 +1732,8 @@ type VirglDevice(transport: IVirglTransport) =
             | _ -> ()
 
         member _.ReadBuffer(buf, offset, dst) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo when dst.Length > 0 ->
+            match buffers.TryFind buf.Id with
+            | ValueSome bo when dst.Length > 0 ->
                 if offset > bo.Size || uint64 dst.Length > bo.Size - offset then invalidArg "offset" "VirGL read out of bounds"
                 waitForSubmission ()
                 let n = uint32 dst.Length
@@ -1210,8 +1741,8 @@ type VirglDevice(transport: IVirglTransport) =
             | _ -> ()
 #if !RBT
         member _.ReadBufferSpan(buf, offset, dst) =
-            match buffers.TryGetValue buf.Id with
-            | true, bo when dst.Length > 0 ->
+            match buffers.TryFind buf.Id with
+            | ValueSome bo when dst.Length > 0 ->
                 if offset > bo.Size || uint64 dst.Length > bo.Size - offset then invalidArg "offset" "VirGL read out of bounds"
                 waitForSubmission ()
                 let n = dst.Length
@@ -1276,12 +1807,14 @@ type VirglDevice(transport: IVirglTransport) =
             { Id = id }
 
         member _.DestroyTexture(tex) =
-            match textures.TryGetValue tex.Id with
-            | true, t ->
-                for entry in views do
-                    if entry.Value.TexId = tex.Id then
-                        releaseView entry.Value
-                        views.Remove entry.Key |> ignore
+            match textures.TryFind tex.Id with
+            | ValueSome t ->
+                let toRemove = ResizeArray<uint64>()
+                views.Iter (fun k v ->
+                    if v.TexId = tex.Id then
+                        releaseView v
+                        toRemove.Add k)
+                for k in toRemove do views.Remove k |> ignore
                 flushPendingOnly ()
                 waitForSubmission ()
                 transport.DestroyResource t.ResId
@@ -1289,13 +1822,13 @@ type VirglDevice(transport: IVirglTransport) =
 #if RBT_GPU_QA
                 qaDrawn.Remove tex.Id |> ignore
 #endif
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.WriteTexture(tex, data, rowStride, width, height) =
-            match textures.TryGetValue tex.Id with
-            | true, t when t.Target = Pipe.TextureCube ->
+            match textures.TryFind tex.Id with
+            | ValueSome t when t.Target = Pipe.TextureCube ->
                 invalidArg "tex" "VirGL cube textures can only be written with WriteTextureLayer"
-            | true, t when width > 0u && height > 0u ->
+            | ValueSome t when width > 0u && height > 0u ->
                 let row = uint64 width * uint64 (bytesPerTexel t.Desc.Format)
                 let pitch = if rowStride = 0u then row else uint64 rowStride
                 if width > t.Desc.Width || height > t.Desc.Height || pitch < row || row > uint64 data.Length ||
@@ -1332,11 +1865,11 @@ type VirglDevice(transport: IVirglTransport) =
             { Id = id }
 
         member _.DestroyTextureView(view) =
-            match views.TryGetValue view.Id with
-            | true, v ->
+            match views.TryFind view.Id with
+            | ValueSome v ->
                 releaseView v
                 views.Remove view.Id |> ignore
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.CreateSampler(desc) =
             let id = allocId ()
@@ -1359,11 +1892,11 @@ type VirglDevice(transport: IVirglTransport) =
             { Id = id }
 
         member _.DestroySampler(smp) =
-            match samplers.TryGetValue smp.Id with
-            | true, s ->
+            match samplers.TryFind smp.Id with
+            | ValueSome s ->
                 samplers.Remove smp.Id |> ignore
                 pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.CreateShaderModule(desc) =
             let kRes =
@@ -1379,18 +1912,39 @@ type VirglDevice(transport: IVirglTransport) =
                 let id = allocId ()
                 let h = allocObj ()
                 pendingCmds.CreateShader(h, tgsi.PipeShaderType, tgsi.Text, uint32 tgsi.SharedBytes)
+                let cubeSet = TextureOps.cubeBindings k
+                let uSpecs = ResizeArray<UniformSlotSpec>(tgsi.UniformMap.Count)
+                for KeyValue((setIdx, binding), slot) in tgsi.UniformMap do
+                    uSpecs.Add {
+                        SetIdx = uint32 setIdx
+                        Binding = uint32 binding
+                        Slot = uint32 slot
+                        RequiredBytes = uint64 uniformBytes.[slot]
+                        IsDynamic = ((dynamicUniforms >>> slot) &&& 1UL) <> 0UL
+                    }
+                let tSpecs = ResizeArray<TexSlotSpec>(tgsi.TextureMap.Count)
+                for KeyValue((texBinding, sampBinding), slot) in tgsi.TextureMap do
+                    tSpecs.Add {
+                        TexBinding = uint32 texBinding
+                        SampBinding = uint32 sampBinding
+                        Slot = slot
+                        IsCube = not cubeSet.IsEmpty && cubeSet.Contains texBinding
+                    }
                 shaders.[id] <- {
                     Tgsi = tgsi; UniformBytes = uniformBytes; DynamicUniforms = dynamicUniforms
-                    CubeTextures = TextureOps.cubeBindings k; Handle = h; References = 1
+                    CubeTextures = cubeSet
+                    UniformSpecs = uSpecs.ToArray()
+                    TexSpecs = tSpecs.ToArray()
+                    Handle = h; References = 1
                 }
                 Ok { Id = id }
 
         member _.DestroyShaderModule(sm) =
-            match shaders.TryGetValue sm.Id with
-            | true, s ->
+            match shaders.TryFind sm.Id with
+            | ValueSome s ->
                 shaders.Remove sm.Id |> ignore
                 releaseShader s
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.CreateBindGroupLayout(desc) =
             let id = allocId ()
@@ -1402,9 +1956,16 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.CreateBindGroup(desc) =
             let id = allocId ()
-            let layout = match bgls.TryGetValue desc.Layout.Id with true, l -> l.Entries | _ -> [||]
+            let layout = match bgls.TryFind desc.Layout.Id with ValueSome l -> l.Entries | ValueNone -> [||]
             let entries = desc.Entries |> Array.map (fun e -> e.Binding, e.Resource) |> Map.ofArray
-            bgs.[id] <- { Layout = layout; Entries = entries }
+            let fastSlots = Array.zeroCreate<BindGroupResource> MaxFastBgBindings
+            let mutable fastMask = 0u
+            for i = 0 to desc.Entries.Length - 1 do
+                let e = desc.Entries.[i]
+                if e.Binding < uint32 MaxFastBgBindings then
+                    fastSlots.[int e.Binding] <- e.Resource
+                    fastMask <- fastMask ||| (1u <<< int e.Binding)
+            bgs.[id] <- { Layout = layout; Entries = entries; FastMask = fastMask; FastSlots = fastSlots }
             { Id = id }
 
         member _.DestroyBindGroup(bg) =
@@ -1418,41 +1979,51 @@ type VirglDevice(transport: IVirglTransport) =
 #endif
 
         member _.DestroyRenderPipeline(rp) =
-            match renderPipes.TryGetValue rp.Id with
-            | true, p ->
+            match renderPipes.TryFind rp.Id with
+            | ValueSome p ->
                 renderPipes.Remove rp.Id |> ignore
                 releasePipeline p
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.CreateComputePipeline(desc) =
-            match shaders.TryGetValue desc.Shader.Id with
-            | false, _ -> Error "missing compute shader module"
-            | true, cs when cs.Tgsi.PipeShaderType <> Pipe.ShaderCompute -> Error "expected a compute shader module"
-            | true, cs ->
+            match shaders.TryFind desc.Shader.Id with
+            | ValueNone -> Error "missing compute shader module"
+            | ValueSome cs when cs.Tgsi.PipeShaderType <> Pipe.ShaderCompute -> Error "expected a compute shader module"
+            | ValueSome cs ->
                 retainShader cs
                 let id = allocId ()
                 computePipes.[id] <- { Desc = desc; Cs = cs }
                 Ok { Id = id }
 
         member _.DestroyComputePipeline(cp) =
-            match computePipes.TryGetValue cp.Id with
-            | true, pipeline ->
+            match computePipes.TryFind cp.Id with
+            | ValueSome pipeline ->
                 computePipes.Remove cp.Id |> ignore
                 releaseShader pipeline.Cs
-            | _ -> ()
+            | ValueNone -> ()
 
         member _.CreateCommandEncoder() =
+            let borrowBuf () =
+                if not passOpsInUse then
+                    passOpsInUse <- true
+                    reusablePassOps
+                else Array.zeroCreate<PassOpStruct> 64
+            let returnBuf (grown: PassOpStruct[]) =
+                if passOpsInUse then reusablePassOps <- grown
             VirglCommandEncoder(
                 rejectCubeAttachments,
                 requireStencilBacking,
                 rejectCubeCopy,
+                borrowBuf,
+                returnBuf,
                 (fun ops ->
                     let id = allocId ()
                     cmdBufs.[id] <- List.ofSeq ops
                     { Id = id })) :> IGpuCommandEncoder
 
         member _.Submit(cbs) =
-            let cb = VirglCommandBuffer()
+            let cb = reusableCb
+            cb.ClearBuffer()
 #if RBT_GPU_QA
             qaRecorded.Clear() // Left over if an earlier submission failed.
 #endif
@@ -1514,11 +2085,11 @@ type VirglDevice(transport: IVirglTransport) =
                     cmdBufs.Remove c.Id |> ignore
                     for op in ops do
                         match op with
-                        | CmdRenderPass(desc, pops) -> recordRenderPass cb desc pops
+                        | CmdRenderPass(desc, pops, popCount) -> recordRenderPass cb desc pops popCount
                         | CmdComputePass(cops) -> recordComputePass cb cops
                         | CmdCopyBufToBuf(srcId, sOff, dstId, dOff, size) ->
-                            match buffers.TryGetValue srcId, buffers.TryGetValue dstId with
-                            | (true, s), (true, d) ->
+                            match buffers.TryFind srcId, buffers.TryFind dstId with
+                            | ValueSome s, ValueSome d ->
                                 if sOff > s.Size || size > s.Size - sOff || dOff > d.Size || size > d.Size - dOff ||
                                    (srcId = dstId && sOff < dOff + size && dOff < sOff + size) then
                                     invalidArg "cbs" "Invalid VirGL buffer copy region"
@@ -1526,21 +2097,21 @@ type VirglDevice(transport: IVirglTransport) =
                                     cb.ResourceCopyRegion(d.ResId, 0u, uint32 dOff, 0u, 0u, s.ResId, 0u, uint32 sOff, 0u, 0u, uint32 size, 1u, 1u)
                             | _ -> ()
                         | CmdCopyBufToTex(srcId, sOff, stride, dstId, x, y, w, h) ->
-                            match buffers.TryGetValue srcId, textures.TryGetValue dstId with
-                            | (true, s), (true, d) ->
+                            match buffers.TryFind srcId, textures.TryFind dstId with
+                            | ValueSome s, ValueSome d ->
                                 copyRows true s sOff stride d x y w h
 #if RBT_GPU_QA
                                 qaRecorded.Add(struct (dstId, true, 0, 0UL))
 #endif
                             | _ -> ()
                         | CmdCopyTexToBuf(srcId, x, y, w, h, dstId, dOff, stride) ->
-                            match textures.TryGetValue srcId, buffers.TryGetValue dstId with
-                            | (true, s), (true, d) ->
+                            match textures.TryFind srcId, buffers.TryFind dstId with
+                            | ValueSome s, ValueSome d ->
                                 copyRows false d dOff stride s x y w h
                             | _ -> ()
                         | CmdCopyTexToTex(srcId, dstId, w, h) ->
-                            match textures.TryGetValue srcId, textures.TryGetValue dstId with
-                            | (true, s), (true, d) ->
+                            match textures.TryFind srcId, textures.TryFind dstId with
+                            | ValueSome s, ValueSome d ->
                                 cb.Blit(0xFu, Pipe.FilterNearest, false, 0u, 0u, w, h,
                                         d.ResId, 0u, d.VirglFormat, 0u, 0u, 0u, w, h, 1u,
                                         s.ResId, 0u, s.VirglFormat, 0u, 0u, 0u, w, h, 1u)
@@ -1552,8 +2123,10 @@ type VirglDevice(transport: IVirglTransport) =
             try
                 for c in cbs do record c
             with _ ->
+                passOpsInUse <- false
                 requeueObjects ()
                 reraise ()
+            passOpsInUse <- false
 
             if cb.Count > 0 then
                 lastFence <- transport.Submit3d (cb.ToArray())

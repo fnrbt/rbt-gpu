@@ -399,6 +399,20 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
     let ownerGate = obj ()
     // Counts image-mode submissions, including failed ones.
     let mutable clock = 0L
+    // Reusable per-transport scratch buffers for zero-alloc execute() hot path.
+    let execEmitted = HashSet<uint32>()
+    let execIds = List<uint32>()
+    let execIdSet = HashSet<uint32>()
+    let execCleared = Dictionary<uint32, uint32>()
+    let execStencilStates = HashSet<uint32>()
+    let execTouched = HashSet<uint32>()
+    let execDiscarded = HashSet<uint32>()
+    let execWritten = HashSet<uint32>()
+    let execAttachments = HashSet<uint32>()
+    let execUnsupported = List<string>()
+    let execOtherUses = HashSet<uint32>()
+    let execStatesByHeader = Dictionary<uint32, List<uint32[]>>()
+    let mutable execStreamArr = Array.zeroCreate<uint32> 4096
 
     let storage (r: Resource) =
         if r.Data.Length = 0 then r.Data <- Array.zeroCreate r.Size
@@ -769,18 +783,53 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 else Array.blit backing off data pos row
 
     let execute (words: uint32[]) =
-        let packets = match decodeAndValidateStream words with Ok p -> p | Error e -> invalidArg "words" e
-        let emitted = HashSet<uint32>()
-        let ids = List<uint32>()
-        let stream = List<uint32>()
+        match validateStreamOnly words with
+        | Error e -> invalidArg "words" e
+        | Ok _ -> ()
+        execEmitted.Clear()
+        execIds.Clear()
+        execIdSet.Clear()
+        execCleared.Clear()
+        execStencilStates.Clear()
+        execTouched.Clear()
+        execDiscarded.Clear()
+        execWritten.Clear()
+        execAttachments.Clear()
+        execUnsupported.Clear()
+        execOtherUses.Clear()
+        execStatesByHeader.Clear()
+        let emitted = execEmitted
+        let ids = execIds
+        let idSet = execIdSet
+        let mutable streamLen = 0
+        let ensureStream (extra: int) =
+            let needed = streamLen + extra
+            if needed > execStreamArr.Length then
+                let mutable cap = execStreamArr.Length * 2
+                while cap < needed do cap <- cap * 2
+                let grown = Array.zeroCreate<uint32> cap
+                Array.blit execStreamArr 0 grown 0 streamLen
+                execStreamArr <- grown
+        let emitWord (w: uint32) =
+            ensureStream 1
+            execStreamArr.[streamLen] <- w
+            streamLen <- streamLen + 1
+        let emitSlice (src: uint32[]) (srcOff: int) (cnt: int) =
+            ensureStream cnt
+            Array.blit src srcOff execStreamArr streamLen cnt
+            streamLen <- streamLen + cnt
+        let streamToArray () =
+            let out = Array.zeroCreate<uint32> streamLen
+            Array.blit execStreamArr 0 out 0 streamLen
+            out
         // Resources of the bound color attachments: one, or in image mode up to two.
         let mutable colors = Array.empty<uint32>
         let mutable depth = 0u
         // Outside image mode only: by depth attachment, the Pipe.ClearDepth and
         // Pipe.ClearStencil flags of its clears so far, and the emitted
         // depth-stencil states that enable stencil on either side.
-        let cleared = Dictionary<uint32, uint32>()
-        let stencilStates = HashSet<uint32>()
+        let cleared = execCleared
+        let stencilStates = execStencilStates
         let mutable stencilEnabled = false
         let clearedFlags id =
             match cleared.TryGetValue id with
@@ -788,21 +837,21 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             | _ -> 0u
         // Textures used so far, and those whose first use was a color clear or a
         // copy over all of it, which makes their earlier contents irrelevant.
-        let touched = HashSet<uint32>()
-        let discarded = HashSet<uint32>()
+        let touched = execTouched
+        let discarded = execDiscarded
         // Color textures cleared, drawn or copied to so far.
-        let written = HashSet<uint32>()
+        let written = execWritten
         // Image mode only: every color and depth attachment and copy destination.
-        let attachments = HashSet<uint32>()
+        let attachments = execAttachments
         // Report these violations after decoding the whole stream, so its
         // object creations and destructions still match the device's handles.
-        let unsupported = List<string>()
+        let unsupported = execUnsupported
         // Resources used other than as vertex or index buffers, so far as that matters
         // for geometry leases, and whether the stream allows any leases at all.
-        let otherUses = HashSet<uint32>()
+        let otherUses = execOtherUses
         let mutable leasable = true
         let resource id =
-            if id <> 0u && not (ids.Contains id) then ids.Add id
+            if id <> 0u && idSet.Add id then ids.Add id
         let bind handle =
             if handle <> 0u && emitted.Add handle then
                 let packet = objects.[handle]
@@ -824,11 +873,11 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     | true, _ when kind = ObjectType.SamplerView && packet.[3] >>> 24 = Pipe.TextureCube ->
                         unsupported.Add "Gpu/1 cube map views require a cube map"
                     | _ -> ()
-                stream.AddRange packet
+                emitSlice packet 0 packet.Length
         // Each pipeline owns four handles, but many pipelines share identical
         // state. Reuse those immutable objects within this one-shot context so
         // combinations of cull/depth modes don't exhaust its 128 object slots.
-        let statesByHeader = Dictionary<uint32, List<uint32[]>>()
+        let statesByHeader = execStatesByHeader
         let bindState handle =
             if handle = 0u || emitted.Contains handle then handle
             else
@@ -876,23 +925,31 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     discarded.Add dst |> ignore
                 attachments.Add dst |> ignore
                 written.Add dst |> ignore
-                stream.AddRange(copyWords dst dstX dstY 0u src srcX srcY width height)
+                let cw = copyWords dst dstX dstY 0u src srcX srcY width height
+                emitSlice cw 0 cw.Length
             | _ -> unsupported.Add "Gpu/1 only copies exact regions between distinct 8-bit render target textures"
-        for p in packets do
-            let at i = words.[p.Offset + i]
-            if p.Cmd = ContextCmd.CreateObject then
-                if p.ObjType = ObjectType.Shader && (at 2 > Pipe.ShaderFragment || at 3 &&& 0x80000000u <> 0u) then
+        let mutable pktOff = 0
+        while pktOff < words.Length do
+            let hdr = words.[pktOff]
+            let pCmd = int (hdr &&& 0xFFu)
+            let pObjType = int ((hdr >>> 8) &&& 0xFFu)
+            let pPayloadLen = int ((hdr >>> 16) &&& 0xFFFFu)
+            let at i = words.[pktOff + i]
+            if pCmd = ContextCmd.CreateObject then
+                if pObjType = ObjectType.Shader && (at 2 > Pipe.ShaderFragment || at 3 &&& 0x80000000u <> 0u) then
                     invalidOp "Gpu/1 requires single-packet vertex and fragment shaders"
-                objects.Add(at 1, words.[p.Offset .. p.Offset + p.PayloadLen])
-            elif p.Cmd = ContextCmd.DestroyObject then
+                let copy = Array.zeroCreate<uint32> (pPayloadLen + 1)
+                Array.blit words pktOff copy 0 (pPayloadLen + 1)
+                objects.Add(at 1, copy)
+            elif pCmd = ContextCmd.DestroyObject then
                 objects.Remove(at 1) |> ignore
-            elif p.Cmd = ContextCmd.BindObject then
+            elif pCmd = ContextCmd.BindObject then
                 let handle = bindState (at 1)
                 // Handle 0 unbinds, and is never in the set.
-                if p.ObjType = ObjectType.Dsa then stencilEnabled <- stencilStates.Contains handle
-                stream.Add(at 0)
-                stream.Add handle
-            elif imageMode && p.Cmd = ContextCmd.Blit then
+                if pObjType = ObjectType.Dsa then stencilEnabled <- stencilStates.Contains handle
+                emitWord (at 0)
+                emitWord handle
+            elif imageMode && pCmd = ContextCmd.Blit then
                 let formatIs id format =
                     match resources.TryGetValue id with
                     | true, r -> r.Desc.Format = format
@@ -903,12 +960,12 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                    at 10 = at 19 && at 11 = at 20 && formatIs (at 4) (at 6) && formatIs (at 13) (at 15) then
                     copyRegion (at 4) (at 7) (at 8) (at 13) (at 16) (at 17) (at 10) (at 11)
                 else unsupported.Add "Gpu/1 only supports blits that copy pixels exactly"
-            elif imageMode && p.Cmd = ContextCmd.ResourceCopyRegion then
+            elif imageMode && pCmd = ContextCmd.ResourceCopyRegion then
                 if at 2 = 0u && at 5 = 0u && at 7 = 0u && at 10 = 0u && at 13 = 1u then
                     copyRegion (at 1) (at 3) (at 4) (at 6) (at 8) (at 9) (at 11) (at 12)
                 else unsupported.Add "Gpu/1 only copies level 0 of 2D textures"
             else
-                match p.Cmd with
+                match pCmd with
                 | c when c = ContextCmd.BindShader -> bind (at 1)
                 | c when c = ContextCmd.SetFramebufferState ->
                     let count = int (at 1)
@@ -928,11 +985,16 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                         unsupported.Add "Gpu/1 color attachments must be distinct textures"
                     colors <- targets
                     if imageMode then
-                        for id in Array.append colors [| depth |] do
+                        for ci = 0 to colors.Length - 1 do
+                            let id = colors.[ci]
                             if id <> 0u then
                                 attachments.Add id |> ignore
                                 if resources.[id].Desc.Bind &&& (Pipe.BindRenderTarget ||| Pipe.BindDepthStencil) = 0u then
                                     unsupported.Add "Gpu/1 image mode requires render attachment usage"
+                        if depth <> 0u then
+                            attachments.Add depth |> ignore
+                            if resources.[depth].Desc.Bind &&& (Pipe.BindRenderTarget ||| Pipe.BindDepthStencil) = 0u then
+                                unsupported.Add "Gpu/1 image mode requires render attachment usage"
                 | c when c = ContextCmd.Clear ->
                     if imageMode && colors.Length = 0 then unsupported.Add "Gpu/1 clear lacks a color target"
                     if not imageMode && depth <> 0u then
@@ -951,26 +1013,35 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                             if clearedFlags depth &&& Pipe.ClearStencil = 0u then
                                 unsupported.Add "Gpu/1 requires a stencil clear before drawing with stencil enabled"
                         | _ -> unsupported.Add "Gpu/1 requires a D24S8 attachment to draw with stencil enabled"
-                    for id in colors do
+                    for ci = 0 to colors.Length - 1 do
+                        let id = colors.[ci]
                         touched.Add id |> ignore
                         written.Add id |> ignore
                 | c when c = ContextCmd.SetVertexBuffers ->
-                    for i in 3 .. 3 .. p.PayloadLen do resource (at i)
+                    let mutable vi = 3
+                    while vi <= pPayloadLen do
+                        resource (at vi)
+                        vi <- vi + 3
                 | c when c = ContextCmd.SetIndexBuffer -> resource (at 1)
                 | c when c = ContextCmd.SetUniformBuffer ->
-                    resource (at 5)
-                    otherUses.Add(at 5) |> ignore
+                    let resId = at 5
+                    resource resId
+                    otherUses.Add resId |> ignore
                 | c when c = ContextCmd.SetSamplerViews || c = ContextCmd.BindSamplerStates ->
-                    for i = 3 to p.PayloadLen do
-                        bind (at i)
-                        if imageMode && c = ContextCmd.SetSamplerViews && at i <> 0u then
-                            let id = objects.[at i].[2]
+                    for i = 3 to pPayloadLen do
+                        let h = at i
+                        bind h
+                        if imageMode && c = ContextCmd.SetSamplerViews && h <> 0u then
+                            let id = objects.[h].[2]
                             let r = resources.[id]
                             // A later clear must not discard what this reads.
                             touched.Add id |> ignore
                             // VirglDevice sets views for every draw that samples,
                             // so views left over from another pass don't matter.
-                            if Array.contains id colors || id = depth then
+                            let mutable isBoundColor = false
+                            for ci = 0 to colors.Length - 1 do
+                                if colors.[ci] = id then isBoundColor <- true
+                            if isBoundColor || id = depth then
                                 unsupported.Add "Gpu/1 image mode cannot sample a bound attachment"
                             elif r.Desc.Bind &&& Pipe.BindSamplerView = 0u then
                                 unsupported.Add "Gpu/1 image mode requires sampler usage"
@@ -982,14 +1053,15 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 // SetShaderBuffers, might let the GPU write to a buffer.
                 | c when c > ContextCmd.BindSamplerStates -> leasable <- false
                 | _ -> ()
-                for i = 0 to p.PayloadLen do stream.Add(at i)
+                emitSlice words pktOff (pPayloadLen + 1)
+            pktOff <- pktOff + 1 + pPayloadLen
         // Even if nothing else is left to submit.
         if unsupported.Count > 0 then invalidOp unsupported.[0]
-        if stream.Count > 0 then
+        if streamLen > 0 then
             // In image mode, a submission that only copies has no color attachments.
             if (if imageMode then attachments.Count = 0 else colors.Length = 0) ||
-               ids.Count > descriptorLimit || emitted.Count > 256 || (not imageMode && stream.Count > maxStreamWords) then
-                invalidOp ("Gpu/1 submission exceeds native limits or lacks a color target (att=" + string attachments.Count + " ids=" + string ids.Count + " emitted=" + string emitted.Count + " words=" + string stream.Count + ")")
+               ids.Count > descriptorLimit || emitted.Count > 256 || (not imageMode && streamLen > maxStreamWords) then
+                invalidOp ("Gpu/1 submission exceeds native limits or lacks a color target (att=" + string attachments.Count + " ids=" + string ids.Count + " emitted=" + string emitted.Count + " words=" + string streamLen + ")")
             // Buffers without a present lease take a transient handle. Already-leased
             // geometry buffers have UploadBytes = 0 and take no transient handle.
             let isPresentLease id =
@@ -1021,7 +1093,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
             // Image mode only, as every attachment then persists between the pieces of an
             // oversized stream. Empty if it fits. Throws if it cannot be split.
             let segments =
-                if stream.Count > maxStreamWords then DrawBudget.split maxStreamWords (stream.ToArray())
+                if streamLen > maxStreamWords then DrawBudget.split maxStreamWords (streamToArray ())
                 else Array.empty
             // Cube maps read as zero wherever they were not written. Allocates only on
             // the first use of one without any writes, now that its size was checked.
@@ -1077,9 +1149,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                                 if not (attachments.Contains b.Id) &&
                                    bindings.Length + staged.Count < descriptorLimit &&
                                    transients + staged.Count < maxTransientDescriptors &&
-                                   stream.Count + copies.Count + copyWordCount <= maxStreamWords &&
+                                   streamLen + copies.Count + copyWordCount <= maxStreamWords &&
                                    uploadBytes + size <= maxUploadBytes then
-                                    while ids.Contains stagingId do stagingId <- stagingId - 1u
+                                    while idSet.Contains stagingId do stagingId <- stagingId - 1u
                                     staged.Add(staging stagingId r width height (dirtyPixels r layer))
                                     copies.AddRange(copyWords b.Id left top (uint32 layer) stagingId 0u 0u width height)
                                     stagingId <- stagingId - 1u
@@ -1099,14 +1171,14 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     // Nothing below runs unless every piece succeeds.
                     for words in segments do send bindings words (-1) Array.empty |> ignore
                 elif staged.Count > 0 then
-                    let combined = Array.append (copies.ToArray()) (stream.ToArray())
+                    let combined = Array.append (copies.ToArray()) (streamToArray ())
                     send (Array.append bindings (staged.ToArray())) combined (-1) Array.empty |> ignore
                     // Until here a failure leaves the textures dirty. All that this only
                     // reads are now current, whether refreshed here or before.
                     for b in bindings do
                         if b.Persistent && not (attachments.Contains b.Id) then
                             markAllClean b.Resource
-                else send bindings (stream.ToArray()) (-1) Array.empty |> ignore
+                else send bindings (streamToArray ()) (-1) Array.empty |> ignore
                 for id in attachments do
                     let r = resources.[id]
                     r.Data <- Array.empty
@@ -1117,7 +1189,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 let mutable targetIdx = -1
                 for k = 0 to ids.Count - 1 do
                     if targetIdx < 0 && ids.[k] = target then targetIdx <- k
-                send bindings (stream.ToArray()) targetIdx (storage resources.[target]) |> ignore
+                send bindings (streamToArray ()) targetIdx (storage resources.[target]) |> ignore
         fence <- fence + 1UL
         fence
 

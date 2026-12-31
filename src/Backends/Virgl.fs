@@ -667,6 +667,16 @@ type VirglCommandBuffer() =
             buf.Add offset
             buf.Add resHandle
 
+    /// Zero-alloc variant of SetVertexBuffers reading from caller-owned flat arrays.
+    member this.SetVertexBuffersFlat(count: int, strides: uint32[], offsets: uint32[], resHandles: uint32[]) =
+        this.Cmd0(ContextCmd.SetVertexBuffers, 0, count * 3)
+        let mutable i = 0
+        while i < count do
+            buf.Add strides.[i]
+            buf.Add offsets.[i]
+            buf.Add resHandles.[i]
+            i <- i + 1
+
     /// VIRGL_CCMD_SET_INDEX_BUFFER (size = 1 to unbind, 3 to bind)
     member this.SetIndexBuffer(ib: (uint32 * uint32 * uint32) option) =
         match ib with
@@ -678,6 +688,13 @@ type VirglCommandBuffer() =
             buf.Add resHandle
             buf.Add indexSize
             buf.Add offset
+
+    /// Zero-alloc variant of SetIndexBuffer for bound index buffers.
+    member this.SetIndexBufferDirect(resHandle: uint32, indexSize: uint32, offset: uint32) =
+        this.Cmd0(ContextCmd.SetIndexBuffer, 0, 3)
+        buf.Add resHandle
+        buf.Add indexSize
+        buf.Add offset
 
     /// VIRGL_CCMD_SET_CONSTANT_BUFFER (size = 2 + dataWords)
     member this.SetConstantBuffer(shaderType: uint32, index: uint32, data: byte[]) =
@@ -713,12 +730,32 @@ type VirglCommandBuffer() =
         buf.Add startSlot
         buf.AddRange viewHandles
 
+    /// Zero-alloc variant of SetSamplerViews reading first `count` handles from caller scratch.
+    member this.SetSamplerViewsSlice(shaderType: uint32, startSlot: uint32, viewHandles: uint32[], count: int) =
+        this.Cmd0(ContextCmd.SetSamplerViews, 0, 2 + count)
+        buf.Add shaderType
+        buf.Add startSlot
+        let mutable i = 0
+        while i < count do
+            buf.Add viewHandles.[i]
+            i <- i + 1
+
     /// VIRGL_CCMD_BIND_SAMPLER_STATES (size = 2 + n)
     member this.BindSamplerStates(shaderType: uint32, startSlot: uint32, samplerHandles: uint32[]) =
         this.Cmd0(ContextCmd.BindSamplerStates, 0, 2 + samplerHandles.Length)
         buf.Add shaderType
         buf.Add startSlot
         buf.AddRange samplerHandles
+
+    /// Zero-alloc variant of BindSamplerStates reading first `count` handles from caller scratch.
+    member this.BindSamplerStatesSlice(shaderType: uint32, startSlot: uint32, samplerHandles: uint32[], count: int) =
+        this.Cmd0(ContextCmd.BindSamplerStates, 0, 2 + count)
+        buf.Add shaderType
+        buf.Add startSlot
+        let mutable i = 0
+        while i < count do
+            buf.Add samplerHandles.[i]
+            i <- i + 1
 
     /// VIRGL_CCMD_SET_SCISSOR_STATE (size = 3 for 1 scissor)
     member this.SetScissorState(startSlot: uint32, minX: uint32, minY: uint32, maxX: uint32, maxY: uint32) =
@@ -836,6 +873,90 @@ type DecodedCommand = {
     ObjType: int
     PayloadLen: int
 }
+
+/// Zero-alloc stream validator: validates every VirGL3D SUBMIT_3D packet header
+/// and word count in-place without allocating DecodedCommand records or linked lists.
+let validateStreamOnly (words: uint32[]) : Result<int, string> =
+    let mutable off = 0
+    let mutable count = 0
+    let mutable err = Option.None
+    while off < words.Length && err.IsNone do
+        let hdr = words.[off]
+        let cmd = int (hdr &&& 0xFFu)
+        let objType = int ((hdr >>> 8) &&& 0xFFu)
+        let len = int ((hdr >>> 16) &&& 0xFFFFu)
+        if cmd >= ContextCmd.MaxCommands then
+            err <- Some ("offset " + string off + ": invalid cmd " + string cmd)
+        elif off + 1 + len > words.Length then
+            err <- Some ("offset " + string off + ": cmd " + string cmd + " payload length " + string len + " overruns stream length " + string words.Length)
+        else
+            let checkExact expected name =
+                if len <> expected then
+                    err <- Some ("offset " + string off + ": " + name + " expected len " + string expected + ", got " + string len)
+            match cmd with
+            | c when c = ContextCmd.CreateObject ->
+                if len < 1 then err <- Some ("offset " + string off + ": CREATE_OBJECT len < 1")
+                elif objType = ObjectType.Null || objType >= ObjectType.MaxObjects then
+                    err <- Some ("offset " + string off + ": CREATE_OBJECT invalid objType " + string objType)
+                elif words.[off + 1] = 0u then
+                    err <- Some ("offset " + string off + ": CREATE_OBJECT handle 0")
+                elif objType = ObjectType.Blend then checkExact 11 "CREATE_BLEND"
+                elif objType = ObjectType.Rasterizer then checkExact 9 "CREATE_RASTERIZER"
+                elif objType = ObjectType.Dsa then checkExact 5 "CREATE_DSA"
+                elif objType = ObjectType.Surface then checkExact 5 "CREATE_SURFACE"
+                elif objType = ObjectType.MsaaSurface then checkExact 6 "CREATE_MSAA_SURFACE"
+                elif objType = ObjectType.SamplerView then checkExact 6 "CREATE_SAMPLER_VIEW"
+                elif objType = ObjectType.SamplerState then checkExact 9 "CREATE_SAMPLER_STATE"
+                elif objType = ObjectType.Shader && len < 5 then
+                    err <- Some ("offset " + string off + ": CREATE_SHADER len " + string len + " < 5")
+                elif objType = ObjectType.VertexElements && (len < 1 || (len - 1) % 4 <> 0) then
+                    err <- Some ("offset " + string off + ": CREATE_VERTEX_ELEMENTS bad len " + string len)
+            | c when c = ContextCmd.BindObject -> checkExact 1 "BIND_OBJECT"
+            | c when c = ContextCmd.DestroyObject -> checkExact 1 "DESTROY_OBJECT"
+            | c when c = ContextCmd.SetViewportState ->
+                if len < 1 || (len - 1) % 6 <> 0 then
+                    err <- Some ("offset " + string off + ": SET_VIEWPORT_STATE bad len " + string len)
+            | c when c = ContextCmd.SetFramebufferState ->
+                if len < 2 || len <> 2 + int words.[off + 1] then
+                    err <- Some ("offset " + string off + ": SET_FRAMEBUFFER_STATE bad len " + string len)
+            | c when c = ContextCmd.SetVertexBuffers ->
+                if len % 3 <> 0 then
+                    err <- Some ("offset " + string off + ": SET_VERTEX_BUFFERS bad len " + string len)
+            | c when c = ContextCmd.Clear -> checkExact 8 "CLEAR"
+            | c when c = ContextCmd.DrawVbo ->
+                if len <> 12 && len <> 14 && len <> 20 then
+                    err <- Some ("offset " + string off + ": DRAW_VBO bad len " + string len)
+            | c when c = ContextCmd.ResourceInlineWrite ->
+                if len < 11 then
+                    err <- Some ("offset " + string off + ": RESOURCE_INLINE_WRITE len " + string len + " < 11")
+            | c when c = ContextCmd.SetSamplerViews ->
+                if len < 2 then err <- Some ("offset " + string off + ": SET_SAMPLER_VIEWS len " + string len + " < 2")
+            | c when c = ContextCmd.SetIndexBuffer ->
+                if len <> 1 && len <> 3 then
+                    err <- Some ("offset " + string off + ": SET_INDEX_BUFFER bad len " + string len)
+            | c when c = ContextCmd.SetConstantBuffer ->
+                if len < 2 then err <- Some ("offset " + string off + ": SET_CONSTANT_BUFFER len " + string len + " < 2")
+            | c when c = ContextCmd.SetStencilRef -> checkExact 1 "SET_STENCIL_REF"
+            | c when c = ContextCmd.SetBlendColor -> checkExact 4 "SET_BLEND_COLOR"
+            | c when c = ContextCmd.SetScissorState ->
+                if len < 1 || (len - 1) % 2 <> 0 then
+                    err <- Some ("offset " + string off + ": SET_SCISSOR_STATE bad len " + string len)
+            | c when c = ContextCmd.Blit -> checkExact 21 "BLIT"
+            | c when c = ContextCmd.ResourceCopyRegion -> checkExact 13 "RESOURCE_COPY_REGION"
+            | c when c = ContextCmd.BindSamplerStates ->
+                if len < 2 then err <- Some ("offset " + string off + ": BIND_SAMPLER_STATES len " + string len + " < 2")
+            | c when c = ContextCmd.SetUniformBuffer -> checkExact 5 "SET_UNIFORM_BUFFER"
+            | c when c = ContextCmd.BindShader -> checkExact 2 "BIND_SHADER"
+            | c when c = ContextCmd.SetShaderBuffers ->
+                if len < 2 || (len - 2) % 3 <> 0 then
+                    err <- Some ("offset " + string off + ": SET_SHADER_BUFFERS bad len " + string len)
+            | c when c = ContextCmd.LaunchGrid -> checkExact 8 "LAUNCH_GRID"
+            | _ -> ()
+            count <- count + 1
+            off <- off + 1 + len
+    match err with
+    | Some e -> Error e
+    | Option.None -> Ok count
 
 /// Validate every command packet header and word count in a VirGL3D SUBMIT_3D stream.
 let decodeAndValidateStream (words: uint32[]) : Result<DecodedCommand list, string> =
