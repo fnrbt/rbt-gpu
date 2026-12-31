@@ -1069,25 +1069,35 @@ let private testBug20VirglBlitResolve () : Result<unit, string> =
     match mismatch with
     | Some err -> Error err
     | Option.None ->
-        // (c) Negative validation: self-blit, out-of-bounds, scissored blit, empty mask must be rejected.
+        // (c) General Operation.Blit supports self-blit and scissored blit; invalid boxes/masks/scissors are rejected.
+        let expectOk label (build: VirglCommandBuffer -> unit) =
+            let cb = VirglCommandBuffer()
+            build cb
+            match sctx.Submit(cb.ToArray()) with
+            | Ok () -> ()
+            | Error e -> failwithf "BlitResolve %s: expected Ok, got Error: %s" label e
         let expectBad label (build: VirglCommandBuffer -> unit) =
             let cb = VirglCommandBuffer()
             build cb
             match sctx.Submit(cb.ToArray()) with
             | Error _ -> ()
             | Ok () -> failwithf "BlitResolve %s: expected rejection" label
-        expectBad "self-blit" (fun cb ->
+        expectOk "self-blit" (fun cb ->
             cb.Blit(0xFu, Pipe.FilterNearest, false, 0u, 0u, 4u, 4u,
                     1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u,
+                    1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u))
+        expectOk "scissored" (fun cb ->
+            cb.Blit(0xFu, Pipe.FilterNearest, true, 0u, 0u, 2u, 2u,
+                    2u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u,
+                    1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u))
+        expectBad "inverted-scissor" (fun cb ->
+            cb.Blit(0xFu, Pipe.FilterNearest, true, 3u, 0u, 1u, 2u,
+                    2u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u,
                     1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u))
         expectBad "out-of-bounds" (fun cb ->
             cb.Blit(0xFu, Pipe.FilterNearest, false, 0u, 0u, 8u, 8u,
                     2u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 8u, 8u, 1u,
                     1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 8u, 8u, 1u))
-        expectBad "scissored" (fun cb ->
-            cb.Blit(0xFu, Pipe.FilterNearest, true, 0u, 0u, 2u, 2u,
-                    2u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u,
-                    1u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u))
         expectBad "empty-mask" (fun cb ->
             cb.Blit(0u, Pipe.FilterNearest, false, 0u, 0u, 4u, 4u,
                     2u, 0u, Pipe.FmtR8G8B8A8Unorm, 0u, 0u, 0u, 4u, 4u, 1u,

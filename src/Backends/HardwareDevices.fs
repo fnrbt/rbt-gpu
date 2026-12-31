@@ -53,6 +53,9 @@ type private HardwareRenderPass
         member _.SetScissorRect(x, y, w, h) = setScissorRect x y w h
         member _.SetBlendConstant c = setBlendConstant c
         member _.SetStencilReference r = setStencilReference r
+#if RBT
+        member _.SetStencilReferences(front, _back) = setStencilReference (uint32 front)
+#endif
         member _.Draw(n, m, v, i) = draw n m v i
         member _.DrawIndexed(n, m, v, b, i) = drawIndexed n m v b i
         member _.End() = endPass ()
@@ -768,6 +771,10 @@ type BufferComputeDevice<'Kernel,'Dispatch> internal
                 let descriptor = renderDescriptor d entries vs ps
                 let p = { Desc = descriptor; Layouts = entries; VS = vs; PS = ps; Variants = Dictionary() }
                 { Id = add renders p } : GpuRenderPipeline)
+#if RBT
+        member _.CreateStencilRenderPipeline(_d, _s) = Error "Stencil pipelines are not supported on HardwareDevice"
+        member _.WriteTextureLayer(_t, _layer, _data, _offset, _pitch, _x, _y, _w, _h) = invalidOp "Layered texture writes are not supported on HardwareDevice"
+#endif
         member _.DestroyRenderPipeline p = renders.Remove p.Id |> ignore
         member _.CreateComputePipeline d =
             result (fun () ->

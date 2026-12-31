@@ -731,6 +731,13 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile, leasedB
                 initialize view
                 Storage.Target(texture, view)))
 
+    let writeTextureLayer texture layer data offset pitch x y width height =
+#if RBT
+        device.WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height)
+#else
+        (box device :?> ITextureLayerWriter).WriteTextureLayer(texture, layer, data, offset, pitch, x, y, width, height)
+#endif
+
     let writeTexture texture x y width height (packed: byte[]) =
         if x = 0u && y = 0u then
             device.WriteTexture(texture, packed, width * 4u, width, height)
@@ -1965,7 +1972,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile, leasedB
                                 let copyRow = int width * 4
                                 for r = 0 to int height - 1 do
                                     Array.blit packed (r * copyRow) dstFace ((int y + r) * fullRow + int x * 4) copyRow
-                        device.WriteTextureLayer(texture, z + uint32 face, packed, 0UL, width * 4u, x, y, width, height)
+                        writeTextureLayer texture (z + uint32 face) packed 0UL (width * 4u) x y width height
                     resource.Initialized := true
                 | Storage.Target(texture, _) ->
                     let full = x = 0u && y = 0u && width = resource.Width && height = resource.Height
@@ -2005,7 +2012,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile, leasedB
                                             Array.blit raw (r * row) flipped ((h - 1 - r) * row) row
                                         flipped
                                 c.Dst.CubeFaces.[c.DstFace] <- pixels
-                                device.WriteTextureLayer(c.DstTexture, uint32 c.DstFace, pixels, 0UL, c.Dst.Width * 4u, 0u, 0u, c.Dst.Width, c.Dst.Height)
+                                writeTextureLayer c.DstTexture (uint32 c.DstFace) pixels 0UL (c.Dst.Width * 4u) 0u 0u c.Dst.Width c.Dst.Height
                                 c.Dst.Initialized := true
                     | _ ->
                         queuedOps.Add op
