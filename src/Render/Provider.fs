@@ -1551,6 +1551,7 @@ type Connection
                 closed <- closed + "; " + failure.Message
                 Some(failure :> exn)
 
+#if !ADDR64
     /// Single-pass streaming ICommandSink: validates every hot draw/state command
     /// inline and dispatches directly to device/encoder/renderPass/computePass with
     /// zero Command[] allocation, zero Command DU allocations, and zero closure ops.
@@ -1792,6 +1793,10 @@ type Connection
               Commands = ReadOnlyMemory<byte>(batch.Commands)
               Grants = mems }
         runViewFused view present
+#endif
+#else
+    let runFused (batch: Batch) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
+        run batch present
 #endif
 
 #if !RBT
