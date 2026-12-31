@@ -36,6 +36,7 @@ open Gpu.Ir
 open Gpu.Intel
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
+open Rbt.Compiler.Core
 
 type Gen12Kernel = {
     /// Graphics IP version x100, as stored in GKP. Gen9.5 uses the Gen9 ISA.
@@ -779,84 +780,54 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
     let insts = l.Code.ToArray()
     let nv = l.VSize.Count
     let size = l.VSize.ToArray()
-    // live intervals over instruction indices
-    let start = Array.create nv Int32.MaxValue
-    let fin = Array.create nv -1
+    // Build instruction def/use descriptors + WHILE loop bounds for Rbt.Compiler.Core.
+    let defsUses = Array.zeroCreate<InstrDefUse> insts.Length
+    let mutable loopCount = 0
     for p in 0 .. insts.Length - 1 do
         let (rs, ws) = vrefs insts.[p]
-        for v in rs @ ws do
-            start.[v] <- min start.[v] p
-            fin.[v] <- max fin.[v] p
-    // loops: [start, while]; an interval crossing a loop boundary covers the loop
-    let loops =
-        [ for p in 0 .. insts.Length - 1 do
-            if insts.[p].Op = Ops.WHILE then
-                yield (p + int (int32 (uint32 insts.[p].Src0.Imm)) / 16, p) ]
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for v in 0 .. nv - 1 do
-            if fin.[v] >= 0 then
-                for (ls, le) in loops do
-                    let inside p = p >= ls && p <= le
-                    if inside start.[v] <> inside fin.[v] then
-                        let s' = min start.[v] ls
-                        let e' = max fin.[v] le
-                        if s' <> start.[v] || e' <> fin.[v] then
-                            start.[v] <- s'
-                            fin.[v] <- e'
-                            changed <- true
+        let uArr = Array.zeroCreate<VRegId> rs.Length
+        let mutable ui = 0
+        for v in rs do uArr.[ui] <- VRegId.ofIndex v; ui <- ui + 1
+        let dArr = Array.zeroCreate<VRegId> ws.Length
+        let mutable di = 0
+        for v in ws do dArr.[di] <- VRegId.ofIndex v; di <- di + 1
+        defsUses.[p] <- { Id = InstrId.ofIndex p; Defs = dArr; Uses = uArr }
+        if insts.[p].Op = Ops.WHILE then loopCount <- loopCount + 1
+    let loops = Array.zeroCreate<InstrId * InstrId> loopCount
+    let mutable li = 0
+    for p in 0 .. insts.Length - 1 do
+        if insts.[p].Op = Ops.WHILE then
+            let ls = p + int (int32 (uint32 insts.[p].Src0.Imm)) / 16
+            loops.[li] <- (InstrId.ofIndex ls, InstrId.ofIndex p)
+            li <- li + 1
+    let regClasses = DenseMap.createForVRegs nv
+    let spanWidths = DenseMap.createForVRegs nv
+    let spanAligns = DenseMap.createForVRegs nv
+    for v in 0 .. nv - 1 do
+        let vr = VRegId.ofIndex v
+        DenseMap.set regClasses vr 0
+        DenseMap.set spanWidths vr size.[v]
+        DenseMap.set spanAligns vr 1
+    let ranges = Liveness.computeLinearRanges nv regClasses defsUses loops
     // registers: r0 header, r1 per-thread data, r127 EOT. With spilling, the
     // top of the file holds the scratch header and fill/spill temporaries.
     let top = if maxGrf > 0 then min maxGrf 126 else 126
     let tempCount = 24
-    let tryAlloc (limit: int) (allowSpill: bool) : (int[] * bool[]) option =
+    let reserved = DenseBitset.createForPhysRegs 128
+    DenseBitset.add reserved (PhysReg.ofIndex 0)
+    DenseBitset.add reserved (PhysReg.ofIndex 1)
+    let noPins = DenseMap.createForVRegs nv
+    let runAlloc (limit: int) : ContigAllocResult =
+        RegAlloc.linearScanContigEx nv ranges spanWidths spanAligns (max 0 (limit + 1)) reserved noPins true
+    let unpack (res: ContigAllocResult) : int[] * bool[] =
         let assign = Array.create nv -1
         let spilled = Array.zeroCreate<bool> nv
-        let free = Array.create 128 false
-        for r in 2 .. limit do free.[r] <- true
-        let order = [| 0 .. nv - 1 |] |> Array.filter (fun v -> fin.[v] >= 0) |> Array.sortBy (fun v -> start.[v], v)
-        let active = List<int>()
-        let mutable ok = true
-        let findBlock (n: int) =
-            let mutable found = -1
-            let mutable r = 2
-            while found < 0 && r + n - 1 <= limit do
-                let mutable fits = true
-                for q in r .. r + n - 1 do if not free.[q] then fits <- false
-                if fits then found <- r else r <- r + 1
-            found
-        for v in order do
-            if ok then
-                // expire
-                for a in List.ofSeq active do
-                    if fin.[a] < start.[v] then
-                        active.Remove a |> ignore
-                        for q in assign.[a] .. assign.[a] + size.[a] - 1 do free.[q] <- true
-                let mutable r = findBlock size.[v]
-                while r < 0 && ok do
-                    if not allowSpill then ok <- false
-                    else
-                        // spill the interval (active or this one) that ends last
-                        let cand =
-                            if active.Count = 0 then v
-                            else
-                                let a = active |> Seq.maxBy (fun a -> fin.[a])
-                                if fin.[a] > fin.[v] then a else v
-                        if cand = v then
-                            spilled.[v] <- true
-                            r <- Int32.MaxValue
-                        else
-                            spilled.[cand] <- true
-                            active.Remove cand |> ignore
-                            for q in assign.[cand] .. assign.[cand] + size.[cand] - 1 do free.[q] <- true
-                            assign.[cand] <- -1
-                            r <- findBlock size.[v]
-                if ok && r <> Int32.MaxValue then
-                    assign.[v] <- r
-                    for q in r .. r + size.[v] - 1 do free.[q] <- false
-                    active.Add v
-        if ok then Some (assign, spilled) else None
+        for v in 0 .. nv - 1 do
+            match DenseMap.tryGet res.Allocations (VRegId.ofIndex v) with
+            | ValueSome (Reg pr) -> assign.[v] <- PhysReg.index pr
+            | ValueSome (Spill _) -> spilled.[v] <- true
+            | ValueNone -> ()
+        assign, spilled
     let rewrite (assign: int[]) (temps: Dictionary<int, int>) (i: Inst) =
         let fix (o: Operand) =
             if o.File = File.Grf && isV o.Nr then
@@ -864,84 +835,83 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
                 let b = match temps.TryGetValue v with | true, t -> t | _ -> assign.[v]
                 o.Nr <- b + vOff o.Nr
         fix i.Dst; fix i.Src0; fix i.Src1; fix i.Src2
-    match tryAlloc top false with
-    | Some (assign, _) ->
+    let first = runAlloc top
+    if first.SpillCount = 0 then
+        let (assign, _) = unpack first
         for i in insts do rewrite assign (Dictionary()) i
         { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0 }
-    | None ->
+    else
         if not l.CanSpill then raise RegisterPressure
         // spilling: header in rHdr, temporaries below it
         let rHdr = top
         let tBase = top - tempCount
         let limit = tBase - 1
-        match tryAlloc limit true with
-        | None -> fail "register allocation failed"
-        | Some (assign, spilled) ->
-            let slot = Array.create nv -1
-            let mutable scratch = 0
-            for v in 0 .. nv - 1 do
-                if spilled.[v] then
-                    slot.[v] <- scratch
-                    scratch <- scratch + size.[v] * 32
-            let mutable spills = 0
-            let mutable fills = 0
-            let hdrOp sub = Operand(File = File.Grf, Nr = rHdr, SubNr = sub, Type = Ty.UD, HStride = 1)
-            let setOffset (owords: int) =
-                let i = Inst(Op = Ops.MOV, ExecSize = 1, NoMask = true, Swsb = noSwsb, Dst = hdrOp 8, Src0 = immUD (uint32 owords))
-                i.Src1 <- Operand(File = File.Bad)
-                i
-            let blockMsg (read: bool) (reg: int) (n: int) (offBytes: int) : Inst list =
-                // oword block read (HDC0 mt 0) / write (mt 8), stateless BTI 253
-                let mc = if n = 1 then 2u else 3u
-                let desc =
-                    if read then (1u <<< 25) ||| (uint32 n <<< 20) ||| (1u <<< 19) ||| (0u <<< 14) ||| (mc <<< 8) ||| 253u
-                    else (1u <<< 25) ||| (1u <<< 19) ||| (8u <<< 14) ||| (mc <<< 8) ||| 253u
-                let send =
-                    Inst(Op = Ops.SEND, ExecSize = 8, NoMask = true, SendSfid = Sfid.Hdc0, Swsb = noSwsb,
-                         DescImm = desc, ExDescImm = (if read then 0u else uint32 n <<< 6),
-                         Dst = (if read then Operand(File = File.Grf, Nr = reg, Type = Ty.UD)
-                                else Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)),
-                         Src0 = Operand(File = File.Grf, Nr = rHdr, Type = Ty.UD),
-                         Src1 = (if read then Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)
-                                 else Operand(File = File.Grf, Nr = reg, Type = Ty.UD)))
-                [ setOffset (offBytes / 16); send ]
-            let move (read: bool) (v: int) (t: int) =
-                [ let mutable k = 0
-                  while k < size.[v] do
-                      let n = min 2 (size.[v] - k)
-                      yield! blockMsg read (t + k) n (slot.[v] + 32 * k)
-                      k <- k + n ]
-            let before = Array.create insts.Length []
-            let after = Array.create insts.Length []
-            for p in 0 .. insts.Length - 1 do
-                let i = insts.[p]
-                let (rs, ws) = vrefs i
-                let touched = (rs @ ws) |> List.distinct |> List.filter (fun v -> spilled.[v])
-                if not touched.IsEmpty then
-                    let temps = Dictionary<int, int>()
-                    let mutable t = tBase
-                    for v in touched do
-                        temps.[v] <- t
-                        t <- t + size.[v]
-                    if t > rHdr then fail "spill temporaries exhausted"
-                    // fill everything touched (also before partial writes),
-                    // store what is written
-                    before.[p] <- touched |> List.collect (fun v -> fills <- fills + 1; move true v temps.[v])
-                    after.[p] <- ws |> List.distinct |> List.filter (fun v -> spilled.[v])
-                                    |> List.collect (fun v -> spills <- spills + 1; move false v temps.[v])
-                    rewrite assign temps i
-                else rewrite assign (Dictionary()) i
-            // scratch header: (W) mov(8) h 0; and(1) h.3 r0.3 0xf; and(1) h.5 r0.5 ~0x3ff
-            let mk op es (d: Operand) (s0: Operand) (s1: Operand option) =
-                let i = Inst(Op = op, ExecSize = es, NoMask = true, Swsb = noSwsb, Dst = d, Src0 = s0)
-                i.Src1 <- (match s1 with Some o -> o | None -> Operand(File = File.Bad))
-                i
-            let header =
-                [ mk Ops.MOV 8 (physDst rHdr Ty.UD) (immUD 0u) None
-                  mk OP_AND 1 (hdrOp 12) (physScalar 0 12 Ty.UD) (Some (immUD 0xFu))
-                  mk OP_AND 1 (hdrOp 20) (physScalar 0 20 Ty.UD) (Some (immUD 0xFFFFFC00u)) ]
-            let code = rebuild insts (fun p -> (if p = 0 then header else []) @ before.[p]) (fun p -> after.[p])
-            { Code = code; ScratchBytes = scratch; Spills = spills; Fills = fills }
+        let (assign, spilled) = unpack (runAlloc limit)
+        let slot = Array.create nv -1
+        let mutable scratch = 0
+        for v in 0 .. nv - 1 do
+            if spilled.[v] then
+                slot.[v] <- scratch
+                scratch <- scratch + size.[v] * 32
+        let mutable spills = 0
+        let mutable fills = 0
+        let hdrOp sub = Operand(File = File.Grf, Nr = rHdr, SubNr = sub, Type = Ty.UD, HStride = 1)
+        let setOffset (owords: int) =
+            let i = Inst(Op = Ops.MOV, ExecSize = 1, NoMask = true, Swsb = noSwsb, Dst = hdrOp 8, Src0 = immUD (uint32 owords))
+            i.Src1 <- Operand(File = File.Bad)
+            i
+        let blockMsg (read: bool) (reg: int) (n: int) (offBytes: int) : Inst list =
+            // oword block read (HDC0 mt 0) / write (mt 8), stateless BTI 253
+            let mc = if n = 1 then 2u else 3u
+            let desc =
+                if read then (1u <<< 25) ||| (uint32 n <<< 20) ||| (1u <<< 19) ||| (0u <<< 14) ||| (mc <<< 8) ||| 253u
+                else (1u <<< 25) ||| (1u <<< 19) ||| (8u <<< 14) ||| (mc <<< 8) ||| 253u
+            let send =
+                Inst(Op = Ops.SEND, ExecSize = 8, NoMask = true, SendSfid = Sfid.Hdc0, Swsb = noSwsb,
+                     DescImm = desc, ExDescImm = (if read then 0u else uint32 n <<< 6),
+                     Dst = (if read then Operand(File = File.Grf, Nr = reg, Type = Ty.UD)
+                            else Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)),
+                     Src0 = Operand(File = File.Grf, Nr = rHdr, Type = Ty.UD),
+                     Src1 = (if read then Operand(File = File.Arf, Nr = Arf.Null, Type = Ty.UD)
+                             else Operand(File = File.Grf, Nr = reg, Type = Ty.UD)))
+            [ setOffset (offBytes / 16); send ]
+        let move (read: bool) (v: int) (t: int) =
+            [ let mutable k = 0
+              while k < size.[v] do
+                  let n = min 2 (size.[v] - k)
+                  yield! blockMsg read (t + k) n (slot.[v] + 32 * k)
+                  k <- k + n ]
+        let before = Array.create insts.Length []
+        let after = Array.create insts.Length []
+        for p in 0 .. insts.Length - 1 do
+            let i = insts.[p]
+            let (rs, ws) = vrefs i
+            let touched = (rs @ ws) |> List.distinct |> List.filter (fun v -> spilled.[v])
+            if not touched.IsEmpty then
+                let temps = Dictionary<int, int>()
+                let mutable t = tBase
+                for v in touched do
+                    temps.[v] <- t
+                    t <- t + size.[v]
+                if t > rHdr then fail "spill temporaries exhausted"
+                // fill everything touched (also before partial writes),
+                // store what is written
+                before.[p] <- touched |> List.collect (fun v -> fills <- fills + 1; move true v temps.[v])
+                after.[p] <- ws |> List.distinct |> List.filter (fun v -> spilled.[v])
+                                |> List.collect (fun v -> spills <- spills + 1; move false v temps.[v])
+                rewrite assign temps i
+            else rewrite assign (Dictionary()) i
+        // scratch header: (W) mov(8) h 0; and(1) h.3 r0.3 0xf; and(1) h.5 r0.5 ~0x3ff
+        let mk op es (d: Operand) (s0: Operand) (s1: Operand option) =
+            let i = Inst(Op = op, ExecSize = es, NoMask = true, Swsb = noSwsb, Dst = d, Src0 = s0)
+            i.Src1 <- (match s1 with Some o -> o | None -> Operand(File = File.Bad))
+            i
+        let header =
+            [ mk Ops.MOV 8 (physDst rHdr Ty.UD) (immUD 0u) None
+              mk OP_AND 1 (hdrOp 12) (physScalar 0 12 Ty.UD) (Some (immUD 0xFu))
+              mk OP_AND 1 (hdrOp 20) (physScalar 0 20 Ty.UD) (Some (immUD 0xFFFFFC00u)) ]
+        let code = rebuild insts (fun p -> (if p = 0 then header else []) @ before.[p]) (fun p -> after.[p])
+        { Code = code; ScratchBytes = scratch; Spills = spills; Fills = fills }
 
 // --- driver --------------------------------------------------------------------
 

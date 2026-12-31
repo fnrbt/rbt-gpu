@@ -7,6 +7,7 @@
     <Version>0.1.0</Version>
     <Description>Pure-F# shader frontends lowering F# quotations, GLSL ES, WGSL, SPIR-V, and DXBC to Gpu.Ir.</Description>
     <WarnOn>3390;$(WarnOn)</WarnOn>
+    <RbtCompilerDir Condition="'$(RbtCompilerDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-compiler'))</RbtCompilerDir>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Quotation.fs" />
@@ -24,6 +25,7 @@
     <Compile Include="Virgl.fs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
   </ItemGroup>
 </Project>
