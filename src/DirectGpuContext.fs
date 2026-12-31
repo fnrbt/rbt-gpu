@@ -998,10 +998,20 @@ let verifySpirvAndAllFrontends () : int64 =
             let vnRing = Gpu.VenusProtocol.VenusShmRing(4096)
             let vnEnc = Gpu.VenusProtocol.VenusEncoder(vnRing)
             vnEnc.CreateInstance(1UL, 1u <<< 22)
-            let vnBytes = vnRing.DrainPending()
+            vnEnc.CreateDevice(2UL, 3UL, 0u)
+            vnEnc.GetDeviceQueue(3UL, 0u, 0u, 4UL)
+            vnEnc.CreateFence(3UL, 5UL, 0u)
+            vnEnc.QueueSubmit(4UL, [||], 5UL)
             let vnOk =
-                match Gpu.VenusProtocol.VenusDecoder.decodeStream vnBytes with
-                | Ok pkts -> pkts.Length
+                match Rbt.Gpu.Software.SoftwareDevice.create () with
+                | Ok sw ->
+                    let vh = new Rbt.Gpu.Frontends.VenusHost.VenusHostContext(sw)
+                    let res =
+                        match vh.DrainRing vnRing with
+                        | Ok rep when rep.PacketsProcessed = 5 && vh.IsFenceSignaled 5UL -> rep.PacketsProcessed
+                        | _ -> 0
+                    vh.Close()
+                    res
                 | Error _ -> 0
             simtScore + vnOk
         // Exercise Mobile backend (validates IR + SPIR-V emit path on freestanding RBT-OS)

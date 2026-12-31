@@ -26,9 +26,11 @@
     <Compile Include="TgsiReader.fs" />
     <Compile Include="VirglState.fs" />
     <Compile Include="Virgl.fs" />
+    <Compile Include="VenusHost.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(RbtCompilerDir)compiler\Core\Compiler.Core.fsproj" />
     <ProjectReference Include="../Core/Rbt.Gpu.Core.fsproj" />
+    <ProjectReference Include="../Backends/Rbt.Gpu.Backends.fsproj" />
   </ItemGroup>
 </Project>

@@ -30,6 +30,11 @@ let RingStatusAlive = 2u
 [<Literal>]
 let CmdFlagGenerateReply = 1u
 
+/// Command header flag: vkAllocateMemory carries chained VkImportMemoryResourceInfoMESA
+/// (`blobId: u64`, `resourceId: u32`) binding the allocation directly to a virtio-gpu RESOURCE_BLOB.
+[<Literal>]
+let CmdFlagBlobImport = 2u
+
 /// SPIR-V canonical magic word (little-endian).
 [<Literal>]
 let SpirVMagic = 0x07230203u
@@ -451,6 +456,81 @@ type VenusEncoder(ring: VenusShmRing) =
         w.U64(memId)
         w.U64(allocSize)
         w.U32(memTypeIdx)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    /// Allocate Vulkan device memory bound directly to a virtio-gpu RESOURCE_BLOB
+    /// (mirrors VkImportMemoryResourceInfoMESA chained onto VkMemoryAllocateInfo).
+    member _.AllocateMemoryBlob(deviceId: uint64, memId: uint64, allocSize: uint64, memTypeIdx: uint32, blobId: uint64, resourceId: uint32) =
+        let sp = w.BeginCmd(VkCmd.AllocateMemory, CmdFlagBlobImport)
+        w.U64(deviceId)
+        w.U64(memId)
+        w.U64(allocSize)
+        w.U32(memTypeIdx)
+        w.U64(blobId)
+        w.U32(resourceId)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.CreateFence(deviceId: uint64, fenceId: uint64, flags: uint32) =
+        let sp = w.BeginCmd(VkCmd.CreateFence, 0u)
+        w.U64(deviceId)
+        w.U64(fenceId)
+        w.U32(flags)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.DestroyFence(deviceId: uint64, fenceId: uint64) =
+        let sp = w.BeginCmd(VkCmd.DestroyFence, 0u)
+        w.U64(deviceId)
+        w.U64(fenceId)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.WaitForFences(deviceId: uint64, fenceIds: uint64[], waitAll: bool, timeoutNs: uint64) =
+        let sp = w.BeginCmd(VkCmd.WaitForFences, CmdFlagGenerateReply)
+        w.U64(deviceId)
+        w.U64Array(fenceIds)
+        w.U32(if waitAll then 1u else 0u)
+        w.U64(timeoutNs)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.QueueWaitIdle(queueId: uint64) =
+        let sp = w.BeginCmd(VkCmd.QueueWaitIdle, CmdFlagGenerateReply)
+        w.U64(queueId)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.CmdPipelineBarrier(cmdBufId: uint64, srcStageMask: uint32, dstStageMask: uint32, dependencyFlags: uint32) =
+        let sp = w.BeginCmd(VkCmd.CmdPipelineBarrier, 0u)
+        w.U64(cmdBufId)
+        w.U32(srcStageMask)
+        w.U32(dstStageMask)
+        w.U32(dependencyFlags)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.CreateRingMESA(ringId: uint64, resourceId: uint32, offset: uint64, size: uint64) =
+        let sp = w.BeginCmd(VkCmd.CreateRingMESA, 0u)
+        w.U64(ringId)
+        w.U32(resourceId)
+        w.U64(offset)
+        w.U64(size)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.DestroyRingMESA(ringId: uint64) =
+        let sp = w.BeginCmd(VkCmd.DestroyRingMESA, 0u)
+        w.U64(ringId)
+        w.EndCmd(sp) |> ignore
+        commit ()
+
+    member _.NotifyRingMESA(ringId: uint64, seqno: uint32, flags: uint32) =
+        let sp = w.BeginCmd(VkCmd.NotifyRingMESA, 0u)
+        w.U64(ringId)
+        w.U32(seqno)
+        w.U32(flags)
         w.EndCmd(sp) |> ignore
         commit ()
 
