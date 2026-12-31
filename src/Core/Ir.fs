@@ -368,7 +368,11 @@ module Print =
 
     let rec constVal =
         function
+#if RBT
         | CF32 f  -> Gpu.RbtCompat.formatFloat32 f + "f"
+#else
+        | CF32 f  -> f.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "f"
+#endif
         | CI32 i  -> sprintf "%di" i
         | CU32 u  -> sprintf "%uu" u
         | CBool b -> if b then "true" else "false"
@@ -915,7 +919,11 @@ module Interp =
     let private valStr = function
         | VI32 v -> sprintf "VI32 %d" v
         | VU32 v -> sprintf "VU32 %u" v
+#if RBT
         | VF32 v -> "VF32 " + Gpu.RbtCompat.formatFloat32 v
+#else
+        | VF32 v -> "VF32 " + v.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+#endif
         | VBool b -> if b then "VBool true" else "VBool false"
 
     let private asI32 = function VI32 v -> v | v -> failwithf "expected i32, got %s" (valStr v)
@@ -967,8 +975,13 @@ module Interp =
         | BinOp.Le  -> VBool (a <= b)
         | BinOp.Gt  -> VBool (a > b)
         | BinOp.Ge  -> VBool (a >= b)
+#if RBT
         | BinOp.Min -> VF32 (Gpu.RbtCompat.singleMinNumber a b)
         | BinOp.Max -> VF32 (Gpu.RbtCompat.singleMaxNumber a b)
+#else
+        | BinOp.Min -> VF32 (System.Single.MinNumber(a, b))
+        | BinOp.Max -> VF32 (System.Single.MaxNumber(a, b))
+#endif
         | _         -> failwithf "binOpF32: %s unsupported" (Print.binOp op)
 
     let private asF32 = function VF32 v -> v | VI32 v -> float32 v | v -> failwithf "expected f32, got %s" (valStr v)
@@ -1037,17 +1050,30 @@ module Interp =
 
     let private readScalar (ty: Ty) (buf: byte []) (off: int) : Value =
         match ty with
+#if RBT
         | Scalar I32 -> VI32 (Gpu.RbtCompat.readI32LE buf off)
         | Scalar U32 -> VU32 (Gpu.RbtCompat.readU32LE buf off)
         | Scalar F32 -> VF32 (Gpu.RbtCompat.readF32LE buf off)
+#else
+        | Scalar I32 -> VI32 (System.BitConverter.ToInt32(buf, off))
+        | Scalar U32 -> VU32 (System.BitConverter.ToUInt32(buf, off))
+        | Scalar F32 -> VF32 (System.BitConverter.ToSingle(buf, off))
+#endif
         | _ -> failwithf "readScalar: ty %s unsupported" (Print.ty ty)
 
     let private writeScalar (buf: byte []) (off: int) (v: Value) =
         match v with
+#if RBT
         | VI32 i -> Gpu.RbtCompat.writeI32LE buf off i
         | VU32 u -> Gpu.RbtCompat.writeU32LE buf off u
         | VF32 f -> Gpu.RbtCompat.writeF32LE buf off f
         | VBool b -> Gpu.RbtCompat.writeI32LE buf off (if b then 1 else 0)
+#else
+        | VI32 i -> System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(System.Span<byte>(buf, off, 4), i)
+        | VU32 u -> System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(System.Span<byte>(buf, off, 4), u)
+        | VF32 f -> System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(System.Span<byte>(buf, off, 4), f)
+        | VBool b -> System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(System.Span<byte>(buf, off, 4), if b then 1 else 0)
+#endif
 
     let private atomic (t: Ty) (op: AtomicOp) (buf: byte []) (off: int) (x: Value) : Value =
         let old = readScalar t buf off

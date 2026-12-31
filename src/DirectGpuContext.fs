@@ -29,8 +29,10 @@ open Rbt.Gpu.Device
 
 // --- NoAllocSysV attributes recognized by rbtc for foreign/shared-.text linking ---
 
+#if !ADDR64
 type internal NoAllocAttribute() =
     inherit Attribute()
+#endif
 
 [<AttributeUsage(AttributeTargets.Method, AllowMultiple = false)>]
 type internal NoAllocSysVAttribute(name: string) =
@@ -805,6 +807,7 @@ let runApp2WaydroidVirglInProcess (ctrl: GpuDriverControl) (cap: GpuContextCap) 
                 | Error e -> Error e
                 | Ok _ -> Ok (cmdWords.Length, fence)
 
+#if !ADDR64
 /// Full multi-backend native verification functions compiled into Rbt.Gpu.rbo.
 /// Exercises ALL 63 freestanding rbt-gpu modules (Core, Render, ALL Frontends,
 /// Gles3, Software, Intel Gen12, AMD GCN3/RDNA, VirGL, SPIR-V, NVIDIA, Mobile,
@@ -1099,3 +1102,4 @@ let main () : int64 =
             + rbtGpuCacheLookupPipeline 0L 0L 0L 0L
             + rbtGpuCacheInsertPipeline 0L 0L 0L 0L 0L
     verifyAllAndBenchmark 200L + keepDirect
+#endif

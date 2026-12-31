@@ -93,7 +93,9 @@ let encode64Into (batch: Batch) (presentId: uint64) (dst: Span<byte>) : Result<i
     elif batch.Grants.Length > MaxGrants then Error "Render frame: too many grants"
     elif batch.Grants |> Array.exists (fun (grant: byte[]) -> isNull grant) then Error "Render frame: missing grant"
     else
-        let granted = batch.Grants |> Array.sumBy (fun (grant: byte[]) -> int64 grant.Length)
+        let mutable granted = 0L
+        for i = 0 to batch.Grants.Length - 1 do
+            granted <- granted + int64 batch.Grants.[i].Length
         if granted > int64 MaxGrantBytes then Error "Render frame: grants too large"
         else
             let high = uint32 (presentId >>> 32)
@@ -125,7 +127,9 @@ let encode64 (batch: Batch) (presentId: uint64) : Result<byte[], string> =
     elif batch.Grants.Length > MaxGrants then Error "Render frame: too many grants"
     elif batch.Grants |> Array.exists (fun (grant: byte[]) -> isNull grant) then Error "Render frame: missing grant"
     else
-        let granted = batch.Grants |> Array.sumBy (fun (grant: byte[]) -> int64 grant.Length)
+        let mutable granted = 0L
+        for i = 0 to batch.Grants.Length - 1 do
+            granted <- granted + int64 batch.Grants.[i].Length
         if granted > int64 MaxGrantBytes then Error "Render frame: grants too large"
         else
             let high = uint32 (presentId >>> 32)
@@ -224,12 +228,19 @@ let decode (serial: uint64) (frame: byte[]) (length: int) : Result<struct (Batch
             if table > length then Error "Render frame: truncated grant table"
             else
                 let sizes = Array.init (int grantCount) (fun i -> word (header + 4 * i))
-                let granted = sizes |> Array.sumBy uint64
+                let mutable granted = 0UL
+                for i = 0 to sizes.Length - 1 do
+                    granted <- granted + uint64 sizes.[i]
                 if granted > uint64 MaxGrantBytes then Error "Render frame: grants too large"
                 else
                     let content = table + int commandBytes + int granted
+                    let mutable padNz = false
+                    let mutable pi = content
+                    while not padNz && pi < length do
+                        if frame.[pi] <> 0uy then padNz <- true
+                        pi <- pi + 1
                     if padded content <> length then Error "Render frame: length mismatch"
-                    elif Seq.exists (fun i -> frame.[i] <> 0uy) (seq { content .. length - 1 }) then
+                    elif padNz then
                         Error "Render frame: nonzero padding"
                     else
                         let commands = Array.sub frame table (int commandBytes)
@@ -396,10 +407,12 @@ type Session
     /// the session is open.
     member _.CleanupFailed : bool = connection.CleanupFailed
 
+    member _.Close() : unit = withLock gate (fun () -> close "Disposed" |> Option.iter raise)
+
     interface IDisposable with
         /// Raises if this call closes the session and device cleanup fails. The
         /// session is closed regardless, and disposing it again does nothing.
-        member _.Dispose() = withLock gate (fun () -> close "Disposed" |> Option.iter raise)
+        member this.Dispose() = this.Close()
 
 /// Adapts a frame transport to ITransport, for use with Client.create.
 ///

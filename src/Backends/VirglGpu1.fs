@@ -194,8 +194,14 @@ module private Persistent =
     /// them idle meanwhile. Skips any that are active, on this thread or another.
     let withForeignVictims (action: Victim[] -> 'T) =
 #if RBT
-        let candidates = lock gate (fun () -> Array.ofSeq owners)
-        action (candidates |> Seq.collect (fun owner -> owner.Value ()) |> Array.ofSeq)
+        let candidates =
+            let arr = ResizeArray<unit -> Victim[]>()
+            for kv in owners do arr.Add kv.Value
+            arr.ToArray()
+        let collected = ResizeArray<Victim>()
+        for fn in candidates do
+            for v in fn () do collected.Add v
+        action (collected.ToArray())
 #else
         let candidates = lock gate (fun () -> Array.ofSeq owners)
         let entered = List<KeyValuePair<obj, unit -> Victim[]>>(candidates.Length)
@@ -489,7 +495,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
 
     /// Call whenever a texture stops being evictable by other transports.
     let withdrawIfEmpty () =
-        if cached.Values |> Seq.forall (fun r -> r.Withdrawn) then Persistent.withdraw ownerGate
+        let mutable allWithdrawn = true
+        for r in cached.Values do
+            if not r.Withdrawn then allWithdrawn <- false
+        if allWithdrawn then Persistent.withdraw ownerGate
 
     /// Release the texture's storage, key and budget. Returns 0, or the driver's
     /// status on failure, which leaves all of them in place for a retry.
@@ -509,13 +518,20 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
 
     /// The cached textures `evictable` allows, least recently used first.
     let victims (evictable: uint32 -> Resource -> bool) =
-        cached
-        |> Seq.filter (fun entry -> evictable entry.Key entry.Value)
-        |> Seq.sortBy (fun entry -> entry.Value.LastUse)
-        |> Seq.map (fun entry ->
-            let id, r = entry.Key, entry.Value
-            { Bytes = pageAlign r.Size; Release = fun () -> tryRelease id r })
-        |> Array.ofSeq
+        let list = ResizeArray<int64 * Victim>()
+        for entry in cached do
+            if evictable entry.Key entry.Value then
+                let id, r = entry.Key, entry.Value
+                list.Add(r.LastUse, { Bytes = pageAlign r.Size; Release = fun () -> tryRelease id r })
+        let arr = list.ToArray()
+        for i = 1 to arr.Length - 1 do
+            let item = arr.[i]
+            let mutable j = i - 1
+            while j >= 0 && fst arr.[j] > fst item do
+                arr.[j + 1] <- arr.[j]
+                j <- j - 1
+            arr.[j + 1] <- item
+        Array.init arr.Length (fun i -> snd arr.[i])
 
     /// What other transports may evict while holding `ownerGate`. An exception from
     /// this transport's callback must not fail their work; the key stays allocated.
@@ -528,8 +544,12 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
     let evict (sizes: int64[]) (order: Victim[]) =
         let mutable keys = Persistent.tryAllocate sizes
         let mutable tried = 0
+        let remainingBytes fromIdx =
+            let mutable s = 0L
+            for i = fromIdx to order.Length - 1 do s <- s + order.[i].Bytes
+            s
         while keys.IsNone && tried < order.Length &&
-              Persistent.fits sizes (order.Length - tried) (order.[tried ..] |> Array.sumBy (fun v -> v.Bytes)) do
+              Persistent.fits sizes (order.Length - tried) (remainingBytes tried) do
             if order.[tried].Release () = 0 then keys <- Persistent.tryAllocate sizes
             tried <- tried + 1
         keys, tried
@@ -548,7 +568,9 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 Persistent.withForeignVictims (fun foreign ->
                     let sampled = victims (fun id r -> r.LastUse = clock && not (attachments.Contains id))
                     // Don't immediately retry releases that just failed.
-                    fst (evict sizes (Array.concat [| own.[tried ..]; foreign; sampled |])))
+                    let remOwn = if tried < own.Length then Array.sub own tried (own.Length - tried) else Array.empty
+                    let combined = Array.append (Array.append remOwn foreign) sampled
+                    fst (evict sizes combined))
 
     /// A key for a sampled texture. Optional, so only evicts this transport's own.
     let reserveSampled size =
@@ -569,7 +591,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 r.Withdrawn <- false
                 cached.[id] <- r
                 Persistent.offer ownerGate foreignVictims
-        let fresh = attachments |> Seq.filter (fun id -> resources.[id].Key = 0) |> Array.ofSeq
+        let freshList = ResizeArray<uint32>()
+        for id in attachments do
+            if resources.[id].Key = 0 then freshList.Add id
+        let fresh = freshList.ToArray()
         if fresh.Length > 0 then
             match reserveAttachments (fresh |> Array.map (fun id -> pageAlign resources.[id].Size)) attachments with
             | Some keys -> arrayIter2 assign fresh keys
@@ -605,21 +630,35 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
     /// Reserve budget for a lease. If need be, first releases leases of this transport
     /// that the current submission doesn't use, provided that can suffice.
     let reserveLease size =
-        let bytes (entries: seq<KeyValuePair<uint32, Resource>>) = entries |> Seq.sumBy (fun e -> pageAlign e.Value.Size)
-        let fits (freed: KeyValuePair<uint32, Resource>[]) =
-            leases.Count - freed.Length < LeaseBudget.maxOwnSlots &&
-            bytes leases - bytes freed + size <= LeaseBudget.maxOwnBytes &&
-            LeaseBudget.fits size freed.Length (bytes freed)
-        let idle =
-            leases
-            |> Seq.filter (fun e -> e.Value.LastUse <> clock)
-            |> Seq.sortBy (fun e -> e.Value.LastUse)
-            |> Array.ofSeq
+        let totalLeaseBytes () =
+            let mutable s = 0L
+            for e in leases do s <- s + pageAlign e.Value.Size
+            s
+        let sliceBytes (arr: (uint32 * Resource)[]) (fromIdx: int) =
+            let mutable s = 0L
+            for i = fromIdx to arr.Length - 1 do s <- s + pageAlign (snd arr.[i]).Size
+            s
+        let fitsCount (freedCount: int) (freedBytes: int64) =
+            leases.Count - freedCount < LeaseBudget.maxOwnSlots &&
+            totalLeaseBytes () - freedBytes + size <= LeaseBudget.maxOwnBytes &&
+            LeaseBudget.fits size freedCount freedBytes
+        let idleList = ResizeArray<uint32 * Resource>()
+        for e in leases do
+            if e.Value.LastUse <> clock then idleList.Add(e.Key, e.Value)
+        let idle = idleList.ToArray()
+        for i = 1 to idle.Length - 1 do
+            let item = idle.[i]
+            let mutable j = i - 1
+            while j >= 0 && (snd idle.[j]).LastUse > (snd item).LastUse do
+                idle.[j + 1] <- idle.[j]
+                j <- j - 1
+            idle.[j + 1] <- item
         let mutable tried = 0
-        while not (fits Array.empty) && tried < idle.Length && fits idle.[tried ..] do
-            tryReleaseLease idle.[tried].Key idle.[tried].Value |> ignore
+        while not (fitsCount 0 0L) && tried < idle.Length && fitsCount (idle.Length - tried) (sliceBytes idle tried) do
+            let k, r = idle.[tried]
+            tryReleaseLease k r |> ignore
             tried <- tried + 1
-        fits Array.empty && LeaseBudget.tryReserve size
+        fitsCount 0 0L && LeaseBudget.tryReserve size
 
     /// The buffer's lease, new unless its contents are known to be on the GPU. None if
     /// the budget doesn't allow one, or an earlier one in doubt cannot be released.
@@ -785,7 +824,12 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 let mutable shared = 0u
                 while i < states.Count && shared = 0u do
                     let other = states.[i]
-                    if packet.[0] = other.[0] && packet.AsSpan(2).SequenceEqual(other.AsSpan(2)) then
+                    let mutable eq = packet.Length = other.Length && packet.[0] = other.[0]
+                    let mutable k = 2
+                    while eq && k < packet.Length do
+                        if packet.[k] <> other.[k] then eq <- false
+                        k <- k + 1
+                    if eq then
                         shared <- other.[1]
                     i <- i + 1
                 if shared <> 0u then shared
@@ -855,7 +899,11 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     let targets = Array.init count (fun i -> objects.[at (3 + i)].[2])
                     if not imageMode && colors.Length > 0 && colors.[0] <> targets.[0] then
                         invalidOp "Gpu/1 cannot export multiple color targets in one submission"
-                    if count > 1 && (Array.distinct targets).Length <> count then
+                    let mutable dupTarget = false
+                    for i = 0 to count - 1 do
+                        for j = i + 1 to count - 1 do
+                            if targets.[i] = targets.[j] then dupTarget <- true
+                    if count > 1 && dupTarget then
                         unsupported.Add "Gpu/1 color attachments must be distinct textures"
                     colors <- targets
                     if imageMode then
@@ -970,7 +1018,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 if transients > maxTransientDescriptors then invalidOp "Gpu/1 submission exceeds 16 transient resources"
                 // Attachments may have evicted cached textures that this samples,
                 // which then need a full upload after all.
-                let mutable uploadBytes = bindings |> Array.sumBy (fun b -> pageAlign b.Upload.Length)
+                let mutable uploadBytes = 0L
+                for b in bindings do uploadBytes <- uploadBytes + pageAlign b.Upload.Length
                 if uploadBytes > maxUploadBytes then invalidOp "Gpu/1 submission exceeds 64 MiB of transfers"
                 // Bring persistent copies of CPU contents up to date. Textures this only
                 // reads are refreshed at the start of the same submission while native
@@ -1027,7 +1076,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     r.Undefined <- false
                     if not (isDepth r.Desc.Format) then r.Image <- ImageState.Ready
             else
-                send bindings (stream.ToArray()) (ids.IndexOf target) (storage resources.[target]) |> ignore
+                let mutable targetIdx = -1
+                for k = 0 to ids.Count - 1 do
+                    if targetIdx < 0 && ids.[k] = target then targetIdx <- k
+                send bindings (stream.ToArray()) targetIdx (storage resources.[target]) |> ignore
         fence <- fence + 1UL
         fence
 
@@ -1063,6 +1115,13 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                       (if imageMode then negotiateDescriptors cap else maxDescriptors))
 
     new(cap: uint64) = Gpu1Transport(cap, false)
+
+    /// Direct pure-F# factory for in-process freestanding RBT-OS hosts (zero .NET delegates).
+    static member CreateDirect
+        (submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int,
+         release: uint32 -> int,
+         geometryLeases: bool) : Gpu1Transport =
+        Gpu1Transport(true, true, geometryLeases, submit, release, (if geometryLeases then maxScopedDescriptors else maxDescriptors))
 
     /// The most descriptors of any kind that this session accepts per submission, as
     /// fixed at construction, so that callers can check readiness without another caps query.

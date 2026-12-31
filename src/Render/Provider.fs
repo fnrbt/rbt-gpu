@@ -217,7 +217,17 @@ let private checkTexture (d: TextureDescriptor) =
     require (d.Dimension = D2 || not (isDepth d.Format)) "Depth textures must be 2D"
     require (d.Dimension <> TextureDimension.Cube || CubeRules.validTexture d) "Invalid cube texture"
     let largest = max (max d.Width d.Height) (if d.Dimension = D3 then d.DepthOrArrayLayers else 1u)
-    let levels = 32 - System.Numerics.BitOperations.LeadingZeroCount largest
+    let levels =
+#if RBT
+        let mutable v = largest
+        let mutable bits = 0
+        while v > 0u do
+            bits <- bits + 1
+            v <- v >>> 1
+        bits
+#else
+        32 - System.Numerics.BitOperations.LeadingZeroCount largest
+#endif
     require (d.MipLevelCount >= 1u && d.MipLevelCount <= uint32 levels) "Invalid mip level count"
     let mutable texels = 0UL
     for level in 0 .. int d.MipLevelCount - 1 do
@@ -332,13 +342,13 @@ let rec private constBytes (c: Gpu.Ir.Const) : uint64 =
 // extraIds accumulates the value ids those expansions would add; it is 64-bit so
 // that it cannot wrap before kernelBytes checks it.
 
-let rec private blockBytes (block: Gpu.Ir.Block) (extraIds: byref<uint64>) : uint64 =
+let rec private blockBytes (block: Gpu.Ir.Block) (extraIds: uint64[]) : uint64 =
     let mutable total = 32UL
     for instr in block.Instrs do
-        total <- total + instrBytes instr &extraIds
+        total <- total + instrBytes instr extraIds
     total
 
-and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 =
+and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: uint64[]) : uint64 =
     let operands =
         match instr with
         | Gpu.Ir.Instr.Const(_, t, c) -> typeBytes t + constBytes c
@@ -353,10 +363,10 @@ and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 
             // weight is splatted by a Compose listing it once per row; those lists are never
             // smaller than the product's own column list, so they are charged in its place.
             let extra = uint64 (Gpu.Ir.Lower.matrixProductExtraIds columns)
-            extraIds <- extraIds + extra
+            extraIds.[0] <- extraIds.[0] + extra
             typeBytes t + 32UL * uint64 columns * uint64 rows + extra * (128UL + typeBytes t)
-        | Gpu.Ir.Instr.If(_, thenBlock, elseBlock) -> blockBytes thenBlock &extraIds + blockBytes elseBlock &extraIds
-        | Gpu.Ir.Instr.Loop body -> blockBytes body &extraIds
+        | Gpu.Ir.Instr.If(_, thenBlock, elseBlock) -> blockBytes thenBlock extraIds + blockBytes elseBlock extraIds
+        | Gpu.Ir.Instr.Loop body -> blockBytes body extraIds
         | Gpu.Ir.Instr.Bin(_, t, _, _, _)
         | Gpu.Ir.Instr.Un(_, t, _, _)
         | Gpu.Ir.Instr.Extract(_, t, _, _)
@@ -392,9 +402,9 @@ and private instrBytes (instr: Gpu.Ir.Instr) (extraIds: byref<uint64>) : uint64 
 
 /// Call checkKernel first to bound NextId.
 let private kernelBytes (k: Gpu.Ir.Kernel) : uint64 =
-    let mutable extraIds = 0UL
-    let body = blockBytes k.Body &extraIds
-    require (extraIds <= uint64 (MaxValueIds - k.NextId)) "Invalid shader value count"
+    let extraIds = [| 0UL |]
+    let body = blockBytes k.Body extraIds
+    require (extraIds.[0] <= uint64 (MaxValueIds - k.NextId)) "Invalid shader value count"
     let decl name ty = metadata name 0 + typeBytes ty
     let inputs = k.Inputs |> List.sumBy (fun d -> decl d.Name d.Ty)
     let outputs = k.Outputs |> List.sumBy (fun d -> decl d.Name d.Ty)
@@ -617,7 +627,7 @@ type Connection
             desc.DepthStencilAttachment |> Option.map (fun (a: RenderPassDepthStencilAttachment) ->
                 require (a.DepthLoadOp <> LoadOp.Clear || unit01 a.DepthClearValue) "Invalid depth clear"
                 attach true a.View)
-        let all = Array.append colors (Option.toArray depth)
+        let all = match depth with Some d -> Array.append colors [| d |] | Option.None -> colors
         require (all.Length > 0) "Render pass has no attachments"
         let width, height = all[0].Info.ViewWidth, all[0].Info.ViewHeight
         for v in all do
@@ -633,8 +643,9 @@ type Connection
                 arrayMap2 (fun (a: RenderPassColorAttachment) (v: Entry<ViewInfo>) ->
                     ({ a with View = viewOf v.Node } : RenderPassColorAttachment)) desc.ColorAttachments colors
             let backendDepth =
-                Option.map2 (fun (a: RenderPassDepthStencilAttachment) (v: Entry<ViewInfo>) ->
-                    ({ a with View = viewOf v.Node } : RenderPassDepthStencilAttachment)) desc.DepthStencilAttachment depth
+                match desc.DepthStencilAttachment, depth with
+                | Some a, Some v -> Some ({ a with View = viewOf v.Node } : RenderPassDepthStencilAttachment)
+                | _ -> Option.None
             let backendDesc: RenderPassDescriptor =
                 { ColorAttachments = backendColors; DepthStencilAttachment = backendDepth; Label = desc.Label }
             renderPass <- encoder.BeginRenderPass backendDesc)
@@ -771,18 +782,37 @@ type Connection
                 match d.Entries |> Array.tryFind (fun (e: BindGroupEntry) -> e.Binding = slot.Binding) with
                 | Some e -> resolve slot.Type e.Resource
                 | Option.None -> invalidOp "Missing binding")
-        let nodes = Array.append [| layout.Node |] (bound |> Array.collect (fun b -> b.Nodes))
+        let nodes =
+            let mutable total = 1
+            for b in bound do total <- total + b.Nodes.Length
+            let out = Array.zeroCreate<Node> total
+            out.[0] <- layout.Node
+            let mutable k = 1
+            for b in bound do
+                for n in b.Nodes do
+                    out.[k] <- n
+                    k <- k + 1
+            out
         let bindings = layout.Info |> Array.map (fun (slot: BindGroupLayoutEntry) -> slot.Binding)
         let cubes: CubeSlots =
             if bound |> Array.exists (fun b -> b.CubeView) then
                 let having (test: Bound -> bool) =
-                    arrayZip bindings bound
-                    |> Array.choose (fun (binding, b) -> if test b then Some(int binding) else Option.None)
-                    |> Set.ofArray
+                    let mutable s = Set.empty<int>
+                    for i = 0 to bindings.Length - 1 do
+                        if test bound.[i] then s <- Set.add (int bindings.[i]) s
+                    s
                 { CubeTextures = having (fun b -> b.CubeView); CubeSamplers = having (fun b -> b.CubeSampler) }
             else noCubes
         let info =
-            { GroupLayout = layout.Node; Images = bound |> Array.collect (fun b -> b.Sampled)
+            let mutable imgTotal = 0
+            for b in bound do imgTotal <- imgTotal + b.Sampled.Length
+            let imgs = Array.zeroCreate<Node> imgTotal
+            let mutable ik = 0
+            for b in bound do
+                for img in b.Sampled do
+                    imgs.[ik] <- img
+                    ik <- ik + 1
+            { GroupLayout = layout.Node; Images = imgs
               ProvidedCubes = cubes }
         create groups h.Id (metadata d.Label nodes.Length + cubeSlotBytes cubes) nodes (groupOf >> device.DestroyBindGroup) info (fun () ->
             let entries = arrayMap2 (fun binding (b: Bound) -> ({ Binding = binding; Resource = b.Make() } : BindGroupEntry)) bindings bound
@@ -852,7 +882,9 @@ type Connection
         let vertex = vertexEntry.Node
         let fragment = fragmentEntry |> Option.map (fun f -> f.Node)
         let layoutNodes = groupLayouts |> Array.map (fun l -> l.Node)
-        let nodes = Array.concat [ layoutNodes; [| vertex |]; Option.toArray fragment ]
+        let nodes =
+            let extra = match fragment with Some f -> [| vertex; f |] | Option.None -> [| vertex |]
+            Array.append layoutNodes extra
         let info =
             { Layouts = groupLayouts; ExpectedCubes = cubes; VertexLayouts = d.VertexBuffers
               ColorFormats = d.Targets |> Array.map (fun (t: ColorTargetState) -> t.Format)

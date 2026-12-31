@@ -466,14 +466,23 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
     /// Destroy unwanted pipelines and the modules they own, then every layout that no remaining
     /// pipeline uses.
     let removePipelines (unwanted: PipelineKey -> bool) =
-        for key in pipelines.Keys |> Seq.filter unwanted |> Seq.toArray do
+        let toDrop = ResizeArray<PipelineKey>()
+        for key in pipelines.Keys do
+            if unwanted key then toDrop.Add key
+        for i = 0 to toDrop.Count - 1 do
+            let key = toDrop.[i]
             let struct (pipeline, owned) = pipelines[key]
             pipelines.Remove key |> ignore
             try device.DestroyRenderPipeline pipeline
             finally owned |> List.iter device.DestroyShaderModule
         if bindLayouts.Count > 0 then
-            let used = pipelines.Keys |> Seq.map (fun key -> key.Bindings) |> HashSet<uint64>
-            for mask in bindLayouts.Keys |> Seq.filter (used.Contains >> not) |> Seq.toArray do
+            let used = HashSet<uint64>()
+            for key in pipelines.Keys do used.Add key.Bindings |> ignore
+            let dropMasks = ResizeArray<uint64>()
+            for mask in bindLayouts.Keys do
+                if not (used.Contains mask) then dropMasks.Add mask
+            for i = 0 to dropMasks.Count - 1 do
+                let mask = dropMasks.[i]
                 let layout = bindLayouts[mask]
                 bindLayouts.Remove mask |> ignore
                 device.DestroyBindGroupLayout layout
@@ -482,7 +491,11 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
     let collect () =
         let live = liveShaders session
         removePipelines (fun key -> not (live.Contains key.Vertex && live.Contains key.Fragment))
-        for shader in compiled |> Seq.filter (live.Contains >> not) |> Seq.toArray do
+        let deadShaders = ResizeArray<Shader>()
+        for shader in compiled do
+            if not (live.Contains shader) then deadShaders.Add shader
+        for i = 0 to deadShaders.Count - 1 do
+            let shader = deadShaders.[i]
             compiled.Remove shader |> ignore
             destroyModules shader
 
@@ -583,7 +596,10 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             let buffer = device.CreateBuffer { Size = size; Usage = usage; Label = "virgl-uniforms" }
             uniforms <- ValueSome buffer
             let data =
-                if blocks.Count = 1 then (Seq.head blocks.Keys).Bytes
+                if blocks.Count = 1 then
+                    let mutable single = Array.empty<byte>
+                    for b in blocks.Keys do single <- b.Bytes
+                    single
                 else
                     let packed = Array.zeroCreate<byte> (int size)
                     for KeyValue(block, offset) in blocks do
@@ -615,9 +631,16 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
         for operation in operations do
             match operation with
             | Operation.Draw call when call.Pipeline.Bindings <> 0UL && not (groups.ContainsKey call.Bindings) ->
+                let sortedSamples = Array.copy call.Bindings.Samples
+                for i = 1 to sortedSamples.Length - 1 do
+                    let item = sortedSamples.[i]
+                    let mutable j = i - 1
+                    while j >= 0 && sortedSamples.[j].Binding > item.Binding do
+                        sortedSamples.[j + 1] <- sortedSamples.[j]
+                        j <- j - 1
+                    sortedSamples.[j + 1] <- item
                 let samples =
-                    call.Bindings.Samples
-                    |> Array.sortBy (fun sample -> sample.Binding)
+                    sortedSamples
                     |> Array.map (fun sample ->
                         BindGroupResource.CombinedImageSamplerBinding(sample.View, stageSampler sample.Sampler)
                         |> groupEntry sample.Binding)
@@ -817,7 +840,10 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             let fan = largestFan staged.Operations
             checkDescriptors profile staged (fan > 0u)
             checkIndices staged.Operations // Only reads, so a rejected stream has created nothing.
-            let missing = staged.Pipelines |> Seq.filter (pipelines.ContainsKey >> not) |> Seq.toArray
+            let missingList = ResizeArray<PipelineKey>()
+            for key in staged.Pipelines do
+                if not (pipelines.ContainsKey key) then missingList.Add key
+            let missing = missingList.ToArray()
             if pipelines.Count + missing.Length > MaxPipelines then removePipelines (staged.Pipelines.Contains >> not)
             for key in missing do createPipeline key
             try
@@ -975,7 +1001,7 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             release resource)
 
     /// Destroy every GPU object of this context, but not the device or what peers attached.
-    member _.Dispose() : unit =
+    member _.Close() : unit =
         if not disposed then
             disposed <- true
             session <- emptySession
@@ -986,5 +1012,8 @@ type Context private (device: IGpuDevice, domain: obj, profile: Profile) =
             resources.Clear()
             totalBytes <- 0UL
 
+    /// Destroy every GPU object of this context, but not the device or what peers attached.
+    member this.Dispose() : unit = this.Close()
+
     interface IDisposable with
-        member this.Dispose() = this.Dispose()
+        member this.Dispose() = this.Close()

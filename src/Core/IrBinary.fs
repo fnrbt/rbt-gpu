@@ -13,7 +13,28 @@ module Gpu.IrBinary
 open System
 open System.Text
 open Gpu.Ir
+#if RBT
 open Gpu.RbtCompat
+#else
+let private utf8Bytes (s: string) : byte[] = Encoding.UTF8.GetBytes s
+let private utf8String (b: byte[]) : string = Encoding.UTF8.GetString b
+let private readU16LE (b: byte[]) (off: int) : uint16 = BitConverter.ToUInt16(b, off)
+let private readI32LE (b: byte[]) (off: int) : int32 = BitConverter.ToInt32(b, off)
+let private readU32LE (b: byte[]) (off: int) : uint32 = BitConverter.ToUInt32(b, off)
+let private readF32LE (b: byte[]) (off: int) : float32 = BitConverter.ToSingle(b, off)
+
+type private ByteWriter() =
+    let ms = new System.IO.MemoryStream()
+    let bw = new System.IO.BinaryWriter(ms)
+    member _.Position : int = int ms.Position
+    member _.Write(v: byte) = bw.Write(v)
+    member _.Write(v: uint16) = bw.Write(v)
+    member _.Write(v: int32) = bw.Write(v)
+    member _.Write(v: uint32) = bw.Write(v)
+    member _.Write(v: float32) = bw.Write(v)
+    member _.Write(v: byte[]) = bw.Write(v)
+    member _.ToArray() : byte[] = bw.Flush(); ms.ToArray()
+#endif
 
 let private Magic = [| byte 'R'; byte 'G'; byte 'I'; byte 'R' |]
 let private FormatVersion = 1us

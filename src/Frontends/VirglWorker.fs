@@ -213,7 +213,10 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     /// Whether to use a GPU copy of the texture. The image backend keeps at most 64
     /// textures, so there is no room for one while the guest has that many.
     let needsCopy (slot: Slot) =
-        check (not slot.Uploaded || slots.Count < MaxLive || slots.Values |> Seq.exists (fun s -> s.Kind = SlotKind.Buffer))
+        let mutable hasBuffer = false
+        for s in slots.Values do
+            if s.Kind = SlotKind.Buffer then hasBuffer <- true
+        check (not slot.Uploaded || slots.Count < MaxLive || hasBuffer)
             "No room for a copy of the texture"
         slot.Uploaded
 
@@ -222,7 +225,12 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         check (id = 0u && generation = 0u) "OPEN names a resource"
         requireEmpty request
         check (guests.Count < MaxContexts) "Too many contexts"
-        guests.Add(context, (Seq.head guests.Values).CreatePeer())
+        let mutable firstGuest : Virgl.Context option = Option.None
+        for g in guests.Values do
+            if firstGuest.IsNone then firstGuest <- Some g
+        match firstGuest with
+        | Some g -> guests.Add(context, g.CreatePeer())
+        | Option.None -> check false "No open context"
         lastContext <- context
         Array.empty<byte>
 
@@ -230,10 +238,13 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
     let closeContext context id generation request =
         check (id = 0u && generation = 0u) "CLOSE names a resource"
         requireEmpty request
-        guests[context].Dispose()
+        guests[context].Close()
         device.WaitIdle()
-        for entry in Seq.toArray slots do
-            if entry.Value.Contexts.Contains context then drop context entry.Key entry.Value
+        let slotSnap = ResizeArray<uint32 * Slot>()
+        for kv in slots do slotSnap.Add(kv.Key, kv.Value)
+        for i = 0 to slotSnap.Count - 1 do
+            let k, v = slotSnap.[i]
+            if v.Contexts.Contains context then drop context k v
         guests.Remove context |> ignore
         Array.empty<byte>
 
@@ -282,7 +293,13 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         requireShareable slot
         check (not (slot.Contexts.Contains context)) "Resource is already attached to the context"
         // Import only validates and links a granted reference; it queues no device work.
-        guests[context].ImportResource(guests[Seq.head slot.Contexts], id) |> accept
+        let mutable ownerCtx = 0u
+        let mutable hasOwner = false
+        for c in slot.Contexts do
+            if not hasOwner then
+                ownerCtx <- c
+                hasOwner <- true
+        guests[context].ImportResource(guests[ownerCtx], id) |> accept
         slot.Contexts.Add context |> ignore
         Array.empty<byte>
 
@@ -311,15 +328,16 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
         let words = Array.init (size / 4) (fun i -> word request (HeaderBytes + 4 * i))
         let targets = guests[context].SubmitTracked words |> accept
         device.WaitIdle()
-        targets
-        |> Array.collect (fun target ->
+        let outWords = Array.zeroCreate<uint32> (targets.Length * 2)
+        for i = 0 to targets.Length - 1 do
+            let target = targets.[i]
             let slot = slots[target]
-            // The stream has already run, so it is too late to refuse it.
             if slot.Kind = SlotKind.DepthStencil then raise (LaneFault "Depth/stencil resource reported as a target")
             slot.Uploaded <- false
             releaseLease slot
-            [| target; slot.Generation |])
-        |> ofWords
+            outWords.[i * 2] <- target
+            outWords.[i * 2 + 1] <- slot.Generation
+        ofWords outWords
 
     let read context id generation request =
         let guest = guests[context]
@@ -371,7 +389,7 @@ type private Epoch(id: uint32, firstContext: uint32, lane: Lane) =
             let mutable released = false
             try
                 try
-                    guest.Dispose()
+                    guest.Close()
                     released <- true
                 with :? InvalidOperationException when faulted () -> ()
             finally
@@ -522,12 +540,15 @@ type Worker(openLane: uint32 -> uint32 -> Result<Lane, string>) =
                 else answer Invalid
 
     /// End the open epoch, if any, and close its lane.
-    member _.Dispose() : unit =
+    member _.Close() : unit =
         if not disposed then
             disposed <- true
             match live with
             | ValueSome epoch -> retire epoch true
             | ValueNone -> ()
 
+    /// End the open epoch, if any, and close its lane.
+    member this.Dispose() : unit = this.Close()
+
     interface IDisposable with
-        member this.Dispose() = this.Dispose()
+        member this.Dispose() = this.Close()

@@ -45,7 +45,7 @@ type IVirglImageTransport =
 /// Optional transport capability: keep packed vertex and index data on the GPU
 /// between submissions. Marking a buffer only permits that. Its CPU contents stay
 /// authoritative, and the transport may ignore the hint.
-type internal IVirglGeometryTransport =
+type IVirglGeometryTransport =
     abstract MarkGeometry : resId: uint32 -> unit
 
 /// Optional transport capability: upload a rectangle to one texture layer straight
@@ -57,7 +57,7 @@ type internal IVirglGeometryTransport =
 /// relies on this and uploads no zeros itself, so storage can be created lazily but
 /// must never expose earlier contents. A plain IVirglTransport promises no such
 /// thing; for those, VirglDevice clears each cube when it creates it.
-type internal IVirglLayerTransport =
+type IVirglLayerTransport =
     abstract UploadLayer : id: uint32 * layer: uint32 * data: byte[] * offset: uint64 * pitch: uint32 * x: uint32 * y: uint32 * width: uint32 * height: uint32 -> unit
 
 // --- Internal handle records ------------------------------------------------
@@ -232,26 +232,41 @@ module internal DrawBudget =
     ///
     /// Throws InvalidOperationException, before returning any part, if the stream has
     /// anything else in it, or if a draw and its state don't fit in one part.
+    [<Struct>]
+    type private WordSeg =
+        { Array: uint32[]
+          Offset: int
+          Count: int }
+
+    let private emptyWordSeg : WordSeg = { Array = Array.empty; Offset = 0; Count = 0 }
+
     let split (maxWords: int) (words: uint32[]) : uint32[][] =
         let fail reason = invalidOp ("Cannot split VirGL stream: " + reason)
         let require ok reason = if not ok then fail reason
         let packets = match decodeAndValidateStream words with Ok p -> p | Error e -> fail e
-        let size (segments: seq<ArraySegment<uint32>>) = segments |> Seq.sumBy (fun s -> s.Count)
+        let sizeList (segments: List<WordSeg>) =
+            let mutable total = 0
+            for i = 0 to segments.Count - 1 do total <- total + segments.[i].Count
+            total
+        let sizeArr (segments: WordSeg[]) =
+            let mutable total = 0
+            for i = 0 to segments.Length - 1 do total <- total + segments.[i].Count
+            total
 
         let objects = Dictionary<uint32, int>() // handle -> object type
-        let creates = List<ArraySegment<uint32>>()
+        let creates = List<WordSeg>()
         // The latest packet for each (replay order, stage or object type, slot).
-        let state = Dictionary<struct (int * int * uint32), ArraySegment<uint32>>()
-        let mutable index = ArraySegment<uint32>.Empty
+        let state = Dictionary<struct (int * int * uint32), WordSeg>()
+        let mutable index = emptyWordSeg
         // Everything since the last draw, except index buffers.
-        let pending = List<ArraySegment<uint32>>()
+        let pending = List<WordSeg>()
         let parts = List<List<uint32>>()
         // Offset of the index buffer packet in effect in the last part.
         let mutable boundIndex = -1
 
         for p in packets do
             let cmd = p.Cmd
-            let packet = ArraySegment<uint32>(words, p.Offset, p.PayloadLen + 1)
+            let packet : WordSeg = { Array = words; Offset = p.Offset; Count = p.PayloadLen + 1 }
             let at i = words.[p.Offset + i]
             let isObject kind handle =
                 match objects.TryGetValue handle with
@@ -260,10 +275,19 @@ module internal DrawBudget =
             let set order stage slot =
                 pending.Add packet
                 state.[struct (order, stage, slot)] <- packet
+            let segEqual (a: WordSeg) (b: WordSeg) =
+                if a.Count <> b.Count then false
+                else
+                    let mutable eq = true
+                    let mutable k = 0
+                    while eq && k < a.Count do
+                        if a.Array.[a.Offset + k] <> b.Array.[b.Offset + k] then eq <- false
+                        k <- k + 1
+                    eq
             /// Set state that can be repeated but not changed.
             let setFixed order stage name =
                 match state.TryGetValue(struct (order, stage, 0u)) with
-                | true, old when not (old.AsSpan().SequenceEqual(packet.AsSpan())) -> fail ("it changes the " + name)
+                | true, old when not (segEqual old packet) -> fail ("it changes the " + name)
                 | _ -> set order stage 0u
 
             if cmd = ContextCmd.CreateObject then
@@ -325,22 +349,29 @@ module internal DrawBudget =
                 require (p.PayloadLen = 12 && at 4 <= 1u && at 12 = 0u) "unsupported draw"
                 let indexed = at 4 = 1u
                 require (not indexed || index.Count = 4) "indexed draw without an index buffer"
-                let newIndex = if indexed && boundIndex <> index.Offset then index else ArraySegment<uint32>.Empty
+                let newIndex = if indexed && boundIndex <> index.Offset then index else emptyWordSeg
                 let fits =
                     parts.Count > 0 &&
-                    parts.[parts.Count - 1].Count + size pending + newIndex.Count + packet.Count <= maxWords
+                    parts.[parts.Count - 1].Count + sizeList pending + newIndex.Count + packet.Count <= maxWords
                 let setup =
                     if fits || parts.Count = 0 then pending.ToArray()
                     else
-                        let sortedState =
-                            let arr = ResizeArray<struct (int * int * uint32) * ArraySegment<uint32>>()
-                            for kv in state do arr.Add(kv.Key, kv.Value)
-                            arr.ToArray() |> Array.sortBy fst |> Array.map snd
+                        let arr = ResizeArray<struct (int * int * uint32) * WordSeg>()
+                        for kv in state do arr.Add(kv.Key, kv.Value)
+                        let sorted = arr.ToArray()
+                        for i = 1 to sorted.Length - 1 do
+                            let item = sorted.[i]
+                            let mutable j = i - 1
+                            while j >= 0 && fst sorted.[j] > fst item do
+                                sorted.[j + 1] <- sorted.[j]
+                                j <- j - 1
+                            sorted.[j + 1] <- item
+                        let sortedState = Array.init sorted.Length (fun i -> snd sorted.[i])
                         Array.append (creates.ToArray()) sortedState
                 let indexSetup = if fits || not indexed then newIndex else index
                 if not fits then
                     require (parts.Count < maxParts) "too many parts"
-                    require (size setup + indexSetup.Count + packet.Count <= maxWords) "a single draw exceeds the budget"
+                    require (sizeArr setup + indexSetup.Count + packet.Count <= maxWords) "a single draw exceeds the budget"
                     parts.Add(List<uint32>())
                     boundIndex <- -1
                 let part = parts.[parts.Count - 1]
@@ -353,7 +384,7 @@ module internal DrawBudget =
             else fail ("unsupported command " + string cmd)
 
         require (parts.Count > 0) "it draws nothing"
-        parts |> Seq.map (fun part -> part.ToArray()) |> Array.ofSeq
+        Array.init parts.Count (fun i -> parts.[i].ToArray())
 
 // --- VirglDevice ------------------------------------------------------------
 
@@ -399,6 +430,9 @@ let private fitViewportAxis (origin: float32) (extent: float32) (targetSize: uin
     else struct (0.0f, 0.0f, 1.0f, 0.0f)
 
 type VirglDevice(transport: IVirglTransport) =
+    let mutable imageExt : IVirglImageTransport option = Option.None
+    let mutable layerExt : IVirglLayerTransport option = Option.None
+    let mutable geomExt : IVirglGeometryTransport option = Option.None
     // Wire IDs, scoped to this device's transport and context.
     let mutable nextResId = 1u
     let mutable nextObjHandle = 1u
@@ -462,9 +496,14 @@ type VirglDevice(transport: IVirglTransport) =
     /// The zeros that `clearCube` needs for a cube of this extent: whole rows of one
     /// face, at most 16 MiB. Empty if the transport itself guarantees zeroed cubes.
     let cubeZeros (extent: uint32) : byte[] =
-        match box transport with
-        | :? IVirglLayerTransport -> Array.empty
-        | _ ->
+        let hasLayer =
+#if RBT
+            layerExt.IsSome
+#else
+            match box transport with | :? IVirglLayerTransport -> true | _ -> false
+#endif
+        if hasLayer then Array.empty
+        else
             // The largest extent of common GL hosts. It also keeps the sizes below,
             // and every pitch and coordinate in clearCube, far from overflowing.
             if extent > 16384u then invalidArg "desc" "VirGL cube texture exceeds 16384 texels per side"
@@ -697,9 +736,10 @@ type VirglDevice(transport: IVirglTransport) =
         let mutable viewport = struct (0.0f, 0.0f, float32 fbW, float32 fbH, 0.0f, 1.0f)
         // A viewport without any pixel centers draws nothing.
         let mutable viewportEmpty = false
-        // The last correction sent in this pass. NaN differs from every value, so
-        // the first viewport always sends one, even if an earlier pass did.
-        let mutable correction = struct (nanf, nanf, nanf, nanf)
+        // The last correction sent in this pass. Starts invalid so the first
+        // viewport always sends one, even if an earlier pass did.
+        let mutable correctionValid = false
+        let mutable correction = struct (0.0f, 0.0f, 0.0f, 0.0f)
         // virglrenderer interprets viewport depth using the *bound* rasterizer.
         let emitViewport () =
             let struct (x, y, w, h, minD, maxD) = viewport
@@ -709,7 +749,8 @@ type VirglDevice(transport: IVirglTransport) =
             if not viewportEmpty then
                 cb.SetViewportState(0u, halfW, halfH, maxD - minD, centerX, centerY, minD)
                 let struct (sx, sy, ox, oy) = correction
-                if sx <> scaleX || sy <> scaleY || ox <> offsetX || oy <> offsetY then
+                if not correctionValid || sx <> scaleX || sy <> scaleY || ox <> offsetX || oy <> offsetY then
+                    correctionValid <- true
                     correction <- struct (scaleX, scaleY, offsetX, offsetY)
                     cb.SetViewportCorrection(scaleX, scaleY, offsetX, offsetY)
         cb.SetScissorState(0u, 0u, 0u, fbW, fbH)
@@ -912,7 +953,9 @@ type VirglDevice(transport: IVirglTransport) =
                                 | _ -> ()
                             | _ -> ()
                     if ssbos.Count > 0 then
-                        let maxSlot = ssbos.Keys |> Seq.max
+                        let mutable maxSlot = 0
+                        for k in ssbos.Keys do
+                            if k > maxSlot then maxSlot <- k
                         let arr = Array.create (maxSlot + 1) (0u, 0u, 0u)
                         for kv in ssbos do arr.[kv.Key] <- kv.Value
                         cb.SetShaderBuffers(Pipe.ShaderCompute, 0u, arr)
@@ -922,6 +965,21 @@ type VirglDevice(transport: IVirglTransport) =
     /// Snapshot the image last rendered into `texture` and return its ticket.
     /// Requires a transport with image export. Each rendered image can be
     /// exported once; rendering into the texture again makes a new one.
+    member _.SetExtensions
+        (image: IVirglImageTransport option, layer: IVirglLayerTransport option, geom: IVirglGeometryTransport option) : unit =
+        imageExt <- image
+        layerExt <- layer
+        geomExt <- geom
+
+    static member CreateDirect
+        (transport: IVirglTransport,
+         image: IVirglImageTransport option,
+         layer: IVirglLayerTransport option,
+         geom: IVirglGeometryTransport option) : VirglDevice =
+        let d = new VirglDevice(transport)
+        d.SetExtensions(image, layer, geom)
+        d
+
     member _.ExportImage(texture: GpuTexture) : int =
         if disposed then raise (ObjectDisposedException "VirglDevice")
 #if RBT_GPU_QA
@@ -932,8 +990,19 @@ type VirglDevice(transport: IVirglTransport) =
         | true, t ->
             if isDepthFormat t.Desc.Format || not (t.Desc.Usage.HasFlag TextureUsage.RenderAttachment) then
                 invalidArg "texture" "VirGL image export requires a color render attachment"
-            match box transport with
-            | :? IVirglImageTransport as images ->
+            let imgOpt =
+#if RBT
+                imageExt
+#else
+                match imageExt with
+                | Some _ -> imageExt
+                | Option.None ->
+                    match box transport with
+                    | :? IVirglImageTransport as images -> Some images
+                    | _ -> Option.None
+#endif
+            match imgOpt with
+            | Some images ->
                 waitForSubmission ()
                 let ticket = images.ExportImage t.ResId
                 if ticket <= 0 then invalidOp "VirGL transport returned an invalid image ticket"
@@ -945,7 +1014,7 @@ type VirglDevice(transport: IVirglTransport) =
                 | _ -> ()
 #endif
                 ticket
-            | _ -> invalidOp "VirGL transport does not support image export"
+            | Option.None -> invalidOp "VirGL transport does not support image export"
 
 #if RBT_GPU_QA
     /// The depth-tested indexed draws, and their total index count, submitted to the
@@ -966,10 +1035,21 @@ type VirglDevice(transport: IVirglTransport) =
                 if not (CubeRules.validWrite t.Desc layer (uint64 data.Length) offset pitch x y width height) then
                     invalidArg "data" "Invalid VirGL texture layer write"
                 waitForSubmission ()
-                match box transport with
-                | :? IVirglLayerTransport as layers ->
+                let layOpt =
+#if RBT
+                    layerExt
+#else
+                    match layerExt with
+                    | Some _ -> layerExt
+                    | Option.None ->
+                        match box transport with
+                        | :? IVirglLayerTransport as layers -> Some layers
+                        | _ -> Option.None
+#endif
+                match layOpt with
+                | Some layers ->
                     layers.UploadLayer(t.ResId, layer, data, offset, pitch, x, y, width, height)
-                | _ ->
+                | Option.None ->
                     let texel = uint32 (bytesPerTexel t.Desc.Format)
                     // UploadResource has no byte offset, and hosts may convert its
                     // stride to whole texels.
@@ -982,6 +1062,34 @@ type VirglDevice(transport: IVirglTransport) =
                         for i in 0 .. int height - 1 do
                             Array.blit data (int (offset + uint64 i * uint64 pitch)) packed (i * row) row
                         transport.UploadResource(t.ResId, 0u, x, y, layer, width, height, 1u, uint32 row, packed)
+
+    member _.Close() : unit =
+        if not disposed then
+            disposed <- true
+            let errors = List<exn>()
+            let attempt action = try action () with e -> errors.Add e
+            for v in views.Values do releaseView v
+            views.Clear()
+            for p in renderPipes.Values do releasePipeline p
+            for p in computePipes.Values do releaseShader p.Cs
+            for s in shaders.Values do releaseShader s
+            for s in samplers.Values do pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
+            renderPipes.Clear()
+            computePipes.Clear()
+            shaders.Clear()
+            samplers.Clear()
+            attempt flushPendingOnly
+            attempt waitForSubmission
+            for t in textures.Values do attempt (fun () -> transport.DestroyResource t.ResId)
+            textures.Clear()
+            for b in buffers.Values do attempt (fun () -> transport.DestroyResource b.ResId)
+            buffers.Clear()
+            if errors.Count > 0 then
+#if RBT
+                invalidOp "VirGL device disposal failed"
+#else
+                raise (AggregateException("VirGL device disposal failed", errors))
+#endif
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
@@ -1008,9 +1116,20 @@ type VirglDevice(transport: IVirglTransport) =
             // Exactly this usage means packed geometry. Any other bit, such as Uniform on
             // transient buffers, means contents that change too often or are used otherwise.
             if desc.Usage = (BufferUsage.Vertex ||| BufferUsage.Index ||| BufferUsage.CopyDst) then
-                match box transport with
-                | :? IVirglGeometryTransport as geometry -> geometry.MarkGeometry resId
-                | _ -> ()
+                let geomOpt =
+#if RBT
+                    geomExt
+#else
+                    match geomExt with
+                    | Some _ -> geomExt
+                    | Option.None ->
+                        match box transport with
+                        | :? IVirglGeometryTransport as geometry -> Some geometry
+                        | _ -> Option.None
+#endif
+                match geomOpt with
+                | Some geometry -> geometry.MarkGeometry resId
+                | Option.None -> ()
             buffers.[id] <- { ResId = resId; Size = desc.Size; Usage = desc.Usage }
             { Id = id }
 
@@ -1098,7 +1217,12 @@ type VirglDevice(transport: IVirglTransport) =
                     match releaseError with
                     | ValueNone -> reraise ()
                     | ValueSome e ->
+#if RBT
+                        ignore (error, e)
+                        invalidOp "VirGL cube initialization and its cleanup failed"
+#else
                         raise (AggregateException("VirGL cube initialization and its cleanup failed", [| error; e |]))
+#endif
             { Id = id }
 
         member _.DestroyTexture(tex) =
@@ -1391,30 +1515,7 @@ type VirglDevice(transport: IVirglTransport) =
             flushPendingOnly ()
             waitForSubmission ()
 
-        member _.Dispose() =
-            if not disposed then
-                disposed <- true
-                // Transport resources can outlive this process's references to
-                // them, so one failure must not keep the rest from being released.
-                let errors = List<exn>()
-                let attempt action = try action () with e -> errors.Add e
-                for v in views.Values do releaseView v
-                views.Clear()
-                for p in renderPipes.Values do releasePipeline p
-                for p in computePipes.Values do releaseShader p.Cs
-                for s in shaders.Values do releaseShader s
-                for s in samplers.Values do pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
-                renderPipes.Clear()
-                computePipes.Clear()
-                shaders.Clear()
-                samplers.Clear()
-                attempt flushPendingOnly
-                attempt waitForSubmission
-                for t in textures.Values do attempt (fun () -> transport.DestroyResource t.ResId)
-                textures.Clear()
-                for b in buffers.Values do attempt (fun () -> transport.DestroyResource b.ResId)
-                buffers.Clear()
-                if errors.Count > 0 then raise (AggregateException("VirGL device disposal failed", errors))
+        member this.Dispose() = this.Close()
 
 // --- Kernels shared by the sample scene and the stencil probe ---------------
 
@@ -1511,6 +1612,9 @@ module StencilProbe =
 
     let private unwrap = function Ok value -> value | Error message -> invalidOp ("VirGL stencil probe: " + message)
 
+#if RBT
+    let verify (_device: IGpuDevice) : bool = false
+#else
     let private run (device: IGpuDevice) (stencilDevice: IStencilDevice) (releases: Stack<unit -> unit>) : bool =
         let own destroy handle =
             releases.Push(fun () -> destroy handle)
@@ -1659,3 +1763,4 @@ module StencilProbe =
             if errors.Count > 0 then raise (AggregateException("VirGL stencil probe failed", errors))
             passed
         | _ -> false
+#endif

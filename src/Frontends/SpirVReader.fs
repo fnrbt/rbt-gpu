@@ -21,7 +21,9 @@ module Gpu.SpirVReader
 open System
 open System.Collections.Generic
 open Gpu.Ir
+#if !RBT
 open Rbt.Compiler.Core
+#endif
 
 // --- Limits -----------------------------------------------------------------
 
@@ -666,8 +668,13 @@ type private FuncInfo = {
     Blocks: BasicBlock[]     // The first is the entry block
     BlockIndex: Dictionary<uint32, int>
     Preds: int[][]
+#if RBT
+    DomStart: int[]
+    DomSize: int[]
+#else
     /// Dominator tree computed by Rbt.Compiler.Core.Dominators.computeChk.
     Dom: DomInfo
+#endif
     /// Phi assignments of each (predecessor, block) edge.
     PhiEdges: Dictionary<struct (uint32 * uint32), List<PhiEdge>>
 }
@@ -985,11 +992,19 @@ let private isLoopHeader (block: BasicBlock) =
     | Some m -> m.Op = OpLoopMerge
     | Option.None -> false
 
-let private isReachableBlock (dom: DomInfo) (b: int) : bool =
-    DenseMap.contains dom.DomStart (BlockId.ofIndex b)
+#if RBT
+let private isReachableBlock (fn: FuncInfo) (b: int) : bool =
+    fn.DomSize.[b] > 0
+
+let private dominates (fn: FuncInfo) (a: int) (b: int) : bool =
+    fn.DomStart.[a] <= fn.DomStart.[b] && fn.DomStart.[b] < fn.DomStart.[a] + fn.DomSize.[a]
+#else
+let private isReachableBlock (fn: FuncInfo) (b: int) : bool =
+    DenseMap.contains fn.Dom.DomStart (BlockId.ofIndex b)
 
 let private dominates (fn: FuncInfo) (a: int) (b: int) : bool =
     Dominators.dominates fn.Dom (BlockId.ofIndex a) (BlockId.ofIndex b)
+#endif
 
 /// Validate a function's blocks and compute its dominators.
 let private analyzeFunction
@@ -1033,6 +1048,99 @@ let private analyzeFunction
                 if cont = merge || cont = 0 then bad "invalid continue target"
         | Option.None -> if block.Term.Op = OpSwitch then bad "OpSwitch without OpSelectionMerge"
 
+#if RBT
+    // Freestanding Cooper-Harvey-Kennedy dominator tree (zero external Compiler.Core dependency under rbtc).
+    let state = Array.zeroCreate<byte> n
+    let cursor = Array.zeroCreate<int> n
+    let postorder = List<int>(n)
+    let stack = Stack<int>()
+    let visit root =
+        state.[root] <- 1uy
+        stack.Push root
+        while stack.Count > 0 do
+            let u = stack.Peek()
+            if cursor.[u] < succs.[u].Length then
+                let v = succs.[u].[cursor.[u]]
+                cursor.[u] <- cursor.[u] + 1
+                if state.[v] = 0uy then
+                    state.[v] <- 1uy
+                    stack.Push v
+                elif state.[v] = 1uy && not (isLoopHeader blocks.[v]) then
+                    bad (sprintf "cycle through %%%u, which is not a loop header" blocks.[v].Label)
+            else
+                state.[u] <- 2uy
+                postorder.Add u
+                stack.Pop() |> ignore
+    if n > 0 then visit 0
+    let order = postorder.ToArray() |> Array.rev
+    for i in 0 .. n - 1 do
+        if state.[i] = 0uy then visit i
+
+    let rank = Array.create n (-1)
+    for i in 0 .. order.Length - 1 do rank.[order.[i]] <- i
+    let idom = Array.create n (-1)
+    if n > 0 then idom.[0] <- 0
+    let intersect a b =
+        let mutable x = a
+        let mutable y = b
+        while x <> y do
+            budget.Work 1
+            if rank.[x] > rank.[y] then x <- idom.[x] else y <- idom.[y]
+        x
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for i in 1 .. order.Length - 1 do
+            let b = order.[i]
+            let mutable best = -1
+            for p in preds.[b] do
+                budget.Work 1
+                if idom.[p] >= 0 then best <- (if best < 0 then p else intersect best p)
+            if best <> idom.[b] then
+                idom.[b] <- best
+                changed <- true
+    let domSize = Array.zeroCreate<int> n
+    for i in order.Length - 1 .. -1 .. 0 do
+        let b = order.[i]
+        domSize.[b] <- domSize.[b] + 1
+        if i > 0 then domSize.[idom.[b]] <- domSize.[idom.[b]] + domSize.[b]
+    let domStart = Array.create n (-1)
+    let free = Array.zeroCreate<int> n
+    for i in 0 .. order.Length - 1 do
+        let b = order.[i]
+        if i = 0 then domStart.[b] <- 0
+        else
+            let parent = idom.[b]
+            domStart.[b] <- free.[parent]
+            free.[parent] <- free.[parent] + domSize.[b]
+        free.[b] <- domStart.[b] + 1
+
+    let phiEdges = Dictionary<struct (uint32 * uint32), List<PhiEdge>>()
+    let fn =
+        { ResultType = resultType; ParamTypes = paramTypes; ParamIds = paramIds
+          Blocks = blocks; BlockIndex = index; Preds = preds
+          DomStart = domStart; DomSize = domSize; PhiEdges = phiEdges }
+
+    // Loops and selections
+    let backEdges = Array.zeroCreate<int> n
+    for u in order do
+        for v in succs.[u] do
+            if rank.[u] >= rank.[v] then
+                if not (isLoopHeader blocks.[v]) || not (dominates fn v u) then bad "irreducible control flow"
+                let cont = find blocks.[v].Merge.Value.Ops.[1]
+                if not (isReachableBlock fn cont) || not (dominates fn cont u) then
+                    bad (sprintf "back edge to %%%u is outside its continue construct" blocks.[v].Label)
+                backEdges.[v] <- backEdges.[v] + 1
+                if backEdges.[v] > 1 then bad (sprintf "loop %%%u has more than one back edge" blocks.[v].Label)
+        match blocks.[u].Merge with
+        | Some m ->
+            let owned label =
+                let b = find label
+                not (isReachableBlock fn b) || dominates fn u b
+            if not (owned m.Ops.[0]) || (m.Op = OpLoopMerge && not (owned m.Ops.[1])) then
+                bad (sprintf "%%%u does not dominate its merge or continue block" blocks.[u].Label)
+        | Option.None -> ()
+#else
     // Build CFG view and compute RPO + Cooper-Harvey-Kennedy dominators via Rbt.Compiler.Core.
     let succMap = DenseMap.createForBlocks n
     let mutable edgeCount = 0
@@ -1056,7 +1164,7 @@ let private analyzeFunction
         let unreachable = Array.zeroCreate<BlockId> (n - dom.RpoOrder.Length)
         let mutable ui = 0
         for i in 0 .. n - 1 do
-            if not (isReachableBlock dom i) then
+            if not (DenseMap.contains dom.DomStart (BlockId.ofIndex i)) then
                 unreachable.[ui] <- BlockId.ofIndex i
                 ui <- ui + 1
             let ss = succs.[i]
@@ -1092,7 +1200,7 @@ let private analyzeFunction
             if uRank >= vRank then
                 if not (isLoopHeader blocks.[v]) || not (dominates fn v u) then bad "irreducible control flow"
                 let cont = find blocks.[v].Merge.Value.Ops.[1]
-                if not (isReachableBlock dom cont) || not (dominates fn cont u) then
+                if not (isReachableBlock fn cont) || not (dominates fn cont u) then
                     bad (sprintf "back edge to %%%u is outside its continue construct" blocks.[v].Label)
                 backEdges.[v] <- backEdges.[v] + 1
                 if backEdges.[v] > 1 then bad (sprintf "loop %%%u has more than one back edge" blocks.[v].Label)
@@ -1100,10 +1208,11 @@ let private analyzeFunction
         | Some m ->
             let owned label =
                 let b = find label
-                not (isReachableBlock dom b) || dominates fn u b
+                not (isReachableBlock fn b) || dominates fn u b
             if not (owned m.Ops.[0]) || (m.Op = OpLoopMerge && not (owned m.Ops.[1])) then
                 bad (sprintf "%%%u does not dominate its merge or continue block" blocks.[u].Label)
         | Option.None -> ()
+#endif
 
     // Phis and variables
     for i in 0 .. n - 1 do
@@ -2972,7 +3081,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
         | _ -> ()
 
     let enclosing (ctx: Context) : uint32 list = if ctx.Stop = 0u then ctx.Outer else ctx.Stop :: ctx.Outer
-    let isReachable (label: uint32) = isReachableBlock frame.Fn.Dom frame.Fn.BlockIndex.[label]
+    let isReachable (label: uint32) = isReachableBlock frame.Fn frame.Fn.BlockIndex.[label]
 
     /// Continue at a label. The phi stores of the edge have already been emitted.
     let rec resolve (ctx: Context) (target: uint32) : Step =
@@ -3264,7 +3373,7 @@ let private decodeEntryPoint (budget: Budget) (m: ParsedModule) (ep: EntryPointI
                    && block.Term.Op = OpBranch && block.Term.Ops.[0] = header.Label then Direct
                 else
                     let entries =
-                        fn.Preds.[index] |> Seq.filter (fun p -> isReachableBlock fn.Dom p && not (dominates fn index p)) |> Seq.length
+                        fn.Preds.[index] |> Seq.filter (fun p -> isReachableBlock fn p && not (dominates fn index p)) |> Seq.length
                     if entries <= 1 then Inline else Split
         let l =
             { LoopHeader = header.Label; LoopMerge = merge; LoopContinue = cont; Mode = mode; InBody = true
