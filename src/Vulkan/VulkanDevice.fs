@@ -323,6 +323,7 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
     let renderPipes = Dictionary<uint64, RenderPipeObj>()
     let cmdBufs = Dictionary<uint64, CmdBufObj>()
     let fences = Dictionary<uint64, FenceObj>()
+    let mutable shaderCache = Gpu.ShaderCache.ShaderCache(256, Option.None)
     let mutable disposed = false
 
     let findMemType (typeBits: uint32) (reqFlags: uint32) : int option =
@@ -901,6 +902,9 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             finally
                 vkUnmapMemory(device, obj.Memory)
 
+    member _.ShaderCache = shaderCache
+    member _.SetShaderCache(c: Gpu.ShaderCache.ShaderCache) = shaderCache <- c
+
     interface IGpuDevice with
         member _.DeviceName = devName
 
@@ -1094,9 +1098,19 @@ type VulkanDevice private (instance: nativeint, physDev: nativeint, device: nati
             match kernelRes with
             | Error e -> Error e
             | Ok k ->
-                match Gpu.SpirV.emit k with
+                let spvBytesRes =
+                    shaderCache.GetOrCompileKernel(k, "vulkan-spirv", "default", k.Name, fun () ->
+                        match Gpu.SpirV.emit k with
+                        | Error e -> Error e
+                        | Ok words ->
+                            let bs = Array.zeroCreate<byte> (words.Length * 4)
+                            Buffer.BlockCopy(words, 0, bs, 0, bs.Length)
+                            Ok bs)
+                match spvBytesRes with
                 | Error e -> Error e
-                | Ok words ->
+                | Ok bs ->
+                    let words = Array.zeroCreate<uint32> (bs.Length / 4)
+                    Buffer.BlockCopy(bs, 0, words, 0, bs.Length)
                     let cubes = Gpu.Ir.TextureOps.cubeSamples k
                     let cubePairs = cubes |> Set.toArray |> Array.map (fun (tb, sb) -> struct (uint32 tb, uint32 sb))
                     let flatTextures =

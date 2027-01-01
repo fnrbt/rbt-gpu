@@ -791,3 +791,14 @@ let encodeFor target (instrs: Instr seq) : uint32 [] =
     instrs |> Seq.collect (encodeInstrFor target) |> Array.ofSeq
 
 let encode instrs = encodeFor Target.Gcn3 instrs
+
+// --- AMD GCN3 Occupancy Model (256 VGPRs/SIMD, 800 SGPRs/SIMD, Wave64) ------
+
+module Occupancy =
+    let profile = Gpu.Occupancy.amdGcn3Profile
+    let vgprWaves (vgprs: int) : int = Gpu.Occupancy.amdGcn3VgprWaves vgprs
+    let sgprWaves (sgprs: int) : int = Gpu.Occupancy.amdGcn3SgprWaves sgprs
+    let waveOccupancy (vgprs: int) (sgprs: int) : int = Gpu.Occupancy.amdGcn3Occupancy vgprs sgprs
+    let tierCeiling (vgprs: int) : int = Gpu.Occupancy.amdGcn3TierCeiling vgprs
+    let targetCliff (vgprs: int) : int = Gpu.Occupancy.amdGcn3TargetCliff vgprs
+    let bucketLabel (vgprs: int) (sgprs: int) : string = Gpu.Occupancy.amdGcn3BucketLabel vgprs sgprs

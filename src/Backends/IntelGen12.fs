@@ -31,3 +31,14 @@ type Opcode =
     | NOP | WAIT | SYNC
 
 let placeholder () : unit = ()
+
+// --- Intel Gen12 / Xe-LPG Occupancy Model (128-GRF vs 256-GRF) --------------
+
+type GrfMode = Gpu.Occupancy.IntelGrfMode
+
+module Occupancy =
+    let profile = Gpu.Occupancy.intelGen12Profile
+    let modeAndThreads (peakGrf: int) (spillsAt128: int) (allow256: bool) : GrfMode * int =
+        Gpu.Occupancy.intelGen12ModeAndThreads peakGrf spillsAt128 allow256
+    let bucketLabel (mode: GrfMode) (peakGrf: int) : string =
+        Gpu.Occupancy.intelGen12BucketLabel mode peakGrf

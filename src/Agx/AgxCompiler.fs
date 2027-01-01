@@ -21,10 +21,12 @@ module Gpu.Agx.AgxCompiler
 //
 // 100% pure F#, freestanding-compatible (zero BCL reflection/streams/printf).
 
+open Rbt.Compiler.Core
 open Gpu.Ir
 open Gpu.RbtCompat
+open Gpu.Occupancy
+open Gpu.ShaderCache
 open Gpu.Agx.AgxIsa
-open Rbt.Compiler.Core
 
 /// Resource binding entry passed in uniform registers `u8 + idx*2 .. u8 + idx*2 + 1`.
 type AgxResource =
@@ -50,6 +52,12 @@ type AgxCompiledShader = {
     Preshader: AgxPreshaderDesc
     RegCount32: int            // peak 32-bit GPRs used (r0..r127)
     HalfRegCount: int          // 16-bit half-reg count (RegCount32 * 2)
+    OccupancyBucketGprs: int   // AGX register-file bucket (48 / 64 / 96 / 128)
+    OccupancyThreads: int      // achieved threads/SIMD (16 / 12 / 8 / 6)
+    HalfRegPairsPacked: int    // fp16 half-register pairs packed
+    FmaFusedCount: int         // native VFFma fused from VFMul+VFAdd
+    SatClampsFused: int        // free .sat destination modifiers fused
+    FreeSourceModsFused: int   // free abs/neg source modifiers folded
     UniformCount: int          // uniform registers used (u0..u255)
     MaxExecNest: int           // peak AGX execution-mask nesting depth
     SpillCount: int            // stack spill slots used via stack_load/stack_store
@@ -1159,26 +1167,264 @@ let compileKernel (gen: AgxGen) (rawKernel: Kernel) : Result<AgxCompiledShader, 
         emit VStop
 
         // ---------------------------------------------------------------------
-        // Phase 2: Strip VLabel -> flat instruction list + labelToInst
+        // Phase 1.5: AGX Virtual-IR Peephole Fusion (VFFma, Free Abs/Neg, .sat,
+        //            & FP16 Half-Register Packing Telemetry)
+        // ---------------------------------------------------------------------
+        let mutable halfPackOps = 0
+        let rec countHalfOps (instrs: Instr list) =
+            let mutable rem = instrs
+            while not (List.isEmpty rem) do
+                match List.head rem with
+                | Instr.Un(_, _, (UnOp.PackHalf2x16 | UnOp.UnpackHalf2x16), _) -> halfPackOps <- halfPackOps + 1
+                | Instr.If(_, t, e) -> countHalfOps t.Instrs; countHalfOps e.Instrs
+                | Instr.Loop b -> countHalfOps b.Instrs
+                | _ -> ()
+                rem <- List.tail rem
+        countHalfOps k.Body.Instrs
+
+        let vUseCounts = Array.zeroCreate<int> (max 1 nextVReg)
+        let mutable ui = 0
+        while ui < vLen do
+            let _, us = vInstDefUse vBuf.[ui]
+            let mutable j = 0
+            while j < us.Length do
+                let u = us.[j]
+                if u >= 0 && u < vUseCounts.Length then vUseCounts.[u] <- vUseCounts.[u] + 1
+                j <- j + 1
+            ui <- ui + 1
+
+        let isSameVOp (a: VOp) (b: VOp) : bool =
+            match a, b with
+            | VReg (id1, c1), VReg (id2, c2) -> id1 = id2 && c1 = c2
+            | _ -> false
+
+        let isSingleUseVReg (v: VOp) : bool =
+            match v with
+            | VReg (id, _) when id >= 0 && id < vUseCounts.Length -> vUseCounts.[id] = 1
+            | _ -> false
+
+        let flipSrcNeg (s: VSrc) : VSrc =
+            match s with
+            | VSOp (v, a, n) -> VSOp (v, a, not n)
+            | VSUniform (u, a, n) -> VSUniform (u, a, not n)
+            | VSImm8 i -> VSImm8 i
+
+        let combineMod (inner: VSrc) (outerAbs: bool) (outerNeg: bool) : VSrc =
+            match inner with
+            | VSOp (v, a0, n0) ->
+                let a = outerAbs || a0
+                let n = if outerAbs then outerNeg else (n0 <> outerNeg)
+                VSOp (v, a, n)
+            | VSUniform (u, a0, n0) ->
+                let a = outerAbs || a0
+                let n = if outerAbs then outerNeg else (n0 <> outerNeg)
+                VSUniform (u, a, n)
+            | VSImm8 i -> VSImm8 i
+
+        let mutable fmaFusedCount = 0
+        let mutable satClampsFused = 0
+        let mutable freeSourceModsFused = 0
+        let eliminated = Array.zeroCreate<byte> vLen
+
+        let fZeroVRegs = Array.zeroCreate<byte> (max 1 nextVReg)
+        let fOneVRegs = Array.zeroCreate<byte> (max 1 nextVReg)
+        let mutable ci = 0
+        while ci < vLen do
+            match vBuf.[ci] with
+            | VMovImm (VReg (id, 0), 0x00000000u) when id >= 0 && id < fZeroVRegs.Length -> fZeroVRegs.[id] <- 1uy
+            | VMovImm (VReg (id, 0), 0x3F800000u) when id >= 0 && id < fOneVRegs.Length -> fOneVRegs.[id] <- 1uy
+            | _ -> ()
+            ci <- ci + 1
+
+        let isSrcZero (s: VSrc) =
+            match s with
+            | VSOp (VReg (id, 0), false, false) when id >= 0 && id < fZeroVRegs.Length -> fZeroVRegs.[id] <> 0uy
+            | VSImm8 0 -> true
+            | _ -> false
+
+        let isSrcOne (s: VSrc) =
+            match s with
+            | VSOp (VReg (id, 0), false, false) when id >= 0 && id < fOneVRegs.Length -> fOneVRegs.[id] <> 0uy
+            | _ -> false
+
+        // Intra-basic-block fusion pass (works even when Schedule interleaves independent ops!):
+        // Tracks defining index of each scalar single-use VReg inside the current basic block.
+        let defIdxInBlock = Array.create (max 1 nextVReg) -1
+        let clearBlockDefs () =
+            let mutable k = 0
+            while k < defIdxInBlock.Length do defIdxInBlock.[k] <- -1; k <- k + 1
+
+        let isBlockBarrier (vi: VInst) =
+            match vi with
+            | VLabel _ | VJmpExecNone _ | VJmpExecAny _ | VExecFCmp _ | VExecICmp _
+            | VPopExec _ | VThreadgroupBarrier | VMemoryBarrier | VStop -> true
+            | _ -> false
+
+        let tryScalarVRegId (v: VOp) : int =
+            match v with
+            | VReg (id, 0) when id >= 0 && id < defIdxInBlock.Length -> id
+            | _ -> -1
+
+        let srcArgsNotRedefined (prodIdx: int) (useIdx: int) (s: VSrc) : bool =
+            match s with
+            | VSOp (VReg (id, _), _, _) ->
+                let mutable ok = true
+                let mutable k = prodIdx + 1
+                while ok && k < useIdx do
+                    if eliminated.[k] = 0uy then
+                        let ds, _ = vInstDefUse vBuf.[k]
+                        let mutable d = 0
+                        while ok && d < ds.Length do
+                            if ds.[d] = id then ok <- false
+                            d <- d + 1
+                    k <- k + 1
+                ok
+            | VSOp (PReg _, _, _) -> false
+            | _ -> true
+
+        let mutable pi = 0
+        while pi < vLen do
+            let cur = vBuf.[pi]
+            if isBlockBarrier cur then
+                clearBlockDefs ()
+            elif eliminated.[pi] = 0uy then
+                // Attempt to fold single-use producers into `cur`:
+                let mutable updated = cur
+                match updated with
+                | VFAdd (d, VSOp (u0, a0, n0), other, sat) ->
+                    let id0 = tryScalarVRegId u0
+                    if id0 >= 0 && defIdxInBlock.[id0] >= 0 && isSingleUseVReg u0 then
+                        let pIdx = defIdxInBlock.[id0]
+                        if eliminated.[pIdx] = 0uy then
+                            match vBuf.[pIdx] with
+                            | VFMul (t, a, b, false) when not a0 && isSameVOp t u0 && srcArgsNotRedefined pIdx pi a && srcArgsNotRedefined pIdx pi b ->
+                                let a' = if n0 then flipSrcNeg a else a
+                                updated <- VFFma (d, a', b, other, sat)
+                                eliminated.[pIdx] <- 1uy
+                                fmaFusedCount <- fmaFusedCount + 1
+                            | VFUnary (AgxFUnaryOp.FMov, t, inner, false) when isSameVOp t u0 && srcArgsNotRedefined pIdx pi inner ->
+                                updated <- VFAdd (d, combineMod inner a0 n0, other, sat)
+                                eliminated.[pIdx] <- 1uy
+                                freeSourceModsFused <- freeSourceModsFused + 1
+                            | _ -> ()
+                | _ -> ()
+                match updated with
+                | VFAdd (d, other, VSOp (u1, a1, n1), sat) ->
+                    let id1 = tryScalarVRegId u1
+                    if id1 >= 0 && defIdxInBlock.[id1] >= 0 && isSingleUseVReg u1 then
+                        let pIdx = defIdxInBlock.[id1]
+                        if eliminated.[pIdx] = 0uy then
+                            match vBuf.[pIdx] with
+                            | VFMul (t, a, b, false) when not a1 && isSameVOp t u1 && srcArgsNotRedefined pIdx pi a && srcArgsNotRedefined pIdx pi b ->
+                                let a' = if n1 then flipSrcNeg a else a
+                                updated <- VFFma (d, a', b, other, sat)
+                                eliminated.[pIdx] <- 1uy
+                                fmaFusedCount <- fmaFusedCount + 1
+                            | VFUnary (AgxFUnaryOp.FMov, t, inner, false) when isSameVOp t u1 && srcArgsNotRedefined pIdx pi inner ->
+                                updated <- VFAdd (d, other, combineMod inner a1 n1, sat)
+                                eliminated.[pIdx] <- 1uy
+                                freeSourceModsFused <- freeSourceModsFused + 1
+                            | _ -> ()
+                | VFMul (d, VSOp (u0, a0, n0), other, sat) ->
+                    let id0 = tryScalarVRegId u0
+                    if id0 >= 0 && defIdxInBlock.[id0] >= 0 && isSingleUseVReg u0 then
+                        let pIdx = defIdxInBlock.[id0]
+                        if eliminated.[pIdx] = 0uy then
+                            match vBuf.[pIdx] with
+                            | VFUnary (AgxFUnaryOp.FMov, t, inner, false) when isSameVOp t u0 && srcArgsNotRedefined pIdx pi inner ->
+                                updated <- VFMul (d, combineMod inner a0 n0, other, sat)
+                                eliminated.[pIdx] <- 1uy
+                                freeSourceModsFused <- freeSourceModsFused + 1
+                            | _ -> ()
+                | VFMin (d, s0, s1) ->
+                    let trySatMin (cand: VSrc) (oneS: VSrc) =
+                        if isSrcOne oneS then
+                            match cand with
+                            | VSOp (u0, false, false) ->
+                                let id0 = tryScalarVRegId u0
+                                if id0 >= 0 && defIdxInBlock.[id0] >= 0 && isSingleUseVReg u0 then
+                                    let pIdx = defIdxInBlock.[id0]
+                                    if eliminated.[pIdx] = 0uy then
+                                        match vBuf.[pIdx] with
+                                        | VFMax (t, x, z) when isSameVOp t u0 && isSrcZero z && srcArgsNotRedefined pIdx pi x ->
+                                            updated <- VFAdd (d, x, vsImm 0, true)
+                                            eliminated.[pIdx] <- 1uy
+                                            satClampsFused <- satClampsFused + 1
+                                            true
+                                        | VFMax (t, z, x) when isSameVOp t u0 && isSrcZero z && srcArgsNotRedefined pIdx pi x ->
+                                            updated <- VFAdd (d, x, vsImm 0, true)
+                                            eliminated.[pIdx] <- 1uy
+                                            satClampsFused <- satClampsFused + 1
+                                            true
+                                        | _ -> false
+                                    else false
+                                else false
+                            | _ -> false
+                        else false
+                    if not (trySatMin s0 s1) then trySatMin s1 s0 |> ignore
+                | VFMax (d, s0, s1) ->
+                    let trySatMax (cand: VSrc) (zeroS: VSrc) =
+                        if isSrcZero zeroS then
+                            match cand with
+                            | VSOp (u0, false, false) ->
+                                let id0 = tryScalarVRegId u0
+                                if id0 >= 0 && defIdxInBlock.[id0] >= 0 && isSingleUseVReg u0 then
+                                    let pIdx = defIdxInBlock.[id0]
+                                    if eliminated.[pIdx] = 0uy then
+                                        match vBuf.[pIdx] with
+                                        | VFMin (t, x, one) when isSameVOp t u0 && isSrcOne one && srcArgsNotRedefined pIdx pi x ->
+                                            updated <- VFAdd (d, x, vsImm 0, true)
+                                            eliminated.[pIdx] <- 1uy
+                                            satClampsFused <- satClampsFused + 1
+                                            true
+                                        | VFMin (t, one, x) when isSameVOp t u0 && isSrcOne one && srcArgsNotRedefined pIdx pi x ->
+                                            updated <- VFAdd (d, x, vsImm 0, true)
+                                            eliminated.[pIdx] <- 1uy
+                                            satClampsFused <- satClampsFused + 1
+                                            true
+                                        | _ -> false
+                                    else false
+                                else false
+                            | _ -> false
+                        else false
+                    if not (trySatMax s0 s1) then trySatMax s1 s0 |> ignore
+                | _ -> ()
+
+                vBuf.[pi] <- updated
+                // Record scalar VReg definitions in current block
+                match updated with
+                | VFMul (d, _, _, _) | VFUnary (AgxFUnaryOp.FMov, d, _, _) | VFMax (d, _, _) | VFMin (d, _, _) ->
+                    let did = tryScalarVRegId d
+                    if did >= 0 then defIdxInBlock.[did] <- pi
+                | _ ->
+                    let ds, _ = vInstDefUse updated
+                    for d in ds do
+                        if d >= 0 && d < defIdxInBlock.Length then defIdxInBlock.[d] <- -1
+            pi <- pi + 1
+
+        // ---------------------------------------------------------------------
+        // Phase 2: Strip VLabel & fused instructions -> flatV + labelToInst
         // ---------------------------------------------------------------------
         let labelToInst = Array.create (nextLabel + 1) 0
         let mutable instCount = 0
         let mutable idx = 0
         while idx < vLen do
-            match vBuf.[idx] with
-            | VLabel lid -> labelToInst.[lid] <- instCount
-            | _ -> instCount <- instCount + 1
+            if eliminated.[idx] = 0uy then
+                match vBuf.[idx] with
+                | VLabel lid -> labelToInst.[lid] <- instCount
+                | _ -> instCount <- instCount + 1
             idx <- idx + 1
 
         let flatV = Array.zeroCreate<VInst> instCount
         let mutable fi = 0
         idx <- 0
         while idx < vLen do
-            match vBuf.[idx] with
-            | VLabel _ -> ()
-            | vi ->
-                flatV.[fi] <- vi
-                fi <- fi + 1
+            if eliminated.[idx] = 0uy then
+                match vBuf.[idx] with
+                | VLabel _ -> ()
+                | vi ->
+                    flatV.[fi] <- vi
+                    fi <- fi + 1
             idx <- idx + 1
 
         // ---------------------------------------------------------------------
@@ -1301,9 +1547,24 @@ let compileKernel (gen: AgxGen) (rawKernel: Kernel) : Result<AgxCompiledShader, 
             rr <- rr + 1
         let precolored = DenseMap.createForVRegs nextVReg
 
-        let allocRes =
+        // Occupancy-aware AGX GPR allocation: try tightest occupancy tier bucket
+        // (<=48 -> 16t/SIMD, <=64 -> 12t/SIMD, <=96 -> 8t/SIMD, <=120 -> 6t/SIMD)
+        // that fits with 0 spills, falling back to full RegBudget (120) with stack spills.
+        let tierBudgets = [| 48; 64; 96; RegBudget |]
+        let mutable allocRes =
             RegAlloc.linearScanContigEx
                 nextVReg liveRanges spanWidths spanAligns RegBudget reserved precolored true
+        let mutable ti = 0
+        let mutable foundZeroSpillTier = false
+        while not foundZeroSpillTier && ti < tierBudgets.Length do
+            let budget = tierBudgets.[ti]
+            let tierRes =
+                RegAlloc.linearScanContigEx
+                    nextVReg liveRanges spanWidths spanAligns budget reserved precolored true
+            if tierRes.SpillCount = 0 then
+                allocRes <- tierRes
+                foundZeroSpillTier <- true
+            ti <- ti + 1
 
         if not (RegAlloc.verifyNoInterference true nextVReg liveRanges allocRes.Allocations spanWidths) then
             Error "Internal error: AGX register allocation interference detected"
@@ -1612,6 +1873,10 @@ let compileKernel (gen: AgxGen) (rawKernel: Kernel) : Result<AgxCompiledShader, 
             let codeBytes = encodeProgram insts
             let peak32 = if allocRes.PeakRegs < 1 then 1 else allocRes.PeakRegs
             let regCount32 = if peak32 > 128 then 128 else peak32
+            let halfPairsPacked = halfPackOps
+            let effGprs = agxEffectiveGprs regCount32 halfPairsPacked
+            let occBucket = agxGprBucket effGprs
+            let occThreads = agxOccupancyThreads regCount32 halfPairsPacked
             let preshader : AgxPreshaderDesc =
                 { UniformBaseCount = uniformTotal
                   ResourcesStartUniform = AgxUniformAbi.FirstRes
@@ -1625,7 +1890,13 @@ let compileKernel (gen: AgxGen) (rawKernel: Kernel) : Result<AgxCompiledShader, 
                  Resources = resources
                  Preshader = preshader
                  RegCount32 = regCount32
-                 HalfRegCount = regCount32 * 2
+                 HalfRegCount = effGprs * 2
+                 OccupancyBucketGprs = occBucket
+                 OccupancyThreads = occThreads
+                 HalfRegPairsPacked = halfPairsPacked
+                 FmaFusedCount = fmaFusedCount
+                 SatClampsFused = satClampsFused
+                 FreeSourceModsFused = freeSourceModsFused
                  UniformCount = uniformTotal
                  MaxExecNest = maxExecNest
                  SpillCount = allocRes.SpillCount
@@ -1666,3 +1937,11 @@ let buildUniforms
         u.[AgxUniformAbi.FirstRes + i * 2 + 1] <- uint32 (va >>> 32)
         i <- i + 1
     u
+
+/// Content-addressed cached compilation of an Apple Silicon AGX kernel (returns machine code bytes).
+let compileCached (cache: ShaderCache) (gen: AgxGen) (optProfile: string) (k: Kernel) : Result<byte[], string> =
+    let targetStr = match gen with G13G -> "agx-g13g" | G14G -> "agx-g14g"
+    cache.GetOrCompileKernel(k, targetStr, optProfile, k.Name, fun () ->
+        match compileKernel gen k with
+        | Ok s -> Ok s.CodeBytes
+        | Error e -> Error e)

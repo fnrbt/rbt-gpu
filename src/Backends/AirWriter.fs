@@ -2029,3 +2029,13 @@ let emitMetallib (kernels: Kernel list) : Result<byte[], string> =
 /// Emit a complete Apple `MTLB` `.metallib` container for a single `Gpu.Ir.Kernel`.
 let emitSingleMetallib (kernel: Kernel) : Result<byte[], string> =
     emitMetallibWithOptions true [ kernel ]
+
+/// Content-addressed cached emission of an Apple `MTLB` `.metallib` container.
+let emitSingleMetallibCached (cache: Gpu.ShaderCache.ShaderCache) (optProfile: string) (kernel: Kernel) : Result<byte[], string> =
+    cache.GetOrCompileKernel(kernel, "air-mtlb", optProfile, kernel.Name, fun () ->
+        emitSingleMetallib kernel)
+
+/// Content-addressed cached emission of raw Apple AIR LLVM bitcode (`BC\xC0\xDE`).
+let emitBitcodeCached (cache: Gpu.ShaderCache.ShaderCache) (optProfile: string) (kernel: Kernel) : Result<byte[], string> =
+    cache.GetOrCompileKernel(kernel, "air-bc", optProfile, kernel.Name, fun () ->
+        emitBitcode kernel)

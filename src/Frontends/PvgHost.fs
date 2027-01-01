@@ -1138,9 +1138,10 @@ let private parseBindingsAt (payload: byte[]) (offset: int) (count: int) : PvgRe
               SurfaceId = readU32LE payload (o + 4)
               AccessKind = readU32LE payload (o + 8) })
 
-type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFence: uint64 -> unit) =
+type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFence: uint64 -> unit, ?shaderCache: Gpu.ShaderCache.ShaderCache) =
     let defLocal = defaultArg defaultLocalSize (64, 1, 1)
     let fenceHook = defaultArg onFence (fun _ -> ())
+    let cache = defaultArg shaderCache (Gpu.ShaderCache.ShaderCache(256, Option.None))
 
     let liveDevice : IGpuDevice option =
         match target with
@@ -1284,11 +1285,20 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
 
             let spvRes =
                 if emitSpirV then
-                    match Gpu.SpirV.emit optK with
-                    | Error e -> Error ("SpirV: " + e)
-                    | Ok words when words.Length < 5 || words.[0] <> 0x07230203u ->
-                        Error "SpirV: invalid magic"
-                    | Ok words ->
+                    let spvBytesRes =
+                        cache.GetOrCompileKernel(optK, "pvg-spirv", "batch2-contract", optK.Name, fun () ->
+                            match Gpu.SpirV.emit optK with
+                            | Error e -> Error ("SpirV: " + e)
+                            | Ok words when words.Length < 5 || words.[0] <> 0x07230203u ->
+                                Error "SpirV: invalid magic"
+                            | Ok words ->
+                                let bs = Array.zeroCreate<byte> (words.Length * 4)
+                                for wi = 0 to words.Length - 1 do writeU32LE bs (wi * 4) words.[wi]
+                                Ok bs)
+                    match spvBytesRes with
+                    | Error e -> Error e
+                    | Ok bs ->
+                        let words = Array.init (bs.Length / 4) (fun wi -> readU32LE bs (wi * 4))
                         stats.SpirVModulesEmitted <- stats.SpirVModulesEmitted + 1
                         match liveDevice with
                         | Some dev ->
@@ -2110,6 +2120,7 @@ type PvgHost(target: PvgTargetBackend, ?defaultLocalSize: int * int * int, ?onFe
         out.ToArray()
 
     member _.Stats : PvgHostStats = stats
+    member _.ShaderCache : Gpu.ShaderCache.ShaderCache = cache
     member _.LastError : string option = lastError
 
     interface IDisposable with

@@ -989,11 +989,33 @@ let verifySpirvAndAllFrontends () : int64 =
             let d2 = match Gpu.DxilReader.decode [| 0x44uy; 0x58uy; 0x42uy; 0x43uy |] with | Error _ -> 1 | Ok _ -> 0
             let d3 = match Gpu.AirReader.decode [| 0x4Duy; 0x54uy; 0x4Cuy; 0x42uy |] with | Error _ -> 1 | Ok _ -> 0
             d1 + d2 + d3
-        // Exercise Phase 3 SimtOpt (Divergence + Scalarize + ExecMask + Core.Opt) & Phase 2 Venus protocol freestanding!
+        // Exercise Batch 2 SimtOpt (SCCP+InstCombine/FMA+Divergence+Scalarize+GVN+LICM+MemOpt+GpuPeephole+DCE+Schedule),
+        // Occupancy-Aware RegAlloc (AmdGcn3, IntelGen12, AgxIsa), Persistent ShaderCache, & Venus/PVG freestanding!
         let simtAndVenusChecked =
             let simtScore =
                 match Gpu.SimtOpt.optimizeIr ck with
-                | Ok r -> r.Scalarize.SgprsAllocated + r.AfterInstrCount
+                | Ok r ->
+                    let amdOcc =
+                        match Gpu.AmdBackend.analyzeAndAllocateWithOccupancy Gpu.AmdGcn3.Target.Gcn3 ck with
+                        | Ok a -> a.AfterOccupancyWaves
+                        | Error _ -> 0
+                    let intelOcc =
+                        match Gpu.IntelBackend.compileWithOccupancyReport 16 true ck with
+                        | Ok (g, _, _) -> g.OccupancyThreadsPerEu
+                        | Error _ -> 0
+                    let agxOcc =
+                        match Gpu.Agx.AgxCompiler.compileKernel Gpu.Agx.AgxIsa.AgxGen.G13G r.Kernel with
+                        | Ok s -> s.OccupancyThreads
+                        | Error _ -> 0
+                    let store = Gpu.ShaderCache.memoryBlobStore ()
+                    let cache = Gpu.ShaderCache.ShaderCache(16, Some store)
+                    let c1 = Gpu.AirWriter.emitSingleMetallibCached cache "batch2-contract" ck
+                    let c2 = Gpu.AirWriter.emitSingleMetallibCached cache "batch2-contract" ck
+                    let cacheOk =
+                        match c1, c2 with
+                        | Ok b1, Ok b2 when b1.Length = b2.Length && cache.Stats.Hits = 1L && cache.Stats.Misses = 1L -> 1
+                        | _ -> 0
+                    r.Scalarize.SgprsAllocated + r.AfterInstrCount + amdOcc + intelOcc + agxOcc + cacheOk
                 | Error _ -> -1
             let vnRing = Gpu.VenusProtocol.VenusShmRing(4096)
             let vnEnc = Gpu.VenusProtocol.VenusEncoder(vnRing)

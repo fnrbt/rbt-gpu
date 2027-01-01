@@ -1,6 +1,10 @@
 module Gpu.AmdBackend
 
+open Rbt.Compiler.Core
 open Gpu.AmdGcn3
+open Gpu.Occupancy
+open Gpu.ShaderCache
+open Gpu.SimtOpt
 
 [<RequireQualifiedAccess>]
 type PointwiseOp = Add | MulLo | AddF32 | MulF32
@@ -18,6 +22,7 @@ type DispatchMetadata = {
     WorkgroupXSgpr: int option
     VgprCount: int
     SgprCount: int
+    OccupancyWaves: int
     PgmRsrc1: uint32
     PgmRsrc2: uint32
 }
@@ -35,7 +40,8 @@ let private metadata target globalX =
     let rsrc2 = (10u <<< 1) ||| (if globalX then 1u <<< 7 else 0u)
     { Target = target; LocalSize = (64, 1, 1); WaveSize = 64
       KernargBytes = 24; KernargSgpr = 8; WorkgroupXSgpr = if globalX then Some 10 else None
-      VgprCount = vgprs; SgprCount = sgprs; PgmRsrc1 = rsrc1; PgmRsrc2 = rsrc2 }
+      VgprCount = vgprs; SgprCount = sgprs; OccupancyWaves = Occupancy.waveOccupancy vgprs sgprs
+      PgmRsrc1 = rsrc1; PgmRsrc2 = rsrc2 }
 
 /// Three 64-bit pointers in binding order. GFX8 needs explicit carry chains
 /// to form flat addresses. GFX9 GLOBAL adds the VGPR offset to an SGPR pair.
@@ -88,14 +94,15 @@ let private recognize (k: Kernel) =
     | Ok () ->
         match k.Body.Instrs with
         | [ Instr.LoadBuiltin(tid, Scalar I32, ((Builtin.WorkitemIdX | Builtin.GlobalInvocationIdX) as builtin))
-            Instr.Const(four, Scalar I32, CI32 4)
-            Instr.Bin(off, Scalar I32, BinOp.Mul, i, scale)
+            Instr.Const(scaleConst, Scalar I32, cVal)
+            Instr.Bin(off, Scalar I32, scaleOp, i, scale)
             Instr.LoadBuffer(a, Scalar ty, 0, aOff)
             Instr.LoadBuffer(b, Scalar bTy, 1, bOff)
             Instr.Bin(result, Scalar resultTy, op, lhs, rhs)
             Instr.StoreBuffer(2, outOff, value)
             Instr.Return ] when
-                ((i = tid && scale = four) || (i = four && scale = tid)) &&
+                ((scaleOp = BinOp.Mul && cVal = CI32 4 && ((i = tid && scale = scaleConst) || (i = scaleConst && scale = tid)))
+                 || (scaleOp = BinOp.Shl && cVal = CI32 2 && i = tid && scale = scaleConst)) &&
                 aOff = off && bOff = off && outOff = off && lhs = a && rhs = b && value = result &&
                 ty = bTy && ty = resultTy && (k.Buffers |> List.forall (fun buf -> buf.ElementTy = Scalar ty)) &&
                 (k.Buffers |> List.map (fun buf -> buf.Binding) |> List.sort) = [0; 1; 2] ->
@@ -135,3 +142,146 @@ let validateDispatch (info: DispatchMetadata) (gx, gy, gz) (buffers: (int * uint
             Error "Expected aligned, full-sized GCN buffers in binding order 0, 1, 2"
         elif overlaps buffers.[0] || overlaps buffers.[1] then Error "GCN output partially overlaps an input"
         else Ok ()
+
+// =============================================================================
+// Batch 2 — Occupancy-Aware GCN3 Register Allocation (SGPR Scalarization + VGPR)
+// =============================================================================
+
+type AmdOccupancyAllocResult = {
+    Target: Target
+    SimtResult: SimtOptResult
+    BeforeVgprs: int
+    AfterVgprs: int
+    BeforeSgprs: int
+    AfterSgprs: int
+    BeforeOccupancyWaves: int
+    AfterOccupancyWaves: int
+    VgprSpills: int
+    SgprSpills: int
+    PgmRsrc1: uint32
+    Occupancy: OccupancyReport
+}
+
+/// Allocate VGPRs & SGPRs for an arbitrary `Gpu.Ir.Kernel` using `Rbt.Compiler.Core`
+/// `Liveness.computeLinearRanges` + `RegAlloc.linearScanContigEx` + `verifyNoInterference`,
+/// comparing baseline (unoptimized all-VGPR) vs Batch 2 (`SimtOpt` for `AmdGcn3` with
+/// SGPR scalarization and pressure-aware scheduling).
+let analyzeAndAllocateWithOccupancy (target: Target) (k: Kernel) : Result<AmdOccupancyAllocResult, string> =
+    let allocClass (irCfg: IrCfg) (filterPred: int -> bool) (physCount: int) (reservedCount: int) : int * int * bool =
+        let nv = irCfg.VRegCount
+        let flat = irCfg.FlatInstrs
+        let defUses = Array.zeroCreate<InstrDefUse> flat.Length
+        for i = 0 to flat.Length - 1 do
+            let du = flat.[i].DefUse
+            let ds =
+                du.Defs |> Array.filter (fun v -> let vi = VRegId.index v in vi >= 0 && vi < nv && filterPred vi)
+            let us =
+                du.Uses |> Array.filter (fun v -> let vi = VRegId.index v in vi >= 0 && vi < nv && filterPred vi)
+            defUses.[i] <- { Id = InstrId.ofIndex i; Defs = ds; Uses = us }
+        let regClasses = DenseMap.createForVRegs nv
+        let spanWidths = DenseMap.createForVRegs nv
+        let spanAligns = DenseMap.createForVRegs nv
+        for v = 0 to nv - 1 do
+            let vr = VRegId.ofIndex v
+            DenseMap.set regClasses vr 0
+            let w =
+                match irCfg.ValueTypes.[v] with
+                | Scalar _ -> 1
+                | Vec (_, n) -> n
+                | Ptr _ -> 2
+            DenseMap.set spanWidths vr w
+            DenseMap.set spanAligns vr (if w >= 2 then 2 else 1)
+        // Map natural loops to instruction index spans so loop-carried values stay live
+        let loopSpans = Array.zeroCreate<InstrId * InstrId> irCfg.Loops.Length
+        for li = 0 to irCfg.Loops.Length - 1 do
+            let lp = irCfg.Loops.[li]
+            let mutable lo = flat.Length - 1
+            let mutable hi = 0
+            for i = 0 to flat.Length - 1 do
+                if DenseBitset.contains lp.Body (BlockId.ofIndex flat.[i].BlockIdx) then
+                    if i < lo then lo <- i
+                    if i > hi then hi <- i
+            if lo <= hi then loopSpans.[li] <- (InstrId.ofIndex lo, InstrId.ofIndex hi)
+            else loopSpans.[li] <- (InstrId.ofIndex 0, InstrId.ofIndex 0)
+        let ranges = Liveness.computeLinearRanges nv regClasses defUses loopSpans
+        let reserved = DenseBitset.createForPhysRegs physCount
+        for r = 0 to min (physCount - 1) (reservedCount - 1) do
+            DenseBitset.add reserved (PhysReg.ofIndex r)
+        let precolored = DenseMap.createForVRegs nv
+        let res = RegAlloc.linearScanContigEx nv ranges spanWidths spanAligns physCount reserved precolored true
+        let ok = RegAlloc.verifyNoInterference true nv ranges res.Allocations spanWidths
+        let peak = max (reservedCount + 1) res.PeakRegs
+        peak, res.SpillCount, ok
+
+    // 1. Baseline: raw IR, all SSA values in VGPRs (no SGPR scalarization, no SimtOpt)
+    let rawCfg = buildIrCfg k
+    let baseVgprs, baseSpills, baseOk = allocClass rawCfg (fun _ -> true) 256 1
+    let baseSgprs = if target = Target.Gcn3 then 16 else 12
+    if not baseOk then Error "AMD baseline VGPR RegAlloc interference detected"
+    else
+        // 2. Batch 2: SimtOpt(AmdGcn3) + SGPR scalarization + pressure-aware Schedule + RegAlloc
+        match SimtOpt.optimizeIrFor OccupancyTarget.AmdGcn3 k with
+        | Error e -> Error ("AMD SimtOpt failed: " + e)
+        | Ok simt ->
+            let optCfg = simt.Divergence.IrCfg
+            let isSgpr (v: int) =
+                v >= 0 && v < simt.Scalarize.RegClasses.Length
+                && simt.Scalarize.RegClasses.[v] = RegClass.UniformSgpr
+            let isVgpr (v: int) = not (isSgpr v)
+            let optVgprs, vSpills, vOk = allocClass optCfg isVgpr 256 1
+            let optSgprs, sSpills, sOk = allocClass optCfg isSgpr 96 10
+            if not vOk then Error "AMD optimized VGPR RegAlloc interference detected"
+            elif not sOk then Error "AMD optimized SGPR RegAlloc interference detected"
+            else
+                let finalSgprs = max 12 optSgprs
+                let finalVgprs = max 4 optVgprs
+                let beforeWaves = Occupancy.waveOccupancy baseVgprs baseSgprs
+                let afterWaves = Occupancy.waveOccupancy finalVgprs finalSgprs
+                let rsrc1 =
+                    0x00AF0000u
+                    ||| uint32 ((finalVgprs - 1) / 4)
+                    ||| (uint32 ((finalSgprs - 1) / 8) <<< 6)
+                let occ : OccupancyReport = {
+                    Target = OccupancyTarget.AmdGcn3
+                    BeforeRegs = baseVgprs
+                    AfterRegs = finalVgprs
+                    BeforeScalarRegs = baseSgprs
+                    AfterScalarRegs = finalSgprs
+                    BeforeOccupancy = beforeWaves
+                    AfterOccupancy = afterWaves
+                    OccupancyUnit = "waves/SIMD"
+                    RegBucketLabel = Occupancy.bucketLabel finalVgprs finalSgprs
+                    SpillsBefore = baseSpills
+                    SpillsAfter = vSpills
+                    HalfRegPairsPacked = simt.Peephole.Fp16PairsPacked
+                }
+                Ok {
+                    Target = target
+                    SimtResult = simt
+                    BeforeVgprs = baseVgprs
+                    AfterVgprs = finalVgprs
+                    BeforeSgprs = baseSgprs
+                    AfterSgprs = finalSgprs
+                    BeforeOccupancyWaves = beforeWaves
+                    AfterOccupancyWaves = afterWaves
+                    VgprSpills = vSpills
+                    SgprSpills = sSpills
+                    PgmRsrc1 = rsrc1
+                    Occupancy = occ
+                }
+
+/// Content-addressed cached compilation of an AMD GCN kernel (`words` serialized LE).
+let compileCached (cache: ShaderCache) (target: Target) (optProfile: string) (k: Kernel) : Result<byte[], string> =
+    let targetStr =
+        match target with
+        | Target.Gcn3 -> "amd-gcn3"
+        | Target.Gcn4 -> "amd-gcn4"
+        | Target.Gcn5 -> "amd-gcn5"
+    cache.GetOrCompileKernel(k, targetStr, optProfile, k.Name, fun () ->
+        match compile target k with
+        | Error e -> Error e
+        | Ok ck ->
+            let out = Array.zeroCreate<byte> (ck.Words.Length * 4)
+            for i = 0 to ck.Words.Length - 1 do
+                Gpu.RbtCompat.writeU32LE out (i * 4) ck.Words.[i]
+            Ok out)

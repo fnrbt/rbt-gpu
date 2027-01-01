@@ -32,11 +32,14 @@ module Gpu.IntelBackend
 
 open System
 open System.Collections.Generic
+open Rbt.Compiler.Core
 open Gpu.Ir
 open Gpu.Intel
 open Gpu.Intel.Gen12Types
 open Gpu.Intel.Gen12Decode
-open Rbt.Compiler.Core
+open Gpu.Occupancy
+open Gpu.ShaderCache
+open Gpu.SimtOpt
 
 type Gen12Kernel = {
     /// Graphics IP version x100, as stored in GKP. Gen9.5 uses the Gen9 ISA.
@@ -58,6 +61,14 @@ type Gen12Kernel = {
     /// Spill/fill messages emitted.
     Spills: int
     Fills: int
+    /// Peak physical GRFs allocated (including r0/r1 header/CURBE).
+    PeakGrf: int
+    /// Active GRF mode (`Grf128` -> 8 threads/EU, `Grf256` -> 4 threads/EU).
+    GrfMode: IntelGrfMode
+    /// Achieved hardware threads per EU for the active GRF mode.
+    OccupancyThreadsPerEu: int
+    /// Number of F32 Mul+Add pairs fused into native Intel `mad` instructions.
+    FmaFusedCount: int
 }
 
 type Options = {
@@ -501,11 +512,49 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
             binary OP_ADD result (src result) (neg (src sign))
         l.Inst Ops.MOV G 0 dst [vsrc result 0 dst.Type] |> ignore
 
+    // Pre-scan single-use F32 Mul(a, b) defs so Add(mul, c) / Add(c, mul) fuses into native Intel `mad`!
+    let fmaUseCount = Dictionary<ValueId, int>()
+    let fmaMulDef = Dictionary<ValueId, ValueId * ValueId * int>()
+    let countUse (v: ValueId) =
+        let cur = match fmaUseCount.TryGetValue v with true, n -> n | _ -> 0
+        fmaUseCount.[v] <- cur + 1
+    let rec scanFma (b: Block) =
+        for i in b.Instrs do
+            match i with
+            | Instr.Bin(v, t, BinOp.Mul, a, bv) when scalarOf t = F32 ->
+                fmaMulDef.[v] <- (a, bv, widthOf t)
+                countUse a; countUse bv
+            | Instr.If(c, t, e) -> countUse c; scanFma t; scanFma e
+            | Instr.Loop body -> scanFma body
+            | _ ->
+                let us = Gpu.SimtOpt.instrUses i
+                for u in us do countUse u
+    scanFma k.Body
+    let fusedMulIds = HashSet<ValueId>()
+    let rec markFusedMuls (b: Block) =
+        for i in b.Instrs do
+            match i with
+            | Instr.Bin(_, t, BinOp.Add, a, bv) when scalarOf t = F32 ->
+                let w = widthOf t
+                match fmaMulDef.TryGetValue a with
+                | true, (_, _, mw) when mw = w && fmaUseCount.[a] = 1 -> fusedMulIds.Add a |> ignore
+                | _ ->
+                    match fmaMulDef.TryGetValue bv with
+                    | true, (_, _, mw) when mw = w && fmaUseCount.[bv] = 1 -> fusedMulIds.Add bv |> ignore
+                    | _ -> ()
+            | Instr.If(_, t, e) -> markFusedMuls t; markFusedMuls e
+            | Instr.Loop body -> markFusedMuls body
+            | _ -> ()
+    markFusedMuls k.Body
+
     let mutable loopDepth = 0
     let rec block (b: Block) =
         for ins in b.Instrs do instr ins
     and instr (ins: Instr) =
         match ins with
+        | Instr.Bin (v, _, BinOp.Mul, _, _) when fusedMulIds.Contains v ->
+            // Deferred into consumer BinOp.Add -> native Intel `mad` instruction!
+            ()
         | Instr.AllocLocal (v, t) ->
             let slot = define v (scalarOf t) (widthOf t)
             for c = 0 to slot.Comps.Length - 1 do
@@ -529,6 +578,17 @@ let private lower (k: Kernel) (simd: int) (gfx: int) : Lowering * HashSet<int> *
             | CVec parts when parts.Length = x.Comps.Length -> List.iteri put parts
             | _ when x.Comps.Length = 1 -> put 0 c
             | _ -> fail "constant width mismatch"
+        | Instr.Bin (v, t, BinOp.Add, a, b)
+            when scalarOf t = F32 && (fusedMulIds.Contains a || fusedMulIds.Contains b) ->
+            let mulId, addId = if fusedMulIds.Contains a then a, b else b, a
+            let (ma, mb, n) = fmaMulDef.[mulId]
+            let xma = valOf ma
+            let xmb = valOf mb
+            let xc = valOf addId
+            let r = define v F32 n
+            for c in 0 .. n - 1 do
+                // Intel EU `mad dst, src0, src1, src2` computes `src0 + src1 * src2`
+                l.Alu OP_MAD (cd r c Ty.F) [ cs xc c Ty.F; cs xma c Ty.F; cs xmb c Ty.F ] |> ignore
         | Instr.Bin (v, t, op, a, b) ->
             let isCmp = (match op with BinOp.Eq | BinOp.Ne | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge -> true | _ -> false)
             let xa = valOf a
@@ -841,7 +901,7 @@ let private vrefs (i: Inst) : int list * int list =
     if i.Dst.File = File.Grf && isV i.Dst.Nr then w.Add (vId i.Dst.Nr)
     (List.ofSeq r, List.ofSeq w)
 
-type private RaResult = { Code: Inst[]; ScratchBytes: int; Spills: int; Fills: int }
+type private RaResult = { Code: Inst[]; ScratchBytes: int; Spills: int; Fills: int; PeakGrf: int; GrfMode: IntelGrfMode }
 
 let private allocate (l: Lowering) (maxGrf: int) : RaResult =
     let insts = l.Code.ToArray()
@@ -876,11 +936,13 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
         DenseMap.set spanWidths vr size.[v]
         DenseMap.set spanAligns vr 1
     let ranges = Liveness.computeLinearRanges nv regClasses defsUses loops
-    // registers: r0 header, r1 per-thread data, r127 EOT. With spilling, the
-    // top of the file holds the scratch header and fill/spill temporaries.
-    let top = if maxGrf > 0 then min maxGrf 126 else 126
+    // registers: r0 header, r1 per-thread data, r127 (128-GRF) or r255 (256-GRF) EOT.
+    // With spilling, the top of the file holds the scratch header and fill/spill temporaries.
+    let top = if maxGrf > 0 then min maxGrf 254 else 126
+    let grfMode = if top > 126 then IntelGrfMode.Grf256 else IntelGrfMode.Grf128
+    let physFileSize = if grfMode = IntelGrfMode.Grf256 then 256 else 128
     let tempCount = 24
-    let reserved = DenseBitset.createForPhysRegs 128
+    let reserved = DenseBitset.createForPhysRegs physFileSize
     DenseBitset.add reserved (PhysReg.ofIndex 0)
     DenseBitset.add reserved (PhysReg.ofIndex 1)
     let noPins = DenseMap.createForVRegs nv
@@ -906,7 +968,8 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
     if first.SpillCount = 0 then
         let (assign, _) = unpack first
         for i in insts do rewrite assign (Dictionary()) i
-        { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0 }
+        let peakGrf = max 2 first.PeakRegs
+        { Code = insts; ScratchBytes = 0; Spills = 0; Fills = 0; PeakGrf = peakGrf; GrfMode = grfMode }
     else
         if not l.CanSpill then raise RegisterPressure
         // Compute tight spill-temporary budget needed by the worst instruction
@@ -987,7 +1050,7 @@ let private allocate (l: Lowering) (maxGrf: int) : RaResult =
               mk OP_AND 1 (hdrOp 12) (physScalar 0 12 Ty.UD) (Some (immUD 0xFu))
               mk OP_AND 1 (hdrOp 20) (physScalar 0 20 Ty.UD) (Some (immUD 0xFFFFFC00u)) ]
         let code = rebuild insts (fun p -> (if p = 0 then header else []) @ before.[p]) (fun p -> after.[p])
-        { Code = code; ScratchBytes = scratch; Spills = spills; Fills = fills }
+        { Code = code; ScratchBytes = scratch; Spills = spills; Fills = fills; PeakGrf = top + 1; GrfMode = grfMode }
 
 // --- driver --------------------------------------------------------------------
 
@@ -1004,6 +1067,10 @@ let private compileFor gfx (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
             Gen12Encode.fillJumps insts
             Gen12Encode.encodeProgramArray insts
     let (lx, ly, lz) = match k.Stage with Compute s -> s | _ -> (1, 1, 1)
+    let mutable madCount = 0
+    for ins in ra.Code do
+        if ins.Op = OP_MAD then madCount <- madCount + 1
+    let occMode, occThreads = Gpu.Occupancy.intelGen12ModeAndThreads ra.PeakGrf ra.Spills (ra.GrfMode = IntelGrfMode.Grf256)
     { GfxVersion = gfx
       Code = code
       Simd = simd
@@ -1015,7 +1082,11 @@ let private compileFor gfx (k: Kernel) (simd: int) (maxGrf: int) : Gen12Kernel =
       ScratchBytes = ra.ScratchBytes
       UsesBarrier = usesBarrier
       Spills = ra.Spills
-      Fills = ra.Fills }
+      Fills = ra.Fills
+      PeakGrf = ra.PeakGrf
+      GrfMode = occMode
+      OccupancyThreadsPerEu = occThreads
+      FmaFusedCount = madCount }
 
 /// Large fragment programs keep interpolants and attachment values live
 /// across the inner loop. Halve the GRF footprint before giving up. HPG
@@ -1059,6 +1130,77 @@ let compileKernelWith (opts: Options) (k: Kernel) : Result<Gen12Kernel, string> 
 
 /// Compile an IR compute kernel to Gen12 (SIMD16).
 let compileKernel (k: Kernel) : Result<Gen12Kernel, string> = compileKernelWith defaultOptions k
+
+/// Occupancy-aware Intel Gen12 / Xe-LPG compiler:
+///   1. Optionally runs Batch 2 `SimtOpt.optimizeIrFor OccupancyTarget.IntelGen12`
+///      (whose `Schedule.PressureLimit = 96` guides latency hiding to fit in 128-GRF!).
+///   2. Allocates in **128-GRF mode** (8 threads/EU) first.
+///   3. If 128-GRF spills and `allowLargeGrf256 = true`, retries in **256-GRF mode**
+///      (4 threads/EU) to eliminate scratch traffic when necessary.
+let compileKernelWithOccupancy (simd: int) (allowLargeGrf256: bool) (runSimtOpt: bool) (k: Kernel) : Result<Gen12Kernel, string> =
+    let kRes =
+        if runSimtOpt then
+            match SimtOpt.optimizeIrFor OccupancyTarget.IntelGen12 k with
+            | Ok r -> Ok r.Kernel
+            | Error e -> Error e
+        else Ok k
+    match kRes with
+    | Error e -> Error e
+    | Ok optK ->
+        match compileKernelWith { Simd = simd; MaxGrf = 126 } optK with
+        | Error e -> Error e
+        | Ok g128 ->
+            if g128.Spills > 0 && allowLargeGrf256 then
+                match compileKernelWith { Simd = simd; MaxGrf = 254 } optK with
+                | Ok g256 when g256.Spills < g128.Spills -> Ok g256
+                | _ -> Ok g128
+            else Ok g128
+
+/// Compare baseline (unoptimized) vs Batch 2 (`SimtOpt(IntelGen12)` + occupancy-aware
+/// 128-GRF/256-GRF `RegAlloc`), returning exact before-vs-after GRF count, spills,
+/// GRF mode, and achieved threads/EU!
+let compileWithOccupancyReport
+    (simd: int)
+    (allowLargeGrf256: bool)
+    (k: Kernel) : Result<Gen12Kernel * OccupancyReport * SimtOptResult, string> =
+    match compileKernelWithOccupancy simd allowLargeGrf256 false k with
+    | Error e -> Error ("Intel baseline compile: " + e)
+    | Ok baseG ->
+        match SimtOpt.optimizeIrFor OccupancyTarget.IntelGen12 k with
+        | Error e -> Error ("Intel SimtOpt: " + e)
+        | Ok simt ->
+            match compileKernelWith { Simd = simd; MaxGrf = 126 } simt.Kernel with
+            | Error e -> Error ("Intel 128-GRF compile: " + e)
+            | Ok g128 ->
+                let finalG =
+                    if g128.Spills > 0 && allowLargeGrf256 then
+                        match compileKernelWith { Simd = simd; MaxGrf = 254 } simt.Kernel with
+                        | Ok g256 when g256.Spills < g128.Spills -> g256
+                        | _ -> g128
+                    else g128
+                let report : OccupancyReport = {
+                    Target = OccupancyTarget.IntelGen12
+                    BeforeRegs = baseG.PeakGrf
+                    AfterRegs = finalG.PeakGrf
+                    BeforeScalarRegs = 0
+                    AfterScalarRegs = 0
+                    BeforeOccupancy = baseG.OccupancyThreadsPerEu
+                    AfterOccupancy = finalG.OccupancyThreadsPerEu
+                    OccupancyUnit = "threads/EU"
+                    RegBucketLabel = Gpu.Occupancy.intelGen12BucketLabel finalG.GrfMode finalG.PeakGrf
+                    SpillsBefore = baseG.Spills
+                    SpillsAfter = finalG.Spills
+                    HalfRegPairsPacked = simt.Peephole.Fp16PairsPacked
+                }
+                Ok (finalG, report, simt)
+
+/// Content-addressed cached compilation of an Intel Gen12 kernel (returns encoded ISA bytes).
+let compileCached (cache: ShaderCache) (opts: Options) (optProfile: string) (k: Kernel) : Result<byte[], string> =
+    let pipeKey = sprintf "simd%d-maxgrf%d-%s" opts.Simd opts.MaxGrf k.Name
+    cache.GetOrCompileKernel(k, "intel-gen12", optProfile, pipeKey, fun () ->
+        match compileKernelWith opts k with
+        | Ok g -> Ok g.Code
+        | Error e -> Error e)
 
 /// Kernel bytes as uint32 words (GpuTarget convention).
 let lowerKernelWords (k: Kernel) : Result<uint32[], string> =
@@ -1154,7 +1296,7 @@ let toPackage (k: Kernel) (g: Gen12Kernel) : Gen12Package.Package =
           | _ -> invalidArg "g" "unknown Intel graphics IP"
       GfxVersion = g.GfxVersion
       Simd = g.Simd
-      GrfCount = 128
+      GrfCount = if g.GrfMode = IntelGrfMode.Grf256 then 256 else 128
       LocalSize = g.LocalSize
       SlmBytes = g.SharedBytes
       ScratchBytes = g.ScratchBytes
