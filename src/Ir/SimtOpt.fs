@@ -1238,17 +1238,17 @@ let private evalGpuCustomConst (op: GpuCustomOp) (args: ConstVal[]) : ConstVal v
     match op with
     | GpuCustomOp.GpuBin(Scalar U32, bop) when args.Length = 2 ->
         match args.[0], args.[1] with
-        | CInt a, CInt b ->
+        | ConstVal.CInt a, ConstVal.CInt b ->
             let x = uint32 a
             let y = uint32 b
             match bop with
-            | BinOp.Add -> ValueSome (CInt (int64 (uint64 (x + y))))
-            | BinOp.Sub -> ValueSome (CInt (int64 (uint64 (x - y))))
-            | BinOp.Mul -> ValueSome (CInt (int64 (uint64 (x * y))))
-            | BinOp.Div when y <> 0u -> ValueSome (CInt (int64 (uint64 (x / y))))
-            | BinOp.Rem when y <> 0u -> ValueSome (CInt (int64 (uint64 (x % y))))
-            | BinOp.Min -> ValueSome (CInt (int64 (uint64 (if x < y then x else y))))
-            | BinOp.Max -> ValueSome (CInt (int64 (uint64 (if x > y then x else y))))
+            | BinOp.Add -> ValueSome (ConstVal.CInt (int64 (uint64 (x + y))))
+            | BinOp.Sub -> ValueSome (ConstVal.CInt (int64 (uint64 (x - y))))
+            | BinOp.Mul -> ValueSome (ConstVal.CInt (int64 (uint64 (x * y))))
+            | BinOp.Div when y <> 0u -> ValueSome (ConstVal.CInt (int64 (uint64 (x / y))))
+            | BinOp.Rem when y <> 0u -> ValueSome (ConstVal.CInt (int64 (uint64 (x % y))))
+            | BinOp.Min -> ValueSome (ConstVal.CInt (int64 (uint64 (if x < y then x else y))))
+            | BinOp.Max -> ValueSome (ConstVal.CInt (int64 (uint64 (if x > y then x else y))))
             | BinOp.Lt -> ValueSome (ConstVal.CBool (x < y))
             | BinOp.Le -> ValueSome (ConstVal.CBool (x <= y))
             | BinOp.Gt -> ValueSome (ConstVal.CBool (x > y))
@@ -1259,23 +1259,23 @@ let private evalGpuCustomConst (op: GpuCustomOp) (args: ConstVal[]) : ConstVal v
         | _ -> ValueNone
     | GpuCustomOp.GpuUn(dstTy, uop) when args.Length = 1 ->
         match uop, args.[0], dstTy with
-        | UnOp.Abs, CFloat f, Scalar F32 when singleIsFinite (float32 f) ->
-            ValueSome (CFloat (float (abs (float32 f))))
-        | UnOp.Abs, CInt i, Scalar I32 ->
+        | UnOp.Abs, ConstVal.CFloat f, Scalar F32 when singleIsFinite (float32 f) ->
+            ValueSome (ConstVal.CFloat (float (abs (float32 f))))
+        | UnOp.Abs, ConstVal.CInt i, Scalar I32 ->
             let x = int32 i
-            if x <> Int32.MinValue then ValueSome (CInt (int64 (abs x))) else ValueNone
+            if x <> Int32.MinValue then ValueSome (ConstVal.CInt (int64 (abs x))) else ValueNone
         | UnOp.Not, ConstVal.CBool b, Scalar Bool -> ValueSome (ConstVal.CBool (not b))
-        | UnOp.IToF, CInt i, Scalar F32 -> ValueSome (CFloat (float (float32 (int32 i))))
-        | UnOp.UToF, CInt i, Scalar F32 -> ValueSome (CFloat (float (float32 (uint32 i))))
-        | UnOp.FToI, CFloat f, Scalar I32 ->
+        | UnOp.IToF, ConstVal.CInt i, Scalar F32 -> ValueSome (ConstVal.CFloat (float (float32 (int32 i))))
+        | UnOp.UToF, ConstVal.CInt i, Scalar F32 -> ValueSome (ConstVal.CFloat (float (float32 (uint32 i))))
+        | UnOp.FToI, ConstVal.CFloat f, Scalar I32 ->
             let sf = float32 f
             if singleIsFinite sf && sf >= -2147483648.0f && sf < 2147483648.0f then
-                ValueSome (CInt (int64 (int32 sf)))
+                ValueSome (ConstVal.CInt (int64 (int32 sf)))
             else ValueNone
-        | UnOp.FToU, CFloat f, Scalar U32 ->
+        | UnOp.FToU, ConstVal.CFloat f, Scalar U32 ->
             let sf = float32 f
             if singleIsFinite sf && sf >= 0.0f && sf < 4294967296.0f then
-                ValueSome (CInt (int64 (uint64 (uint32 sf))))
+                ValueSome (ConstVal.CInt (int64 (uint64 (uint32 sf))))
             else ValueNone
         | _ -> ValueNone
     | _ -> ValueNone
@@ -1545,9 +1545,9 @@ let private lowerKernelToSsa (k: Kernel) : LoweredKernelSsa =
         | Instr.Const(v, t, c) ->
             let rc = regClassOfTy t
             match t, c with
-            | Scalar I32, Const.CI32 x -> emitSsa bid (CoreOp.Const (CInt (int64 x))) (vr v) [||] rc
-            | Scalar U32, Const.CU32 x -> emitSsa bid (CoreOp.Const (CInt (int64 (uint64 x)))) (vr v) [||] rc
-            | Scalar F32, Const.CF32 x when singleIsFinite x -> emitSsa bid (CoreOp.Const (CFloat (float x))) (vr v) [||] rc
+            | Scalar I32, Const.CI32 x -> emitSsa bid (CoreOp.Const (ConstVal.CInt (int64 x))) (vr v) [||] rc
+            | Scalar U32, Const.CU32 x -> emitSsa bid (CoreOp.Const (ConstVal.CInt (int64 (uint64 x)))) (vr v) [||] rc
+            | Scalar F32, Const.CF32 x when singleIsFinite x -> emitSsa bid (CoreOp.Const (ConstVal.CFloat (float x))) (vr v) [||] rc
             | Scalar Bool, Const.CBool b -> emitSsa bid (CoreOp.Const (ConstVal.CBool b)) (vr v) [||] rc
             | _ -> emitSsa bid (Custom (GpuCustomOp.GpuConst(t, c))) (vr v) [||] RcOther
 
@@ -1752,8 +1752,8 @@ let private reconstructKernelFromSsa
         | Const (ConstVal.CBool _)
         | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
         | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> Scalar Bool
-        | Const (CFloat _) | FAdd | FSub | FMul | FDiv | FNeg | Fma | FMin | FMax | FClamp -> Scalar F32
-        | Const (CInt _) | Add | Sub | Mul | SDiv | SRem | UDiv | URem | Neg | BitNot
+        | Const (ConstVal.CFloat _) | FAdd | FSub | FMul | FDiv | FNeg | Fma | FMin | FMax | FClamp -> Scalar F32
+        | Const (ConstVal.CInt _) | Add | Sub | Mul | SDiv | SRem | UDiv | URem | Neg | BitNot
         | And | Or | Xor | Shl | LShr | AShr | Min | Max ->
             if idx >= 0 && idx < lowered.VRegTypes.Length then lowered.VRegTypes.[idx]
             else Scalar (scalarTyOfRegClass ins.RegClass)
@@ -1839,12 +1839,12 @@ let private reconstructKernelFromSsa
                     let irC =
                         match dstTy, cv with
                         | Scalar Bool, ConstVal.CBool b -> Const.CBool b
-                        | Scalar F32, CFloat f -> Const.CF32 (float32 f)
-                        | Scalar U32, CInt i -> Const.CU32 (uint32 i)
-                        | Scalar I32, CInt i -> Const.CI32 (int32 i)
+                        | Scalar F32, ConstVal.CFloat f -> Const.CF32 (float32 f)
+                        | Scalar U32, ConstVal.CInt i -> Const.CU32 (uint32 i)
+                        | Scalar I32, ConstVal.CInt i -> Const.CI32 (int32 i)
                         | _, ConstVal.CBool b -> Const.CBool b
-                        | _, CFloat f -> Const.CF32 (float32 f)
-                        | _, CInt i -> Const.CI32 (int32 i)
+                        | _, ConstVal.CFloat f -> Const.CF32 (float32 f)
+                        | _, ConstVal.CInt i -> Const.CI32 (int32 i)
                     out.Add (Instr.Const(d, dstTy, irC))
                 | Add -> out.Add (Instr.Bin(d, dstTy, BinOp.Add, a0 (), a1 ()))
                 | Sub -> out.Add (Instr.Bin(d, dstTy, BinOp.Sub, a0 (), a1 ()))
