@@ -235,6 +235,7 @@ type VenusHostContext(backing: IGpuDevice) =
     let mutable activeRenderPass : IGpuRenderPass option = Option.None
     let mutable activeComputePass : IGpuComputePass option = Option.None
     let mutable lastGpuFence : GpuFence = { Id = 0UL }
+    let mutable blobResolver : (uint64 -> uint32 -> VenusBlobBacking option) option = Option.None
     let mutable disposed = false
 
     let stats : VenusHostStats = {
@@ -255,11 +256,25 @@ type VenusHostContext(backing: IGpuDevice) =
         match blobsByBlobId.TryGetValue blobId with
         | true, b -> Some b
         | _ ->
-            if resourceId <> 0u then
-                match blobsByResourceId.TryGetValue resourceId with
-                | true, b -> Some b
-                | _ -> Option.None
-            else Option.None
+            let byRes =
+                if resourceId <> 0u then
+                    match blobsByResourceId.TryGetValue resourceId with
+                    | true, b -> Some b
+                    | _ -> Option.None
+                else Option.None
+            match byRes with
+            | Some _ -> byRes
+            | Option.None ->
+                match blobResolver with
+                | Some resolve ->
+                    match resolve blobId resourceId with
+                    | Some b ->
+                        blobsByBlobId.[b.BlobId] <- b
+                        if b.ResourceId <> 0u then blobsByResourceId.[b.ResourceId] <- b
+                        stats.BlobsImported <- stats.BlobsImported + 1
+                        Some b
+                    | Option.None -> Option.None
+                | Option.None -> Option.None
 
     let syncHostBlobToDevice (mem: HostMemory) : unit =
         match mem.Backing with
@@ -327,6 +342,17 @@ type VenusHostContext(backing: IGpuDevice) =
     /// Register a callback fired whenever `vkQueueSubmit` completes and signals a fence.
     member _.OnFenceSignaled(cb: uint64 -> unit) : unit =
         fenceCallbacks.Add cb
+
+    /// Register a dynamic RESOURCE_BLOB resolver (called on-demand when `vkAllocateMemory`
+    /// imports a virtio-gpu `RESOURCE_BLOB` by `blobId` or `resourceId`).
+    member _.SetBlobResolver(resolver: (uint64 -> uint32 -> VenusBlobBacking option) option) : unit =
+        blobResolver <- resolver
+
+    /// Mark all imported host-mappable RESOURCE_BLOB bindings dirty so subsequent
+    /// guest writes through PCI SHM BAR4/5 are re-synchronized on the next submit.
+    member _.MarkBlobsDirty() : unit =
+        for kv in memories do
+            if kv.Value.Backing.IsSome then kv.Value.DirtyForUpload <- true
 
     /// Register a host `RESOURCE_BLOB` backing (import from virtio-gpu `CMD_RESOURCE_CREATE_BLOB`).
     member _.ImportBlob(blob: VenusBlobBacking) : unit =
