@@ -16,9 +16,10 @@ module Gpu.LlvmBitcode
 
 open System
 open System.Collections.Generic
+open Rbt.Compiler.Core
 open Gpu.Ir
 open Gpu.RbtCompat
-open Rbt.Compiler.Core
+open Gpu.SimtOpt
 
 // =============================================================================
 // 1. Constants: Block IDs, Record Codes, Opcodes
@@ -1472,7 +1473,7 @@ type AnalyzedFunction =
       Loops: NaturalLoop[]
       LoopHeaderMap: Dictionary<int, NaturalLoop>
       PromotedAllocaIds: HashSet<int>
-      Mem2Reg: Ssa.Mem2RegResult
+      Mem2Reg: CoreCompat.Mem2RegResult
       FoldedConsts: DenseMap<VRegId, FoldedVal>
       LiveInstrs: DenseBitset<InstrId>
       PromotedPhisByBlock: DenseMap<BlockId, SsaPhi[]>
@@ -1547,7 +1548,7 @@ let analyzeFunction (fn: LlvmFunction) : AnalyzedFunction =
           Succs = succsMap }
 
     let dom = Dominators.compute cfg
-    let postDom = Dominators.computePostDom cfg
+    let postDom = CoreCompat.computePostDom cfg
     let loops = Cfg.naturalLoops cfg dom
 
     let loopHeaderMap = Dictionary<int, NaturalLoop>()
@@ -1593,24 +1594,24 @@ let analyzeFunction (fn: LlvmFunction) : AnalyzedFunction =
     let totalInstrs = fn.TotalInstrs
     let baseVRegCount = fn.Values.Length
 
-    // Build per-block Mem2RegOps and invoke Rbt.Compiler.Core.Ssa.promoteAllocas
+    // Build per-block Mem2RegOps and invoke CoreCompat.promoteAllocas (over Rbt.Compiler.Core.Ssa)
     let m2rOps = DenseMap.createForBlocks n
     for b = 0 to n - 1 do
-        let ops = ResizeArray<Ssa.Mem2RegOp>()
+        let ops = ResizeArray<CoreCompat.Mem2RegOp>()
         for ins in fn.Blocks.[b].Instrs do
             match ins.Op with
             | IStore(ptrVal, valId, _, false) when promotedAllocas.Contains ptrVal ->
                 let slot = VRegId.ofIndex allocaSlotMap.[ptrVal]
-                ops.Add(Ssa.M2RStore(InstrId.ofIndex ins.Index, slot, VRegId.ofIndex valId))
+                ops.Add(CoreCompat.M2RStore(InstrId.ofIndex ins.Index, slot, VRegId.ofIndex valId))
             | ILoad(ptrVal, _, _, false) when promotedAllocas.Contains ptrVal ->
                 let slot = VRegId.ofIndex allocaSlotMap.[ptrVal]
-                ops.Add(Ssa.M2RLoad(InstrId.ofIndex ins.Index, slot, VRegId.ofIndex ins.ResultValId))
+                ops.Add(CoreCompat.M2RLoad(InstrId.ofIndex ins.Index, slot, VRegId.ofIndex ins.ResultValId))
             | _ -> ()
         DenseMap.set m2rOps (BlockId.ofIndex b) (ops.ToArray())
 
-    let mem2reg =
+    let mem2reg : CoreCompat.Mem2RegResult =
         if slotCount > 0 then
-            Ssa.promoteAllocas cfg dom slotCount baseVRegCount totalInstrs m2rOps
+            CoreCompat.promoteAllocas cfg dom slotCount baseVRegCount totalInstrs m2rOps
         else
             { Phis = DenseMap.createForBlocks n
               LoadReplacement = DenseMap.createForInstrs totalInstrs
@@ -1727,7 +1728,7 @@ let analyzeFunction (fn: LlvmFunction) : AnalyzedFunction =
                 | _ -> ValueNone
             | _ -> ValueNone
 
-    let foldedConsts = Opt.constProp vregCount defUses initConsts tryFold
+    let foldedConsts = CoreCompat.constProp vregCount defUses initConsts tryFold
 
     // Mark any instruction referenced by promoted SsaPhis as a root too so DCE retains phi inputs
     for b = 0 to n - 1 do
@@ -1741,7 +1742,7 @@ let analyzeFunction (fn: LlvmFunction) : AnalyzedFunction =
                         if ds.Length = 1 && VRegId.index ds.[0] = vi then
                             DenseBitset.add roots defUses.[di].Id
 
-    let liveInstrs = Opt.computeLiveInstrs totalInstrs vregCount defUses roots
+    let liveInstrs = CoreCompat.computeLiveInstrs totalInstrs vregCount defUses roots
 
     // Run Rbt.Compiler.Core.Liveness.computeBlockLiveness to identify cross-block SSA values
     // (any SSA value live-out of its defining block gets a function-entry AllocLocal so all

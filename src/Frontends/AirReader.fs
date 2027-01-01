@@ -7,10 +7,10 @@ module Gpu.AirReader
 
 open System
 open System.Collections.Generic
+open Rbt.Compiler.Core
 open Gpu.Ir
 open Gpu.RbtCompat
 open Gpu.LlvmBitcode
-open Rbt.Compiler.Core
 
 // Metal has independent buffer / texture / sampler index spaces.
 // Map them to non-colliding set-0 bindings in Gpu.Ir.

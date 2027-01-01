@@ -20,10 +20,10 @@ module Gpu.SpirVReader
 
 open System
 open System.Collections.Generic
-open Gpu.Ir
 #if !RBT
 open Rbt.Compiler.Core
 #endif
+open Gpu.Ir
 
 // --- Limits -----------------------------------------------------------------
 

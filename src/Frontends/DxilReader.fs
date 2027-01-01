@@ -8,10 +8,10 @@ module Gpu.DxilReader
 
 open System
 open System.Collections.Generic
+open Rbt.Compiler.Core
 open Gpu.Ir
 open Gpu.RbtCompat
 open Gpu.LlvmBitcode
-open Rbt.Compiler.Core
 
 // Match Gpu.DxbcReader's set-0 binding namespace for seamless D3D11/D3D12 interop.
 let uavBinding (index: int) : int = index

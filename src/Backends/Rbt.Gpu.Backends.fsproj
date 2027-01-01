@@ -11,6 +11,7 @@
     <RbtCompilerDir Condition="'$(RbtCompilerDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-compiler'))</RbtCompilerDir>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Ir/GpuPeephole.fs" Link="GpuPeephole.fs" />
     <Compile Include="../Ir/SimtOpt.fs" Link="SimtOpt.fs" />
     <Compile Include="AmdGcn3.fs" />
     <Compile Include="IntelGen12.fs" />

@@ -14,6 +14,7 @@ module Gpu.NvidiaSassBackend
 //     -> SassScoreboard.schedule + SassScoreboard.verify (0 hazards!)
 //     -> SassEncode.encodeProgram (128-bit SM75/SM80/SM86/SM89/SM120 machine code)
 
+open Rbt.Compiler.Core
 open Gpu.Ir
 #if RBT
 open Gpu.NvidiaSass
@@ -22,7 +23,6 @@ open Gpu.NvidiaSass.SassTypes
 open Gpu.Nvidia
 open Gpu.Nvidia.SassTypes
 #endif
-open Rbt.Compiler.Core
 
 /// Resource binding entry passed in c[0][0x160 + index * 16].
 type SassResource =

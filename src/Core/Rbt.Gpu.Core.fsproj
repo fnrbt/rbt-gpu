@@ -16,5 +16,7 @@
     <Compile Include="Device.fs" />
     <Compile Include="ColorPass.fs" />
     <Compile Include="BlockCompression.fs" />
+    <Compile Include="Occupancy.fs" />
+    <Compile Include="ShaderCache.fs" />
   </ItemGroup>
 </Project>

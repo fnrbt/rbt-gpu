@@ -25,8 +25,8 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open System.Text
-open Gpu.Ir
 open Rbt.Compiler.Core
+open Gpu.Ir
 
 // --- Shared binding slot layout constants -----------------------------------
 
