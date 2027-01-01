@@ -1105,6 +1105,25 @@ let elapsedNs (startTimestamp: int64) : uint64 =
     uint64 (System.Diagnostics.Stopwatch.GetElapsedTime(startTimestamp).Ticks) * 100UL
 #endif
 
+// Lightweight phase timing accumulators for freestanding RBT-OS profiling.
+let mutable profDecTicks = 0L
+let mutable profPlanTicks = 0L
+let mutable profExecTicks = 0L
+let mutable profDevSubTicks = 0L
+let mutable profG1Ticks = 0L
+let mutable profG1SubmitTicks = 0L
+let mutable profBufTicks = 0L
+let mutable profBgTicks = 0L
+let profReset () =
+    profDecTicks <- 0L
+    profPlanTicks <- 0L
+    profExecTicks <- 0L
+    profDevSubTicks <- 0L
+    profG1Ticks <- 0L
+    profG1SubmitTicks <- 0L
+    profBufTicks <- 0L
+    profBgTicks <- 0L
+
 let withLock (gate: obj) (f: unit -> 'a) : 'a =
 #if RBT
     ignore gate

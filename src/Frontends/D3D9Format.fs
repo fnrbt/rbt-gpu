@@ -49,7 +49,7 @@ let private register pixel major minor token =
         match bits 28 7 token ||| (bits 11 3 token <<< 3) with
         | 0 -> Reg.Temp,(if ext then 32 else 12)
         | 1 -> Reg.Input,(if not pixel then 16 elif sm3 then 10 else 2)
-        | 2 -> Reg.Const,constantCount pixel major
+        | 2 -> Reg.Const,(if pixel && sm2x then 224 else constantCount pixel major)
         | 3 when not pixel -> Reg.Address,1
         | 3 when not sm3 -> Reg.Texture,8
         | 4 when not pixel && not sm3 -> Reg.RastOut,3
@@ -143,7 +143,7 @@ type Cursor(bytes:byte[],pixel:bool,major:int,minor:int) =
         check (modifier <= 3) "unsupported centroid or destination modifier"
         check (modifier = 0 || file <> Reg.Predicate) "predicate destination cannot have a modifier"
         let saturate = modifier &&& 1 <> 0
-        check (not saturate || pixel || major = 3) "saturate is not available in vs_2_0"
+        check (not saturate || pixel || major = 3 || minor > 0) "saturate is not available in vs_2_0"
         check (mask <> 0) "empty write mask"
         { File=file; Index=index; Mask=mask; Saturate=saturate }
     member this.Source() : Source =

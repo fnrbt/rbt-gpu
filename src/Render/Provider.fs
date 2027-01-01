@@ -536,7 +536,7 @@ type Connection
         ?decodeDxbc: (byte[] -> Result<Gpu.Ir.Kernel, string>),
         ?maxLiveBytes: uint64,
         ?decodeSpirV: (byte[] -> Result<Gpu.Ir.Kernel, string>)
-    ) =
+    ) as self =
     let liveLimit = defaultArg maxLiveBytes MaxLiveBytes
     do
         if liveLimit = 0UL || liveLimit > MaxLiveBytes then
@@ -571,6 +571,10 @@ type Connection
     let submitted = ResizeArray<Recording>()
 #if RBT
     let mutable grants: byte[][] = [||]
+    let mutable rawFrame: byte[] = null
+    let mutable rawGrantOffs: int[] = [||]
+    let mutable rawGrantLens: int[] = [||]
+    let mutable sliceTransferRbt: ISliceTransferRbt option = Option.None
 #else
     let mutable grants: ReadOnlyMemory<byte>[] = [||]
 #endif
@@ -1067,6 +1071,19 @@ type Connection
         require (index = nextGrant && index < grants.Length) "Invalid or out of order grant index"
         nextGrant <- nextGrant + 1
         grants[index]
+
+    /// Zero-copy slice grant lookup for freestanding RBT-OS raw wire frames.
+    let grantSlice index : struct (byte[] * int * int) =
+        if not (isNull rawFrame) then
+            require (index = nextGrant && index < rawGrantLens.Length) "Invalid or out of order grant index"
+            nextGrant <- nextGrant + 1
+            struct (rawFrame, rawGrantOffs.[index], rawGrantLens.[index])
+        else
+            let g = grant index
+            struct (g, 0, g.Length)
+
+    let totalGrantsCount () =
+        if not (isNull rawFrame) then rawGrantLens.Length else grants.Length
 #else
     let sliceTransfer =
         match device with
@@ -1120,15 +1137,25 @@ type Connection
         | Command.DestroyBuffer h -> destroy buffers h.Id
         | Command.WriteBuffer(h, offset, index) ->
             let b = buffer h BufferUsage.CopyDst
+#if RBT
+            let struct (data, srcOff, srcLen) = grantSlice index
+            let size = uint64 srcLen
+            require (inRange b.Info.Size offset size) "Buffer write out of bounds"
+            charge (size / 4UL)
+            if size > 0UL then
+                settle ()
+                match sliceTransferRbt with
+                | Some st -> emit (fun () -> st.WriteBufferSlice(bufferOf b.Node, offset, data, srcOff, srcLen))
+                | Option.None ->
+                    let arr = if srcOff = 0 && srcLen = data.Length then data else Array.sub data srcOff srcLen
+                    emit (fun () -> device.WriteBuffer(bufferOf b.Node, offset, arr))
+#else
             let data = grant index
             let size = uint64 data.Length
             require (inRange b.Info.Size offset size) "Buffer write out of bounds"
             charge (size / 4UL)
             if size > 0UL then
                 settle ()
-#if RBT
-                emit (fun () -> device.WriteBuffer(bufferOf b.Node, offset, data))
-#else
                 match sliceTransfer with
                 | Some st -> emit (fun () -> st.WriteBufferMemory(bufferOf b.Node, offset, data))
                 | Option.None ->
@@ -1158,6 +1185,19 @@ type Connection
         | Command.DestroyTexture h -> destroy textures h.Id
         | Command.WriteTexture(h, index, pitch, w, height) ->
             let t = texture h TextureUsage.CopyDst
+#if RBT
+            let struct (data, srcOff, srcLen) = grantSlice index
+            let bytes = checkRegion t.Info 0u 0u w height
+            let pitch = checkRows (uint64 srcLen) 0UL pitch t.Info.Format w height
+            charge (max bytes (uint64 srcLen) / 4UL)
+            if bytes > 0UL then
+                settle ()
+                match sliceTransferRbt with
+                | Some st -> emit (fun () -> st.WriteTextureSlice(textureOf t.Node, data, srcOff, srcLen, pitch, w, height))
+                | Option.None ->
+                    let arr = if srcOff = 0 && srcLen = data.Length then data else Array.sub data srcOff srcLen
+                    emit (fun () -> device.WriteTexture(textureOf t.Node, arr, pitch, w, height))
+#else
             let data = grant index
             let bytes = checkRegion t.Info 0u 0u w height
             let pitch = checkRows (uint64 data.Length) 0UL pitch t.Info.Format w height
@@ -1165,9 +1205,6 @@ type Connection
             charge (max bytes (uint64 data.Length) / 4UL)
             if bytes > 0UL then
                 settle ()
-#if RBT
-                emit (fun () -> device.WriteTexture(textureOf t.Node, data, pitch, w, height))
-#else
                 match sliceTransfer with
                 | Some st -> emit (fun () -> st.WriteTextureMemory(textureOf t.Node, data, pitch, w, height))
                 | Option.None ->
@@ -1176,18 +1213,25 @@ type Connection
 #endif
         | Command.WriteTextureLayer(h, layer, index, offset, pitch, x, y, w, height) ->
             let t = texture h TextureUsage.CopyDst
+#if RBT
+            let struct (data, srcOff, srcLen) = grantSlice index
+            let size = uint64 srcLen
+            require (CubeRules.validWrite t.Info layer size offset pitch x y w height) "Invalid cube texture write"
+            charge (size / 4UL)
+            settle ()
+            match sliceTransferRbt with
+            | Some st -> emit (fun () -> st.WriteTextureLayerSlice(textureOf t.Node, layer, data, srcOff, srcLen, offset, pitch, x, y, w, height))
+            | Option.None ->
+                let arr = if srcOff = 0 && srcLen = data.Length then data else Array.sub data srcOff srcLen
+                emit (fun () -> device.WriteTextureLayer(textureOf t.Node, layer, arr, offset, pitch, x, y, w, height))
+#else
             let data = grant index
             let size = uint64 data.Length
             require (CubeRules.validWrite t.Info layer size offset pitch x y w height) "Invalid cube texture write"
-#if !RBT
             let writer = layerWriter ()
-#endif
             // As for WriteTexture, charge the whole grant.
             charge (size / 4UL)
             settle ()
-#if RBT
-            emit (fun () -> device.WriteTextureLayer(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
-#else
             match sliceTransfer with
             | Some st -> emit (fun () -> st.WriteTextureLayerMemory(textureOf t.Node, layer, data, offset, pitch, x, y, w, height))
             | Option.None ->
@@ -1551,175 +1595,6 @@ type Connection
                 closed <- closed + "; " + failure.Message
                 Some(failure :> exn)
 
-#if !ADDR64
-    /// Single-pass streaming ICommandSink: validates every hot draw/state command
-    /// inline and dispatches directly to device/encoder/renderPass/computePass with
-    /// zero Command[] allocation, zero Command DU allocations, and zero closure ops.
-    let fusedSink =
-        { new Codec.ICommandSink with
-            member _.OnWriteBuffer(bufId, offset, index, _isLast) =
-                let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.CopyDst
-                let data = grant index
-                let size = uint64 data.Length
-                require (inRange b.Info.Size offset size) "Buffer write out of bounds"
-                charge (size / 4UL)
-                if size > 0UL then
-                    settle ()
-#if RBT
-                    device.WriteBuffer(bufferOf b.Node, offset, data)
-#else
-                    match sliceTransfer with
-                    | Some st -> st.WriteBufferMemory(bufferOf b.Node, offset, data)
-                    | Option.None -> device.WriteBuffer(bufferOf b.Node, offset, asFullArray data)
-#endif
-            member _.OnBeginEncoder(_isLast) =
-                require recording.IsNone "An encoder is already active"
-                recording <- ValueSome(Recording())
-                record 0UL
-                encoder <- device.CreateCommandEncoder()
-            member _.OnFinish(cmdBufId, _isLast) =
-                outsidePass ()
-                claim cmdBufId
-                let r = current ()
-                commandBuffers.Add(cmdBufId, r)
-                recording <- ValueNone
-                let real = encoder.Finish()
-                r.Real <- real.Id
-            member _.OnEndRenderPass(_isLast) =
-                insidePass false |> ignore
-                pass <- ValueNone
-                renderPass.End()
-            member _.OnEndComputePass(_isLast) =
-                insidePass true |> ignore
-                pass <- ValueNone
-                computePass.End()
-            member _.OnSetRenderPipeline(pipeId, _isLast) =
-                let p = insidePass false
-                if p.PipelineId = pipeId then
-                    record 0UL
-                else
-                    let pipeline = find renderPipelines pipeId
-                    require (sameFormats pipeline.Info.ColorFormats p.Colors) "Pipeline color targets do not match the pass"
-                    require (sameDepthOpt pipeline.Info.DepthFormat p.Depth) "Pipeline depth format does not match the pass"
-                    setPipeline p pipeline
-                    p.PipelineId <- pipeId
-                    renderPass.SetPipeline(renderPipelineOf pipeline.Node)
-            member _.OnSetComputePipeline(pipeId, _isLast) =
-                let p = insidePass true
-                if p.PipelineId = pipeId then
-                    record 0UL
-                else
-                    let pipeline = find computePipelines pipeId
-                    setPipeline p pipeline
-                    p.PipelineId <- pipeId
-                    computePass.SetPipeline(computePipelineOf pipeline.Node)
-            member _.OnSetBindGroup(slot, groupId, _isLast) =
-                match pass with
-                | ValueNone -> invalidOp "SetBindGroup requires an active pass"
-                | ValueSome p ->
-                    require (slot < uint32 MaxBindGroups) "Invalid bind group slot"
-                    let idx = int slot
-                    let bit = 1UL <<< idx
-                    let group = find groups groupId
-                    record 0UL
-                    if (p.GroupsMask &&& bit) = 0UL || not (Object.ReferenceEquals(p.Groups.[idx].Node, group.Node)) then
-                        hold group.Node
-                        p.Groups.[idx] <- group
-                        p.GroupsMask <- p.GroupsMask ||| bit
-            member _.OnSetVertexBuffer(slot, bufId, offset, _isLast) =
-                let p = insidePass false
-                require (slot < uint32 MaxVertexBuffers) "Invalid vertex buffer slot"
-                let idx = int slot
-                let bit = 1UL <<< idx
-                if (p.VertexMask &&& bit) <> 0UL && p.LastVbId.[idx] = bufId && p.LastVbOff.[idx] = offset then
-                    record 0UL
-                else
-                    let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Vertex
-                    require (offset < b.Info.Size) "Vertex buffer offset out of bounds"
-                    record 0UL
-                    hold b.Node
-                    p.VertexBytes.[idx] <- b.Info.Size - offset
-                    p.VertexMask <- p.VertexMask ||| bit
-                    p.LastVbId.[idx] <- bufId
-                    p.LastVbOff.[idx] <- offset
-                    renderPass.SetVertexBuffer(slot, bufferOf b.Node, offset)
-            member _.OnSetIndexBuffer(bufId, format, offset, _isLast) =
-                let p = insidePass false
-                if p.Index.IsSome && p.LastIbId = bufId && p.LastIbFmt = format && p.LastIbOff = offset then
-                    record 0UL
-                else
-                    let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Index
-                    let size = match format with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
-                    require (offset < b.Info.Size && offset % size = 0UL) "Invalid index buffer offset"
-                    record 0UL
-                    hold b.Node
-                    p.Index <- ValueSome(struct (size, b.Info.Size - offset))
-                    p.LastIbId <- bufId
-                    p.LastIbFmt <- format
-                    p.LastIbOff <- offset
-                    renderPass.SetIndexBuffer(bufferOf b.Node, format, offset)
-            member _.OnSetViewport(x, y, w, height, near, far, _isLast) =
-                let p = insidePass false
-                require (singleIsFinite x && singleIsFinite y && singleIsFinite w && singleIsFinite height
-                         && w >= 0.f && height >= 0.f && unit01 near && unit01 far) "Invalid viewport"
-                record 0UL
-                if not p.HasVp || p.LastVpX <> x || p.LastVpY <> y || p.LastVpW <> w || p.LastVpH <> height || p.LastVpNear <> near || p.LastVpFar <> far then
-                    p.HasVp <- true
-                    p.LastVpX <- x; p.LastVpY <- y; p.LastVpW <- w; p.LastVpH <- height; p.LastVpNear <- near; p.LastVpFar <- far
-                    renderPass.SetViewport(x, y, w, height, near, far)
-            member _.OnSetScissorRect(x, y, w, height, _isLast) =
-                let p = insidePass false
-                require (inRange (uint64 p.Width) (uint64 x) (uint64 w) && inRange (uint64 p.Height) (uint64 y) (uint64 height)) "Scissor exceeds render target"
-                record 0UL
-                if not p.HasScissor || p.LastScX <> x || p.LastScY <> y || p.LastScW <> w || p.LastScH <> height then
-                    p.HasScissor <- true
-                    p.LastScX <- x; p.LastScY <- y; p.LastScW <- w; p.LastScH <- height
-                    renderPass.SetScissorRect(x, y, w, height)
-            member _.OnSetBlendConstant(r, g, b, a, _isLast) =
-                insidePass false |> ignore
-                require (singleIsFinite r && singleIsFinite g && singleIsFinite b && singleIsFinite a) "Invalid blend constant"
-                record 0UL
-                renderPass.SetBlendConstant { R = r; G = g; B = b; A = a }
-            member _.OnSetStencilReference(value, _isLast) =
-                insidePass false |> ignore
-                record 0UL
-                renderPass.SetStencilReference value
-            member _.OnSetStencilReferences(front, back, _isLast) =
-                let p = insidePass false
-                require (p.Depth = Some Depth24PlusStencil8) "Stencil references require a Depth24PlusStencil8 attachment"
-#if !RBT
-                stencilDevice () |> ignore
-#endif
-                record 0UL
-#if RBT
-                renderPass.SetStencilReferences(front, back)
-#else
-                match box renderPass with
-                | :? IStencilRenderPass as extension -> extension.SetStencilReferences(front, back)
-                | _ -> invalidOp "Render pass does not support separate stencil references"
-#endif
-            member _.OnDraw(count, instances, first, firstInstance, _isLast) =
-                if validateDraw false count instances first firstInstance then
-                    renderPass.Draw(count, instances, first, firstInstance)
-            member _.OnDrawIndexed(count, instances, first, baseVertex, firstInstance, _isLast) =
-                if validateDraw true count instances first firstInstance then
-                    renderPass.DrawIndexed(count, instances, first, baseVertex, firstInstance)
-            member _.OnDispatchWorkgroups(x, y, z, _isLast) =
-                let p = insidePass true
-                require (x <= 65535u && y <= 65535u && z <= 65535u) "Dispatch dimensions too large"
-                let pipeline = bindGroups p
-                let invocations = uint64 x * uint64 y * uint64 z * pipeline.Invocations
-                record invocations
-                if invocations > 0UL then computePass.DispatchWorkgroups(x, y, z)
-            member _.OnWaitIdle(_isLast) =
-                settle ()
-                device.WaitIdle()
-            member _.OnCommand(cmd, isLast) =
-                match cmd with
-                | Command.ReadBuffer _ -> sawReadBuffer <- true
-                | _ -> ()
-                plan cmd isLast }
-
     /// Single-pass fused execution over raw byte[] command stream: streams, validates,
     /// and dispatches directly to the backend device with zero Command[] and zero ops closures.
     let runFusedBytes (serial: uint64) (cmdBytes: byte[]) (cmdOffset: int) (cmdLen: int) (present: uint64 voption)
@@ -1734,10 +1609,14 @@ type Connection
         sawReadBuffer <- false
         fusedDirect <- true
         try
-            let count = unwrap (Codec.streamDecodeRange decodeDxbc decodeSpirV cmdBytes cmdOffset cmdLen fusedSink)
+            let count = unwrap (Codec.streamDecodeRange decodeDxbc decodeSpirV cmdBytes cmdOffset cmdLen (self :> Codec.ICommandSink))
             require (count <= MaxCommands) "Too many commands"
             require (recording.IsNone && pass.IsNone) "Batch ends with an open encoder or pass"
+#if RBT
+            require (nextGrant = totalGrantsCount ()) "Unused grant"
+#else
             require (nextGrant = grants.Length) "Unused grant"
+#endif
             let target =
                 match present with
                 | ValueSome id when id <> 0UL ->
@@ -1748,11 +1627,38 @@ type Connection
             if present.IsSome then device.WaitIdle()
             dropEncoder ()
             grants <- [||]
+#if RBT
+            rawFrame <- null
+            rawGrantOffs <- [||]
+            rawGrantLens <- [||]
+#endif
             let result = readback
             readback <- Option.None
             result, (target |> Option.map (fun t -> (textureOf t.Node, t.Info)))
         finally
             fusedDirect <- false
+#if RBT
+            rawFrame <- null
+            rawGrantOffs <- [||]
+            rawGrantLens <- [||]
+#endif
+
+#if RBT
+    let runRawFused (serial: uint64) (frame: byte[]) (cmdOff: int) (cmdLen: int) (gOffs: int[]) (gLens: int[]) (present: uint64 voption)
+        : byte[] option * (GpuTexture * TextureDescriptor) option =
+        require (not (isNull frame) && cmdOff >= 0 && cmdLen >= 0 && cmdOff + cmdLen <= frame.Length) "Invalid raw command slice"
+        require (gOffs.Length = gLens.Length && gLens.Length <= MaxGrants) "Invalid grant table"
+        let mutable granted = 0UL
+        for i = 0 to gLens.Length - 1 do
+            let l = gLens.[i]
+            require (l >= 0 && gOffs.[i] >= 0 && gOffs.[i] + l <= frame.Length) "Grant slice out of bounds"
+            granted <- granted + uint64 l
+        require (granted <= uint64 MaxGrantBytes) "Grants too large"
+        rawFrame <- frame
+        rawGrantOffs <- gOffs
+        rawGrantLens <- gLens
+        runFusedBytes serial frame cmdOff cmdLen present
+#endif
 
 #if !RBT
     let runViewFused (view: BatchView) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
@@ -1780,6 +1686,7 @@ type Connection
             require (not (isNull g)) "Missing grant"
             granted <- granted + uint64 g.Length
         require (granted <= uint64 MaxGrantBytes) "Grants too large"
+        rawFrame <- null
         grants <- batch.Grants
         runFusedBytes batch.Serial batch.Commands 0 batch.Commands.Length present
 #else
@@ -1793,10 +1700,6 @@ type Connection
               Commands = ReadOnlyMemory<byte>(batch.Commands)
               Grants = mems }
         runViewFused view present
-#endif
-#else
-    let runFused (batch: Batch) (present: uint64 voption) : byte[] option * (GpuTexture * TextureDescriptor) option =
-        run batch present
 #endif
 
 #if !RBT
@@ -1878,6 +1781,22 @@ type Connection
         : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
         executeFused batch (ValueSome presentId)
 
+#if RBT
+    member _.SetSliceTransferRbt(st: ISliceTransferRbt option) : unit =
+        sliceTransferRbt <- st
+
+    member internal _.ExecuteRawFusedForPresent
+        (serial: uint64, frame: byte[], cmdOff: int, cmdLen: int, gOffs: int[], gLens: int[], presentId: uint64)
+        : Result<(byte[] option * (GpuTexture * TextureDescriptor) option), string> =
+        withLock gate (fun () ->
+            if not (isNull closed) then Error("Connection closed: " + closed)
+            else
+                try Ok(runRawFused serial frame cmdOff cmdLen gOffs gLens (ValueSome presentId))
+                with error ->
+                    close error.Message |> ignore
+                    Error closed)
+#endif
+
 #if !RBT
     /// Zero-copy slice-based ExecuteForPresent over ReadOnlyMemory<byte>.
     member internal _.ExecuteViewForPresent(view: BatchView, presentId: uint64)
@@ -1896,6 +1815,180 @@ type Connection
     member _.CleanupFailed : bool = withLock gate (fun () -> cleanupFailed)
 
     member internal _.Close() = withLock gate (fun () -> close "Disposed" |> Option.iter raise)
+
+    interface Codec.ICommandSink with
+        member _.OnWriteBuffer(bufId, offset, index, _isLast) =
+            let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.CopyDst
+#if RBT
+            let struct (data, srcOff, srcLen) = grantSlice index
+            let size = uint64 srcLen
+            require (inRange b.Info.Size offset size) "Buffer write out of bounds"
+            charge (size / 4UL)
+            if size > 0UL then
+                settle ()
+                match sliceTransferRbt with
+                | Some st -> st.WriteBufferSlice(bufferOf b.Node, offset, data, srcOff, srcLen)
+                | Option.None ->
+                    let arr = if srcOff = 0 && srcLen = data.Length then data else Array.sub data srcOff srcLen
+                    device.WriteBuffer(bufferOf b.Node, offset, arr)
+#else
+            let data = grant index
+            let size = uint64 data.Length
+            require (inRange b.Info.Size offset size) "Buffer write out of bounds"
+            charge (size / 4UL)
+            if size > 0UL then
+                settle ()
+                match sliceTransfer with
+                | Some st -> st.WriteBufferMemory(bufferOf b.Node, offset, data)
+                | Option.None -> device.WriteBuffer(bufferOf b.Node, offset, asFullArray data)
+#endif
+        member _.OnBeginEncoder(_isLast) =
+            require recording.IsNone "An encoder is already active"
+            recording <- ValueSome(Recording())
+            record 0UL
+            encoder <- device.CreateCommandEncoder()
+        member _.OnFinish(cmdBufId, _isLast) =
+            outsidePass ()
+            claim cmdBufId
+            let r = current ()
+            commandBuffers.Add(cmdBufId, r)
+            recording <- ValueNone
+            let real = encoder.Finish()
+            r.Real <- real.Id
+        member _.OnEndRenderPass(_isLast) =
+            insidePass false |> ignore
+            pass <- ValueNone
+            renderPass.End()
+        member _.OnEndComputePass(_isLast) =
+            insidePass true |> ignore
+            pass <- ValueNone
+            computePass.End()
+        member _.OnSetRenderPipeline(pipeId, _isLast) =
+            let p = insidePass false
+            if p.PipelineId = pipeId then
+                record 0UL
+            else
+                let pipeline = find renderPipelines pipeId
+                require (sameFormats pipeline.Info.ColorFormats p.Colors) "Pipeline color targets do not match the pass"
+                require (sameDepthOpt pipeline.Info.DepthFormat p.Depth) "Pipeline depth format does not match the pass"
+                setPipeline p pipeline
+                p.PipelineId <- pipeId
+                renderPass.SetPipeline(renderPipelineOf pipeline.Node)
+        member _.OnSetComputePipeline(pipeId, _isLast) =
+            let p = insidePass true
+            if p.PipelineId = pipeId then
+                record 0UL
+            else
+                let pipeline = find computePipelines pipeId
+                setPipeline p pipeline
+                p.PipelineId <- pipeId
+                computePass.SetPipeline(computePipelineOf pipeline.Node)
+        member _.OnSetBindGroup(slot, groupId, _isLast) =
+            match pass with
+            | ValueNone -> invalidOp "SetBindGroup requires an active pass"
+            | ValueSome p ->
+                require (slot < uint32 MaxBindGroups) "Invalid bind group slot"
+                let idx = int slot
+                let bit = 1UL <<< idx
+                let group = find groups groupId
+                record 0UL
+                if (p.GroupsMask &&& bit) = 0UL || not (Object.ReferenceEquals(p.Groups.[idx].Node, group.Node)) then
+                    hold group.Node
+                    p.Groups.[idx] <- group
+                    p.GroupsMask <- p.GroupsMask ||| bit
+        member _.OnSetVertexBuffer(slot, bufId, offset, _isLast) =
+            let p = insidePass false
+            require (slot < uint32 MaxVertexBuffers) "Invalid vertex buffer slot"
+            let idx = int slot
+            let bit = 1UL <<< idx
+            if (p.VertexMask &&& bit) <> 0UL && p.LastVbId.[idx] = bufId && p.LastVbOff.[idx] = offset then
+                record 0UL
+            else
+                let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Vertex
+                require (offset < b.Info.Size) "Vertex buffer offset out of bounds"
+                record 0UL
+                hold b.Node
+                p.VertexBytes.[idx] <- b.Info.Size - offset
+                p.VertexMask <- p.VertexMask ||| bit
+                p.LastVbId.[idx] <- bufId
+                p.LastVbOff.[idx] <- offset
+                renderPass.SetVertexBuffer(slot, bufferOf b.Node, offset)
+        member _.OnSetIndexBuffer(bufId, format, offset, _isLast) =
+            let p = insidePass false
+            if p.Index.IsSome && p.LastIbId = bufId && p.LastIbFmt = format && p.LastIbOff = offset then
+                record 0UL
+            else
+                let b = buffer ({ Id = bufId } : GpuBuffer) BufferUsage.Index
+                let size = match format with IndexFormat.Uint16 -> 2UL | IndexFormat.Uint32 -> 4UL
+                require (offset < b.Info.Size && offset % size = 0UL) "Invalid index buffer offset"
+                record 0UL
+                hold b.Node
+                p.Index <- ValueSome(struct (size, b.Info.Size - offset))
+                p.LastIbId <- bufId
+                p.LastIbFmt <- format
+                p.LastIbOff <- offset
+                renderPass.SetIndexBuffer(bufferOf b.Node, format, offset)
+        member _.OnSetViewport(x, y, w, height, near, far, _isLast) =
+            let p = insidePass false
+            require (singleIsFinite x && singleIsFinite y && singleIsFinite w && singleIsFinite height
+                     && w >= 0.f && height >= 0.f && unit01 near && unit01 far) "Invalid viewport"
+            record 0UL
+            if not p.HasVp || p.LastVpX <> x || p.LastVpY <> y || p.LastVpW <> w || p.LastVpH <> height || p.LastVpNear <> near || p.LastVpFar <> far then
+                p.HasVp <- true
+                p.LastVpX <- x; p.LastVpY <- y; p.LastVpW <- w; p.LastVpH <- height; p.LastVpNear <- near; p.LastVpFar <- far
+                renderPass.SetViewport(x, y, w, height, near, far)
+        member _.OnSetScissorRect(x, y, w, height, _isLast) =
+            let p = insidePass false
+            require (inRange (uint64 p.Width) (uint64 x) (uint64 w) && inRange (uint64 p.Height) (uint64 y) (uint64 height)) "Scissor exceeds render target"
+            record 0UL
+            if not p.HasScissor || p.LastScX <> x || p.LastScY <> y || p.LastScW <> w || p.LastScH <> height then
+                p.HasScissor <- true
+                p.LastScX <- x; p.LastScY <- y; p.LastScW <- w; p.LastScH <- height
+                renderPass.SetScissorRect(x, y, w, height)
+        member _.OnSetBlendConstant(r, g, b, a, _isLast) =
+            insidePass false |> ignore
+            require (singleIsFinite r && singleIsFinite g && singleIsFinite b && singleIsFinite a) "Invalid blend constant"
+            record 0UL
+            renderPass.SetBlendConstant { R = r; G = g; B = b; A = a }
+        member _.OnSetStencilReference(value, _isLast) =
+            insidePass false |> ignore
+            record 0UL
+            renderPass.SetStencilReference value
+        member _.OnSetStencilReferences(front, back, _isLast) =
+            let p = insidePass false
+            require (p.Depth = Some Depth24PlusStencil8) "Stencil references require a Depth24PlusStencil8 attachment"
+#if !RBT
+            stencilDevice () |> ignore
+#endif
+            record 0UL
+#if RBT
+            renderPass.SetStencilReferences(front, back)
+#else
+            match box renderPass with
+            | :? IStencilRenderPass as extension -> extension.SetStencilReferences(front, back)
+            | _ -> invalidOp "Render pass does not support separate stencil references"
+#endif
+        member _.OnDraw(count, instances, first, firstInstance, _isLast) =
+            if validateDraw false count instances first firstInstance then
+                renderPass.Draw(count, instances, first, firstInstance)
+        member _.OnDrawIndexed(count, instances, first, baseVertex, firstInstance, _isLast) =
+            if validateDraw true count instances first firstInstance then
+                renderPass.DrawIndexed(count, instances, first, baseVertex, firstInstance)
+        member _.OnDispatchWorkgroups(x, y, z, _isLast) =
+            let p = insidePass true
+            require (x <= 65535u && y <= 65535u && z <= 65535u) "Dispatch dimensions too large"
+            let pipeline = bindGroups p
+            let invocations = uint64 x * uint64 y * uint64 z * pipeline.Invocations
+            record invocations
+            if invocations > 0UL then computePass.DispatchWorkgroups(x, y, z)
+        member _.OnWaitIdle(_isLast) =
+            settle ()
+            device.WaitIdle()
+        member _.OnCommand(cmd, isLast) =
+            match cmd with
+            | Command.ReadBuffer _ -> sawReadBuffer <- true
+            | _ -> ()
+            plan cmd isLast
 
     interface IDisposable with
         /// Raises if this call closes the connection and device cleanup fails. The

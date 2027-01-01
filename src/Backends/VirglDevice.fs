@@ -60,6 +60,10 @@ type IVirglGeometryTransport =
 type IVirglLayerTransport =
     abstract UploadLayer : id: uint32 * layer: uint32 * data: byte[] * offset: uint64 * pitch: uint32 * x: uint32 * y: uint32 * width: uint32 * height: uint32 -> unit
 
+/// Optional transport capability: zero-copy slice upload from a caller-owned byte[] buffer.
+type IVirglSliceTransport =
+    abstract UploadSlice : id: uint32 * x: uint32 * y: uint32 * z: uint32 * w: uint32 * h: uint32 * stride: uint32 * data: byte[] * srcOffset: int * srcLength: int -> unit
+
 // --- 64-bit Dirty Bitmask & Flat Handle Table (Phase 1 Fast Path) -----------
 
 [<RequireQualifiedAccess>]
@@ -333,10 +337,12 @@ type private VTextureView = {
     LastLayer: uint32
     mutable SurfaceHandle: uint32
     mutable SamplerViewHandle: uint32
+    mutable HasMips: bool
 }
 
 type private VSampler = {
     Handle: uint32
+    NoMipHandle: uint32
     Desc: SamplerDescriptor
 }
 
@@ -604,6 +610,8 @@ module internal DrawBudget =
 
         let objects = Dictionary<uint32, int>() // handle -> object type
         let creates = List<WordSeg>()
+        let createByHandle = Dictionary<uint32, WordSeg>()
+        let emittedInPart = HashSet<uint32>()
         // The latest packet for each (replay order, stage or object type, slot).
         let state = Dictionary<struct (int * int * uint32), WordSeg>()
         let mutable index = emptyWordSeg
@@ -613,6 +621,18 @@ module internal DrawBudget =
         // Offset of the index buffer packet in effect in the last part.
         let mutable boundIndex = -1
         let emptySegs : WordSeg[] = [||]
+
+        let collectRefs (seg: WordSeg) (target: HashSet<uint32>) =
+            let hdr = seg.Array.[seg.Offset]
+            let c = int (hdr &&& 0xFFu)
+            let plen = int (hdr >>> 16)
+            let add h = if h <> 0u then target.Add h |> ignore
+            if c = ContextCmd.SetFramebufferState then
+                for i in 2 .. plen do add seg.Array.[seg.Offset + i]
+            elif c = ContextCmd.BindObject || c = ContextCmd.BindShader then
+                add seg.Array.[seg.Offset + 1]
+            elif c = ContextCmd.SetSamplerViews || c = ContextCmd.BindSamplerStates then
+                for i in 3 .. plen do add seg.Array.[seg.Offset + i]
 
         let mutable pktOff = 0
         while pktOff < words.Length do
@@ -648,6 +668,7 @@ module internal DrawBudget =
                 require (pObjType <= ObjectType.Surface) "unsupported object type"
                 require (Gpu.RbtCompat.dictTryAdd objects (at 1) pObjType) "object handle created twice"
                 creates.Add packet
+                createByHandle.[at 1] <- packet
                 pending.Add packet
             elif cmd = ContextCmd.SetFramebufferState then
                 for i in 2 .. pPayloadLen do
@@ -662,12 +683,12 @@ module internal DrawBudget =
                 require (kind = ObjectType.Blend || kind = ObjectType.Rasterizer ||
                          kind = ObjectType.Dsa || kind = ObjectType.VertexElements) "unsupported object binding"
                 require (isObject kind (at 1)) "unknown pipeline object"
-                setFixed 1 kind "pipeline"
+                set 1 kind 0u
             elif cmd = ContextCmd.BindShader then
                 let handle, stage = at 1, at 2
                 require (stage <= Pipe.ShaderFragment) "unsupported shader stage"
                 require (isObject ObjectType.Shader handle || (handle = 0u && stage = Pipe.ShaderFragment)) "unknown shader"
-                setFixed 2 (int stage) "pipeline"
+                set 2 (int stage) 0u
             elif cmd = ContextCmd.SetViewportState then
                 // virglrenderer interprets viewport depth using the *bound* rasterizer.
                 require (state.ContainsKey(struct (1, ObjectType.Rasterizer, 0u))) "viewport set before the rasterizer"
@@ -687,11 +708,7 @@ module internal DrawBudget =
                     if cmd = ContextCmd.SetSamplerViews then 7, ObjectType.SamplerView else 8, ObjectType.SamplerState
                 require (at 1 <= Pipe.ShaderFragment) "unsupported sampler stage"
                 let stage = int (at 1)
-                let sameLength =
-                    match state.TryGetValue(struct (order, stage, 0u)) with
-                    | true, old -> old.Count = packet.Count
-                    | _ -> true
-                require (at 2 = 0u && sameLength) "partial sampler update"
+                require (at 2 = 0u) "partial sampler update"
                 for i in 3 .. pPayloadLen do
                     require (at i = 0u || isObject kind (at i)) "unknown sampler object"
                 set order stage 0u
@@ -704,12 +721,32 @@ module internal DrawBudget =
                 let indexed = at 4 = 1u
                 require (not indexed || index.Count = 4) "indexed draw without an index buffer"
                 let newIndex = if indexed && boundIndex <> index.Offset then index else emptyWordSeg
+                let extraCreates = List<WordSeg>()
+                if parts.Count > 0 then
+                    let refs = HashSet<uint32>()
+                    for seg in pending do
+                        let c = int (seg.Array.[seg.Offset] &&& 0xFFu)
+                        if c = ContextCmd.CreateObject then
+                            let h = seg.Array.[seg.Offset + 1]
+                            emittedInPart.Add h |> ignore
+                        else collectRefs seg refs
+                    for h in refs do
+                        if not (emittedInPart.Contains h) then
+                            match createByHandle.TryGetValue h with
+                            | true, seg -> extraCreates.Add seg
+                            | _ -> ()
                 let fits =
                     parts.Count > 0 &&
-                    parts.[parts.Count - 1].Count + sizeList pending + newIndex.Count + packet.Count <= maxWords
+                    parts.[parts.Count - 1].Count + sizeList extraCreates + sizeList pending + newIndex.Count + packet.Count <= maxWords
                 let setup =
                     if fits || parts.Count = 0 then
-                        if pending.Count = 0 then emptySegs else pending.ToArray()
+                        if extraCreates.Count = 0 then
+                            if pending.Count = 0 then emptySegs else pending.ToArray()
+                        else
+                            let combined = Array.zeroCreate<WordSeg> (extraCreates.Count + pending.Count)
+                            for i = 0 to extraCreates.Count - 1 do combined.[i] <- extraCreates.[i]
+                            for i = 0 to pending.Count - 1 do combined.[extraCreates.Count + i] <- pending.[i]
+                            combined
                     else
                         let arr = ResizeArray<struct (int * int * uint32) * WordSeg>()
                         for kv in state do arr.Add(kv.Key, kv.Value)
@@ -721,17 +758,29 @@ module internal DrawBudget =
                                 sorted.[j + 1] <- sorted.[j]
                                 j <- j - 1
                             sorted.[j + 1] <- item
-                        let sortedState = Array.init sorted.Length (fun i -> snd sorted.[i])
-                        Array.append (creates.ToArray()) sortedState
+                        let neededHandles = HashSet<uint32>()
+                        for i = 0 to sorted.Length - 1 do collectRefs (snd sorted.[i]) neededHandles
+                        let neededCreates = List<WordSeg>(neededHandles.Count)
+                        for h in neededHandles do
+                            match createByHandle.TryGetValue h with
+                            | true, seg -> neededCreates.Add seg
+                            | _ -> ()
+                        let combined = Array.zeroCreate<WordSeg> (neededCreates.Count + sorted.Length)
+                        for i = 0 to neededCreates.Count - 1 do combined.[i] <- neededCreates.[i]
+                        for i = 0 to sorted.Length - 1 do combined.[neededCreates.Count + i] <- snd sorted.[i]
+                        combined
                 let indexSetup = if fits || not indexed then newIndex else index
                 if not fits then
                     require (parts.Count < maxParts) "too many parts"
                     require (sizeArr setup + indexSetup.Count + packet.Count <= maxWords) "a single draw exceeds the budget"
                     parts.Add(List<uint32>(min maxWords 4096))
+                    emittedInPart.Clear()
                     boundIndex <- -1
                 let part = parts.[parts.Count - 1]
                 for si = 0 to setup.Length - 1 do
                     let segment = setup.[si]
+                    if int (segment.Array.[segment.Offset] &&& 0xFFu) = ContextCmd.CreateObject then
+                        emittedInPart.Add segment.Array.[segment.Offset + 1] |> ignore
                     for wi = 0 to segment.Count - 1 do part.Add segment.Array.[segment.Offset + wi]
                 for wi = 0 to indexSetup.Count - 1 do part.Add indexSetup.Array.[indexSetup.Offset + wi]
                 for wi = 0 to packet.Count - 1 do part.Add packet.Array.[packet.Offset + wi]
@@ -790,6 +839,7 @@ type VirglDevice(transport: IVirglTransport) =
     let mutable imageExt : IVirglImageTransport option = Option.None
     let mutable layerExt : IVirglLayerTransport option = Option.None
     let mutable geomExt : IVirglGeometryTransport option = Option.None
+    let mutable sliceExt : IVirglSliceTransport option = Option.None
     // Wire IDs, scoped to this device's transport and context.
     let mutable nextResId = 1u
     let mutable nextObjHandle = 1u
@@ -813,6 +863,10 @@ type VirglDevice(transport: IVirglTransport) =
     let vbResScratch     = Array.zeroCreate<uint32> 16
     let viewHandlesScratch = Array.zeroCreate<uint32> 32
     let sampHandlesScratch = Array.zeroCreate<uint32> 32
+    let mutable lastVsViewsScratch = Array.zeroCreate<uint32> 16
+    let mutable lastVsSampsScratch = Array.zeroCreate<uint32> 16
+    let mutable lastFsViewsScratch = Array.zeroCreate<uint32> 16
+    let mutable lastFsSampsScratch = Array.zeroCreate<uint32> 16
     let boundBgsArr = Array.zeroCreate<VBindGroup> 8
     let boundVbIds  = Array.zeroCreate<uint64> 16
     let boundVbOffs = Array.zeroCreate<uint64> 16
@@ -933,9 +987,25 @@ type VirglDevice(transport: IVirglTransport) =
     let ensureSamplerView (tex: VTexture) (v: VTextureView) (cb: VirglCommandBuffer) : uint32 =
         if v.SamplerViewHandle = 0u then
             let h = allocObj ()
+            let lastMip =
+                if v.LastMip > v.BaseMip then v.LastMip
+                elif tex.Target = Pipe.Texture2D &&
+                     not (tex.Desc.Usage.HasFlag TextureUsage.RenderAttachment) &&
+                     (tex.VirglFormat = Pipe.FmtB8G8R8A8Unorm || tex.VirglFormat = Pipe.FmtR8G8B8A8Unorm) &&
+                     tex.Desc.Width >= 2u && tex.Desc.Height >= 2u &&
+                     (tex.Desc.Width &&& (tex.Desc.Width - 1u)) = 0u &&
+                     (tex.Desc.Height &&& (tex.Desc.Height - 1u)) = 0u then
+                    let mutable d = max tex.Desc.Width tex.Desc.Height
+                    let mutable lvls = 0u
+                    while d > 1u do
+                        d <- d >>> 1
+                        lvls <- lvls + 1u
+                    lvls
+                else v.LastMip
             cb.CreateSamplerView(h, tex.ResId, textureFormatToVirgl v.Format, tex.Target,
-                                 v.BaseLayer, v.LastLayer, v.BaseMip, v.LastMip, Pipe.SwizzleIdentityRgba)
+                                 v.BaseLayer, v.LastLayer, v.BaseMip, lastMip, Pipe.SwizzleIdentityRgba)
             v.SamplerViewHandle <- h
+            v.HasMips <- lastMip > v.BaseMip
         v.SamplerViewHandle
 
     /// Bind exactly the uniform bytes that `shader` can read using flat precomputed specs.
@@ -1218,6 +1288,19 @@ type VirglDevice(transport: IVirglTransport) =
         let mutable lastStencilBack = 0uy
         let mutable boundBgMask = 0u
         let mutable boundVbMask = 0u
+        let mutable lastVsViewsLen = -1
+        let mutable lastVsSampsLen = -1
+        let mutable lastFsViewsLen = -1
+        let mutable lastFsSampsLen = -1
+        let arrEqualN (a: uint32[]) (aLen: int) (b: uint32[]) (bLen: int) =
+            if aLen <> bLen then false
+            else
+                let mutable eq = true
+                let mutable i = 0
+                while eq && i < bLen do
+                    if a.[i] <> b.[i] then eq <- false
+                    i <- i + 1
+                eq
         let setStencilRefs (front: byte) (back: byte) =
             if not stencilRefsSet || front <> lastStencilFront || back <> lastStencilBack then
                 stencilRefsSet <- true
@@ -1248,7 +1331,9 @@ type VirglDevice(transport: IVirglTransport) =
                         let ts = texSpecs.[ti]
                         let isCube = ts.IsCube
                         let mutable viewIsCube = false
+                        let mutable viewHasMips = false
                         let mutable cubeSamplerValid = false
+                        let mutable boundSampler : VSampler = Unchecked.defaultof<VSampler>
                         let mutable m = boundBgMask
                         let mutable gi = 0
                         while m <> 0u do
@@ -1260,15 +1345,20 @@ type VirglDevice(transport: IVirglTransport) =
                                     let t = textures.[v.TexId]
                                     viewIsCube <- (t.Target = Pipe.TextureCube)
                                     vArr.[ts.Slot] <- ensureSamplerView t v cb
+                                    viewHasMips <- v.HasMips
                                 | _ -> ()
                                 match tryGetBgEntry bg ts.SampBinding with
                                 | ValueSome (CombinedImageSamplerBinding(_, gs) | SamplerBinding gs) ->
                                     let s = samplers.[gs.Id]
                                     if isCube then cubeSamplerValid <- CubeRules.validSampler s.Desc
-                                    sArr.[ts.Slot] <- s.Handle
+                                    boundSampler <- s
                                 | _ -> ()
                             m <- m >>> 1
                             gi <- gi + 1
+                        if not (isNull (box boundSampler)) then
+                            sArr.[ts.Slot] <-
+                                if isCube || not viewHasMips then boundSampler.NoMipHandle
+                                else boundSampler.Handle
                         if vArr.[ts.Slot] = 0u || ((isCube || ts.TexBinding <> ts.SampBinding) && sArr.[ts.Slot] = 0u) then
                             invalidOp "Missing VirGL texture or sampler binding"
                         if isCube <> viewIsCube then
@@ -1277,8 +1367,28 @@ type VirglDevice(transport: IVirglTransport) =
                         if isCube && not cubeSamplerValid then
                             invalidOp ("VirGL cube sampler binding " + string ts.SampBinding + " must use nearest or linear filtering and clamp to edge")
                         ti <- ti + 1
-                    cb.SetSamplerViewsSlice(shaderType, 0u, vArr, texCount)
-                    cb.BindSamplerStatesSlice(shaderType, 0u, sArr, texCount)
+                    if shaderType = Pipe.ShaderVertex then
+                        if not (arrEqualN lastVsViewsScratch lastVsViewsLen vArr texCount) then
+                            cb.SetSamplerViewsSlice(shaderType, 0u, vArr, texCount)
+                            if lastVsViewsScratch.Length < texCount then lastVsViewsScratch <- Array.zeroCreate<uint32> texCount
+                            for k = 0 to texCount - 1 do lastVsViewsScratch.[k] <- vArr.[k]
+                            lastVsViewsLen <- texCount
+                        if not (arrEqualN lastVsSampsScratch lastVsSampsLen sArr texCount) then
+                            cb.BindSamplerStatesSlice(shaderType, 0u, sArr, texCount)
+                            if lastVsSampsScratch.Length < texCount then lastVsSampsScratch <- Array.zeroCreate<uint32> texCount
+                            for k = 0 to texCount - 1 do lastVsSampsScratch.[k] <- sArr.[k]
+                            lastVsSampsLen <- texCount
+                    else
+                        if not (arrEqualN lastFsViewsScratch lastFsViewsLen vArr texCount) then
+                            cb.SetSamplerViewsSlice(shaderType, 0u, vArr, texCount)
+                            if lastFsViewsScratch.Length < texCount then lastFsViewsScratch <- Array.zeroCreate<uint32> texCount
+                            for k = 0 to texCount - 1 do lastFsViewsScratch.[k] <- vArr.[k]
+                            lastFsViewsLen <- texCount
+                        if not (arrEqualN lastFsSampsScratch lastFsSampsLen sArr texCount) then
+                            cb.BindSamplerStatesSlice(shaderType, 0u, sArr, texCount)
+                            if lastFsSampsScratch.Length < texCount then lastFsSampsScratch <- Array.zeroCreate<uint32> texCount
+                            for k = 0 to texCount - 1 do lastFsSampsScratch.[k] <- sArr.[k]
+                            lastFsSampsLen <- texCount
 
             if rp.UsesStencil && not stencilRefsSet then setStencilRefs 0uy 0uy
             if ((dirty &&& (VirglDirty.Ubo ||| VirglDirty.Samplers ||| VirglDirty.Pipeline)) <> 0UL) || lastBgPipeId <> curPipeId then
@@ -1536,6 +1646,9 @@ type VirglDevice(transport: IVirglTransport) =
         layerExt <- layer
         geomExt <- geom
 
+    member _.SetSliceExtension(slice: IVirglSliceTransport option) : unit =
+        sliceExt <- slice
+
     static member CreateDirect
         (transport: IVirglTransport,
          image: IVirglImageTransport option,
@@ -1638,7 +1751,10 @@ type VirglDevice(transport: IVirglTransport) =
             renderPipes.Iter (fun _ p -> releasePipeline p)
             computePipes.Iter (fun _ p -> releaseShader p.Cs)
             shaders.Iter (fun _ s -> releaseShader s)
-            samplers.Iter (fun _ s -> pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle))
+            samplers.Iter (fun _ s ->
+                pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
+                if s.NoMipHandle <> 0u && s.NoMipHandle <> s.Handle then
+                    pendingCmds.DestroyObject(ObjectType.SamplerState, s.NoMipHandle))
             renderPipes.Clear()
             computePipes.Clear()
             shaders.Clear()
@@ -1671,6 +1787,61 @@ type VirglDevice(transport: IVirglTransport) =
                 let n = uint32 len
                 transport.UploadResource(bo.ResId, 0u, uint32 offset, 0u, 0u, n, 1u, 1u, n, data)
             | ValueNone -> ()
+
+#if RBT
+    interface ISliceTransferRbt with
+        member _.WriteBufferSlice(buf, dstOffset, data, srcOffset, srcLength) =
+            if srcLength > 0 then
+                match buffers.TryFind buf.Id with
+                | ValueSome bo ->
+                    if dstOffset > bo.Size || uint64 srcLength > bo.Size - dstOffset || srcOffset < 0 || srcOffset + srcLength > data.Length then
+                        invalidArg "dstOffset" "VirGL write slice out of bounds"
+                    waitForSubmission ()
+                    match sliceExt with
+                    | Some sl ->
+                        sl.UploadSlice(bo.ResId, uint32 dstOffset, 0u, 0u, uint32 srcLength, 1u, uint32 srcLength, data, srcOffset, srcLength)
+                    | Option.None ->
+                        let copy = if srcOffset = 0 && srcLength = data.Length then data else Array.sub data srcOffset srcLength
+                        transport.UploadResource(bo.ResId, 0u, uint32 dstOffset, 0u, 0u, uint32 srcLength, 1u, 1u, uint32 srcLength, copy)
+                | ValueNone -> ()
+
+        member _.WriteTextureSlice(tex, data, srcOffset, srcLength, rowStride, width, height) =
+            match textures.TryFind tex.Id with
+            | ValueSome t when t.Target = Pipe.TextureCube ->
+                invalidArg "tex" "VirGL cube textures can only be written with WriteTextureLayer"
+            | ValueSome t when width > 0u && height > 0u ->
+                let row = uint64 width * uint64 (bytesPerTexel t.Desc.Format)
+                let pitch = if rowStride = 0u then row else uint64 rowStride
+                if width > t.Desc.Width || height > t.Desc.Height || pitch < row || row > uint64 srcLength ||
+                   uint64 (height - 1u) > (uint64 srcLength - row) / pitch || srcOffset < 0 || srcOffset + srcLength > data.Length then
+                    invalidArg "data" "VirGL texture slice write out of bounds"
+                waitForSubmission ()
+                match sliceExt with
+                | Some sl ->
+                    sl.UploadSlice(t.ResId, 0u, 0u, 0u, width, height, uint32 pitch, data, srcOffset, srcLength)
+                | Option.None ->
+                    let copy = if srcOffset = 0 && srcLength = data.Length then data else Array.sub data srcOffset srcLength
+                    transport.UploadResource(t.ResId, 0u, 0u, 0u, 0u, width, height, 1u, uint32 pitch, copy)
+            | _ -> ()
+
+        member _.WriteTextureLayerSlice(texture, layer, data, srcOffset, srcLength, offset, pitch, x, y, width, height) =
+            match textures.TryFind texture.Id with
+            | ValueNone -> invalidArg "texture" "Unknown or destroyed VirGL texture"
+            | ValueSome t ->
+                if not (CubeRules.validWrite t.Desc layer (uint64 srcLength) offset pitch x y width height) || srcOffset < 0 || srcOffset + srcLength > data.Length then
+                    invalidArg "data" "Invalid VirGL texture layer slice write"
+                waitForSubmission ()
+                match layerExt with
+                | Some layers ->
+                    layers.UploadLayer(t.ResId, layer, data, uint64 srcOffset + offset, pitch, x, y, width, height)
+                | Option.None ->
+                    let texel = uint32 (bytesPerTexel t.Desc.Format)
+                    let row = int (width * texel)
+                    let packed = Array.zeroCreate<byte> (row * int height)
+                    for i in 0 .. int height - 1 do
+                        Array.blit data (srcOffset + int (offset + uint64 i * uint64 pitch)) packed (i * row) row
+                    transport.UploadResource(t.ResId, 0u, x, y, layer, width, height, 1u, uint32 row, packed)
+#endif
 
     interface IGpuDevice with
         member _.DeviceName = "VirGL (" + transport.DeviceName + ")"
@@ -1860,7 +2031,7 @@ type VirglDevice(transport: IVirglTransport) =
                 TexId = tex.Id; Format = defaultArg desc.Format t.Desc.Format
                 BaseMip = desc.BaseMipLevel; LastMip = desc.BaseMipLevel + mipCount - 1u
                 BaseLayer = desc.BaseArrayLayer; LastLayer = desc.BaseArrayLayer + layerCount - 1u
-                SurfaceHandle = 0u; SamplerViewHandle = 0u
+                SurfaceHandle = 0u; SamplerViewHandle = 0u; HasMips = false
             }
             { Id = id }
 
@@ -1873,22 +2044,40 @@ type VirglDevice(transport: IVirglTransport) =
 
         member _.CreateSampler(desc) =
             let id = allocId ()
-            let h = allocObj ()
-            // Every VirglDevice / Gpu/1 texture has MipLevelCount = 1 (LastLevel = 0).
-            // Using MipFilterNone + maxLod = 0.0f ensures OpenGL never marks a single-mip
-            // texture (especially trilinear-sampled skybox cubemaps) as mipmap-incomplete black.
+            let noMipH = allocObj ()
+            // Single-mip / cubemap / D3DTEXF_NONE (MaxAnisotropy = 0.0f) sampler: maxLod = 0.0f.
             pendingCmds.CreateSamplerState(
-                h,
+                noMipH,
                 addressModeToPipe desc.AddressModeU,
                 addressModeToPipe desc.AddressModeV,
                 addressModeToPipe desc.AddressModeW,
                 filterModeToPipe desc.MinFilter,
                 filterModeToPipe desc.MagFilter,
                 Pipe.MipFilterNone,
-                uint32 (max 1.0f desc.MaxAnisotropy),
+                1u,
                 desc.Compare,
                 maxLod = 0.0f)
-            samplers.[id] <- { Handle = h; Desc = desc }
+            let h =
+                if desc.MaxAnisotropy = 0.0f then noMipH
+                else
+                    let mh = allocObj ()
+                    let mipFilter =
+                        match desc.MipmapFilter with
+                        | FilterMode.Nearest -> Pipe.MipFilterNearest
+                        | FilterMode.Linear -> Pipe.MipFilterLinear
+                    pendingCmds.CreateSamplerState(
+                        mh,
+                        addressModeToPipe desc.AddressModeU,
+                        addressModeToPipe desc.AddressModeV,
+                        addressModeToPipe desc.AddressModeW,
+                        filterModeToPipe desc.MinFilter,
+                        filterModeToPipe desc.MagFilter,
+                        mipFilter,
+                        uint32 (max 1.0f desc.MaxAnisotropy),
+                        desc.Compare,
+                        maxLod = 1000.0f)
+                    mh
+            samplers.[id] <- { Handle = h; NoMipHandle = noMipH; Desc = desc }
             { Id = id }
 
         member _.DestroySampler(smp) =
@@ -1896,6 +2085,8 @@ type VirglDevice(transport: IVirglTransport) =
             | ValueSome s ->
                 samplers.Remove smp.Id |> ignore
                 pendingCmds.DestroyObject(ObjectType.SamplerState, s.Handle)
+                if s.NoMipHandle <> 0u && s.NoMipHandle <> s.Handle then
+                    pendingCmds.DestroyObject(ObjectType.SamplerState, s.NoMipHandle)
             | ValueNone -> ()
 
         member _.CreateShaderModule(desc) =

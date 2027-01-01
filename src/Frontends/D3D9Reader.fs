@@ -174,11 +174,20 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     let load (offset:Value) =
         usesConstants <- true
         e.Value(F32,fun v -> Instr.LoadUniformOffset(v,Scalar F32,0,constantBinding,offset.Id))
+    let loadVec4 (offset:Value) =
+        usesConstants <- true
+        e.Value(F32,fun v -> Instr.LoadUniformOffset(v,float4,0,constantBinding,offset.Id))
+    let vec4Const (a:float32) (b:float32) (c:float32) (d:float32) =
+        e.Value(F32,fun v -> Instr.Const(v,float4,CVec [CF32 a; CF32 b; CF32 c; CF32 d]))
+    let selectVec4 (cnd:Value) (a:Value) (b:Value) =
+        e.Value(F32,fun v -> Instr.Select(v,float4,cnd.Id,a.Id,b.Id))
     let mutable loopCounter : Value voption = ValueNone // aL
-    // Per relative operand: row validity, byte offset, and whether each DEF
-    // constant (which shadows the bound file) is selected. Shared by its lanes,
-    // but only within one instruction, so that the values dominate their uses.
-    let addresses = Dictionary<struct(int*struct(Reg*int)),struct(Value*Value*struct(Value*float32[]) list)>()
+    let constCache = Dictionary<int, Value>()
+    let mutable constScope : List<int> = List<int>()
+    // Per relative operand: resolved vec4 row (range-checked and DEF-shadowed).
+    // Kept across straight-line instructions in the same basic block until a0 is written
+    // or control flow changes, so position/normal/tangent share the same load.
+    let addresses = Dictionary<struct(int*struct(Reg*int)),Value>()
     let relativeRow index (relative:struct(Reg*int)) =
         let key = struct(index,relative)
         match addresses.TryGetValue key with
@@ -197,23 +206,30 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             let valid = e.Lt(e.Select(e.Ge(row,zero),row,count),count)
             let safe = e.Convert(U32,UnOp.FToU,e.Select(valid,row,zero))
             let offset = e.Mul(safe,e.Uint 16u)
-            usesConstants <- true
-            let data = e.Value(F32,fun v -> Instr.LoadUniformOffset(v,float4,0,constantBinding,offset.Id))
-            let shadows = [for KeyValue(i,values) in floats -> struct(e.Eq(row,e.Float(float32 i)),values)]
-            let address = struct(valid,data,shadows)
-            addresses.Add(key,address)
-            address
+            let data = loadVec4 offset
+            let mutable v = selectVec4 valid data (vec4Const 0f 0f 0f 0f)
+            for KeyValue(i,values) in floats do
+                let hit = e.Eq(row,e.Float(float32 i))
+                v <- selectVec4 hit (vec4Const values[0] values[1] values[2] values[3]) v
+            addresses.Add(key,v)
+            v
     let constant (s:Source) channel =
         match s.Relative with
         | ValueNone ->
             match floats.TryGetValue s.Index with
             | true,values -> e.Float(values[channel])
-            | _ -> load (e.Uint(uint32 (16*s.Index + 4*channel)))
+            | _ ->
+                let ckey = s.Index * 4 + channel
+                match constCache.TryGetValue ckey with
+                | true, v -> v
+                | _ ->
+                    let v = load (e.Uint(uint32 (16*s.Index + 4*channel)))
+                    constCache.[ckey] <- v
+                    constScope.Add ckey
+                    v
         | ValueSome relative ->
-            let struct(valid,data,shadows) = relativeRow s.Index relative
-            let mutable x = e.Select(valid,e.Extract(data.Id,channel),e.Float 0f)
-            for struct(hit,values) in shadows do x <- e.Select(hit,e.Float(values[channel]),x)
-            x
+            let v = relativeRow s.Index relative
+            e.Extract(v.Id, channel)
     let read (s:Source) lane : Value =
         let channel = s.Channel lane
         let x =
@@ -535,11 +551,16 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
     // region. Each loop owns a join of its break edges.
     let rec block depth loops (exits:Set<int> option ref option) : int =
         check (depth <= 64) "control flow nesting limit exceeded"
+        let prevScope = constScope
+        let localScope = List<int>()
+        constScope <- localScope
+        addresses.Clear()
         let mutable stop = -1
         while stop < 0 do
             let token = cursor.Opcode()
-            addresses.Clear()
             let opcode,control = bits 0 0xffff token,bits 16 255 token
+            if opcode = 46 || opcode = 25 || opcode = 26 || opcode = 27 || opcode = 38 || opcode = 40 || opcode = 41 || opcode = 45 || opcode = 96 then
+                addresses.Clear()
             // An end token closing main counts; one after main's ret is not read here.
             instructions <- instructions+1
             check (instructions <= maxInstructions) "too many instructions"
@@ -575,6 +596,9 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
             | 95 when sm3 -> sample depth opcode control
             | _ -> alu opcode
             cursor.Done()
+        for k in localScope do constCache.Remove k |> ignore
+        constScope <- prevScope
+        addresses.Clear()
         stop
     // call l# or callnz l#, [!]b# or [!]p0.c. The callee works on the caller's
     // registers and aL. It counts towards the caller's loop nesting, but cannot
@@ -698,7 +722,13 @@ let private lower (fog:PixelFog voption) fogDepth (bytes:byte[]) : Kernel =
                 let x = get file index i
                 // vs_2_0 colors and fog are clamped per vertex, before interpolation.
                 // Clamping in the pixel shader instead would change the gradient.
-                if file = Reg.AttrOut || slot = fogSlot && not pixel then e.Saturate x else x
+                if file = Reg.AttrOut || slot = fogSlot && not pixel then e.Saturate x
+                elif pixel && slot >= 0 then
+                    // Sanitize NaN -> 0 and clamp +-Inf HDR spikes on pixel outputs to prevent white sparkles.
+                    let finite = e.Eq(x, x)
+                    let clamped = e.Bin(BinOp.Max, e.Bin(BinOp.Min, x, e.Float 65504f), e.Float -65504f)
+                    e.Select(finite, clamped, e.Float 0f)
+                else x
             else e.Float(if i = 3 then 1f else 0f)
         if slot = depthSlot then e.Add(Instr.StoreBuiltin(Builtin.FragDepth,(channel 0).Id))
         else

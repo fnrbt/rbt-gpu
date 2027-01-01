@@ -473,6 +473,23 @@ type ISliceTransferDevice =
         y: uint32 *
         width: uint32 *
         height: uint32 -> unit
+#else
+/// Zero-copy slice transfer for freestanding RBT-OS (no ReadOnlyMemory/Span needed).
+type ISliceTransferRbt =
+    abstract WriteBufferSlice : GpuBuffer * dstOffset: uint64 * data: byte[] * srcOffset: int * srcLength: int -> unit
+    abstract WriteTextureSlice : GpuTexture * data: byte[] * srcOffset: int * srcLength: int * rowStride: uint32 * width: uint32 * height: uint32 -> unit
+    abstract WriteTextureLayerSlice :
+        texture: GpuTexture *
+        layer: uint32 *
+        data: byte[] *
+        srcOffset: int *
+        srcLength: int *
+        offset: uint64 *
+        pitch: uint32 *
+        x: uint32 *
+        y: uint32 *
+        width: uint32 *
+        height: uint32 -> unit
 #endif
 
 /// Optional ownership-transfer writer implemented by Render/1 Client devices:

@@ -77,14 +77,32 @@ let lowerAlu (e:Emitter) pixel major minor (source:unit -> Source) (dest:unit ->
     let fp (x:float32) = e.Float x
     let sub x y = e.Bin(BinOp.Sub,x,y)
     let abs x = e.Un(UnOp.Abs,x)
-    // D3D9 defines rcp, rsq and log of zero as +-FLT_MAX rather than infinity.
-    let guarded atZero (x:Value) (result:Value) = e.Select(e.Eq(x,fp 0f),fp atZero,result)
-    let rsqrt x = guarded Single.MaxValue x (e.Un(UnOp.Rsqrt,x))
-    let log2 x =
-        let x = abs x
-        guarded Single.MinValue x (e.Un(UnOp.Log2,x))
-    // Guard y = 0 explicitly so pow(0, 0) = 1 without multiplying 0 by -FLT_MAX or -Inf.
-    let power x y = e.Select(e.Eq(y,fp 0f),fp 1f,e.Un(UnOp.Exp2,e.Mul(y,log2 x)))
+    // Guard transcendental & reciprocal ops against 0, denormals (Intel EU FTZ),
+    // negative bases, and NaN/Inf explosions that produce bright white specular/foliage sparkles.
+    let eps = fp 1e-6f
+    let safeRecip (x:Value) =
+        let ax = abs x
+        let safeDenom = e.Select(e.Ge(ax, eps), x, e.Select(e.Lt(x, fp 0f), fp -1e-6f, eps))
+        e.Un(UnOp.Rcp, safeDenom)
+    let rsqrt (x:Value) =
+        let ax = abs x
+        let safe = e.Select(e.Ge(ax, eps), ax, eps)
+        e.Un(UnOp.Rsqrt, safe)
+    let log2 (x:Value) =
+        let ax = abs x
+        let safe = e.Select(e.Ge(ax, eps), ax, eps)
+        e.Un(UnOp.Log2, safe)
+    // D3D9 POW(x, y) = |x|^y with pow(x, 0) = 1, pow(0, y > 0) = 0, and clamped exponent
+    // to [-126, 20] so specular/lighting pow never overflows to +Inf or produces NaN sparkles.
+    let power (x:Value) (y:Value) =
+        let ax = abs x
+        let rawExp = e.Mul(y, log2 ax)
+        let lo, hi = fp -126f, fp 20f
+        let clampedExp = e.Select(e.Ge(rawExp, lo), e.Bin(BinOp.Min, rawExp, hi), lo)
+        let zeroBase = e.Lt(ax, eps)
+        let posExp = e.Lt(fp 0f, y)
+        let val0 = e.Select(e.Bin(BinOp.And, zeroBase, posExp), fp 0f, e.Un(UnOp.Exp2, clampedExp))
+        e.Select(e.Eq(y, fp 0f), fp 1f, val0)
     let dot width a b =
         let mutable sum = e.Mul(read a 0,read b 0)
         for i in 1..width-1 do sum <- e.Add(sum,e.Mul(read a i,read b i))
@@ -113,8 +131,8 @@ let lowerAlu (e:Emitter) pixel major minor (source:unit -> Source) (dest:unit ->
         | 3 -> pair sub
         | 4 -> triple (fun a b c -> e.Add(e.Mul(a,b),c))
         | 5 -> pair (fun a b -> e.Mul(a,b))
-        | 6 -> single (fun x -> guarded Single.MaxValue x (e.Un(UnOp.Rcp,x)))
-        | 7 -> single (fun x -> rsqrt (abs x))
+        | 6 -> single safeRecip
+        | 7 -> single rsqrt
         | 8 | 9 ->
             let a,b = source(),source()
             splat (dot (opcode-5) a b)
@@ -176,12 +194,13 @@ let lowerAlu (e:Emitter) pixel major minor (source:unit -> Source) (dest:unit ->
                 let positive = e.Select(e.Lt(fp 0f,x),fp 1f,fp 0f)
                 e.Select(e.Lt(x,fp 0f),fp -1f,positive))
         | 35 -> map abs
-        | 36 -> // nrm: w is scaled by the same xyz length; zero-length vectors yield 0 instead of 0 * FLT_MAX / NaN.
+        | 36 -> // nrm: w is scaled by the same xyz length; near-zero/denormal/NaN vectors yield 0 instead of 0 * Inf / NaN.
             let a = source()
             let len2 = dot 3 a a
-            let zero = e.Eq(len2,fp 0f)
-            let scale = e.Select(zero,fp 0f,e.Un(UnOp.Rsqrt,len2))
-            each (fun i -> e.Select(zero,fp 0f,e.Mul(read a i,scale)))
+            let valid = e.Ge(len2, fp 1e-12f)
+            let safeLen2 = e.Select(valid, len2, fp 1f)
+            let scale = e.Select(valid, e.Un(UnOp.Rsqrt, safeLen2), fp 0f)
+            each (fun i -> e.Select(valid, e.Mul(read a i, scale), fp 0f))
         | 37 -> // sincos
             check (d.Mask &&& 12 = 0) "sincos can only write x and y"
             let a = source()

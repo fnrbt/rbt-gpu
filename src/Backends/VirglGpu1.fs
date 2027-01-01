@@ -122,9 +122,9 @@ let private maxDescriptors = 16
 // With geometry leases, a submission can have more descriptors if the driver allows.
 // The additional ones must be persistent textures: at most 16 can be anything else,
 // which includes every buffer, leased or not, and every scratch texture.
-let private maxScopedDescriptors = 128
-let private maxTransientDescriptors = 16
-let private maxStreamWords = 16376
+let private maxScopedDescriptors = 512
+let private maxTransientDescriptors = 128
+let private maxStreamWords = 65504
 let private pageAlign (size: int) = (int64 size + 4095L) &&& ~~~4095L
 
 /// The descriptors per submission that the driver behind a scoped capability accepts,
@@ -166,6 +166,30 @@ let private copyWords dst dstX dstY dstLayer src srcX srcY width height =
     cb.ToArray()
 let private copyWordCount = 14
 
+let private isMipmapped (d: VirglResourceDesc) =
+    d.Target = Pipe.Texture2D &&
+    (d.Format = Pipe.FmtB8G8R8A8Unorm || d.Format = Pipe.FmtR8G8B8A8Unorm) &&
+    d.Width >= 2u && d.Height >= 2u &&
+    (d.Width &&& (d.Width - 1u)) = 0u && (d.Height &&& (d.Height - 1u)) = 0u
+
+let private genMipWords (id: uint32) (d: VirglResourceDesc) : uint32[] =
+    if not (isMipmapped d) then Array.empty
+    else
+        let cb = VirglCommandBuffer()
+        let mutable sw = d.Width
+        let mutable sh = d.Height
+        let mutable lvl = 1u
+        while sw > 1u || sh > 1u do
+            let dw = if sw > 1u then sw >>> 1 else 1u
+            let dh = if sh > 1u then sh >>> 1 else 1u
+            cb.Blit(0xFu, 1u, false, 0u, 0u, 0u, 0u,
+                    id, lvl, d.Format, 0u, 0u, 0u, dw, dh, 1u,
+                    id, lvl - 1u, d.Format, 0u, 0u, 0u, sw, sh, 1u)
+            sw <- dw
+            sh <- dh
+            lvl <- lvl + 1u
+        cb.ToArray()
+
 /// A cached texture that can be evicted. Release goes through the transport that
 /// owns it and returns 0 on success. Only valid while holding that owner's gate.
 type private Victim = { Bytes: int64; Release: unit -> int }
@@ -176,8 +200,8 @@ type private Victim = { Bytes: int64; Release: unit -> int }
 /// Lock order: a transport's own gate, then `gate`, which is only ever held for
 /// bookkeeping. Gates of other transports are only tried, never waited for.
 module private Persistent =
-    let maxSlots = 512
-    let maxBytes = 512L * 1024L * 1024L
+    let maxSlots = 4096
+    let maxBytes = 2048L * 1024L * 1024L
     let gate = obj ()
     let mutable slots = 0
     let mutable bytes = 0L
@@ -266,10 +290,10 @@ module private Persistent =
 /// Budget for geometry leases, separate from that for textures. Every lease counts
 /// until its release succeeds. Only the keys are shared with `Persistent`.
 module private LeaseBudget =
-    let maxOwnSlots = 104
-    let maxOwnBytes = 48L * 1024L * 1024L
-    let private maxSlots = 112
-    let private maxBytes = 64L * 1024L * 1024L
+    let maxOwnSlots = 2048
+    let maxOwnBytes = 256L * 1024L * 1024L
+    let private maxSlots = 2048
+    let private maxBytes = 384L * 1024L * 1024L
     // Process-wide totals. Like Persistent.gate, only ever held for bookkeeping.
     let private gate = obj ()
     let mutable private slots = 0
@@ -306,6 +330,9 @@ type private Resource = {
     Size: int
     // CPU contents; empty if there are none. When present they are current.
     mutable Data: byte[]
+    // Optional zero-copy slice within Data (for transient buffer uploads).
+    mutable DataOff: int
+    mutable DataLen: int
     // The rest is for image mode only. Key is zero without persistent storage.
     // With a key and no Data, the contents are only on the GPU. With both, the
     // storage is a cache of Data that can be released at any time.
@@ -332,10 +359,12 @@ type private Bound = {
     Resource: Resource
     Persistent: bool
     Upload: byte[]
+    UploadOff: int
+    UploadLen: int
 }
 
 let private createResource desc format size =
-    { Desc = desc; Format = format; Size = size; Data = Array.empty
+    { Desc = desc; Format = format; Size = size; Data = Array.empty; DataOff = 0; DataLen = 0
       Key = 0; Storage = StorageState.Absent; Image = ImageState.NotRendered
       Dirty = struct (0u, 0u, 0u, 0u); Undefined = false; LastUse = 0L; Withdrawn = false
       Faces = if isCube desc then Array.zeroCreate 6 else Array.empty }
@@ -420,42 +449,64 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
 
     let isGpuOnly (r: Resource) = r.Key <> 0 && r.Data.Length = 0
 
+    let mutable sliceSubmit : (uint32[] -> uint32[] -> int -> byte[][] -> int[] -> int[] -> int -> byte[] -> int) option = Option.None
+
     /// Submit and check the status. Returns a ticket if image mode selects a
     /// resource with `index` and `readback` is empty, otherwise zero.
-    let send (bindings: Bound[]) (commands: uint32[]) (index: int) (readback: byte[]) =
+    let sendRange (bindings: Bound[]) (commands: uint32[]) (cmdLen: int) (index: int) (readback: byte[]) =
         let descriptors = Array.zeroCreate<uint32> (9 * bindings.Length)
-        // Leases carry their contents only once, even if a stream is sent in pieces.
-        let uploads =
-            bindings |> Array.map (fun b ->
-                if b.Persistent && b.Resource.Storage = StorageState.Present then Array.empty else b.Upload)
+        let n = bindings.Length
+        let uploads = Array.zeroCreate<byte[]> n
+        let uploadOffs = Array.zeroCreate<int> n
+        let uploadLens = Array.zeroCreate<int> n
         let mutable offset = 0u
-        for i = 0 to bindings.Length - 1 do
+        for i = 0 to n - 1 do
             let b = bindings.[i]
             let d = b.Resource.Desc
             let pos = 9*i
+            let isPres = b.Persistent && b.Resource.Storage = StorageState.Present
+            if isPres || b.UploadLen = 0 then
+                uploads.[i] <- Array.empty
+                uploadOffs.[i] <- 0
+                uploadLens.[i] <- 0
+            else
+                uploads.[i] <- b.Upload
+                uploadOffs.[i] <- b.UploadOff
+                uploadLens.[i] <- b.UploadLen
             descriptors.[pos] <- b.Id
             descriptors.[pos+1] <- d.Target
             descriptors.[pos+2] <- b.Resource.Format
-            // The driver only creates, and zeroes, persistent 2D color storage as a render
-            // target. Whether a texture may be rendered to still depends on d.Bind. For
-            // cube maps the driver adds that usage itself.
             descriptors.[pos+3] <- if b.Persistent && d.Target = Pipe.Texture2D && not (isDepth d.Format) then d.Bind ||| Pipe.BindRenderTarget else d.Bind
             descriptors.[pos+4] <- d.Width
             descriptors.[pos+5] <- d.Height
             descriptors.[pos+6] <- uint32 b.Resource.Size
             descriptors.[pos+7] <- if b.Persistent then uint32 (-b.Resource.Key) else offset
-            descriptors.[pos+8] <- uint32 uploads.[i].Length
-            offset <- offset + uint32 uploads.[i].Length
-            // Any failure, even an exception, leaves every lease used here in doubt.
-            // It then has to be released, and is never bound again.
+            descriptors.[pos+8] <- uint32 uploadLens.[i]
+            offset <- offset + uint32 uploadLens.[i]
             if b.Persistent && (d.Target = Pipe.Buffer || b.Resource.Storage = StorageState.Absent) then
                 b.Resource.Storage <- StorageState.Unknown
-        let status = submit descriptors commands uploads index readback
+        let status =
+            match sliceSubmit with
+            | Some ss -> ss descriptors commands cmdLen uploads uploadOffs uploadLens index readback
+            | Option.None ->
+                let flatUploads =
+                    Array.init n (fun i ->
+                        let u = uploads.[i]
+                        let o = uploadOffs.[i]
+                        let l = uploadLens.[i]
+                        if l = 0 then Array.empty
+                        elif o = 0 && l = u.Length then u
+                        else Array.sub u o l)
+                let cmdArr = if cmdLen = commands.Length then commands else Array.sub commands 0 cmdLen
+                submit descriptors cmdArr flatUploads index readback
         if (if imageMode && index >= 0 && readback.Length = 0 then status <= 0 else status <> 0) then
             invalidOp ("Gpu/1 submit3d failed (" + string status + ")")
         for b in bindings do
             if b.Persistent then b.Resource.Storage <- StorageState.Present
         status
+
+    let send (bindings: Bound[]) (commands: uint32[]) (index: int) (readback: byte[]) =
+        sendRange bindings commands commands.Length index readback
 
     /// A 2D texture that lasts one call and carries tightly packed pixels for `r`. The
     /// protocol has no direct upload to a persistent texture, only copies from these.
@@ -465,14 +516,36 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         { Id = id
           Resource = createResource desc r.Format pixels.Length
           Persistent = false
-          Upload = pixels }
+          Upload = pixels
+          UploadOff = 0
+          UploadLen = pixels.Length }
+
+    /// Call whenever a texture stops being evictable by other transports.
+    let withdrawIfEmpty () =
+        let mutable allWithdrawn = true
+        for r in cached.Values do
+            if not r.Withdrawn then allWithdrawn <- false
+        if allWithdrawn then Persistent.withdraw ownerGate
 
     /// Copy tightly packed pixels into a layer of a persistent texture, in its own submission.
     let copyInto id (r: Resource) x y layer width height (pixels: byte[]) =
         let bindings =
-            [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty }
+            [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty; UploadOff = 0; UploadLen = 0 }
                staging scratchId r width height pixels |]
-        send bindings (copyWords id x y layer scratchId 0u 0u width height) (-1) Array.empty |> ignore
+        let baseWords = copyWords id x y layer scratchId 0u 0u width height
+        let mips =
+            if layer = 0u && isMipmapped r.Desc && (r.Desc.Bind &&& Pipe.BindRenderTarget) = 0u then
+                genMipWords id r.Desc
+            else Array.empty
+        let words =
+            if mips.Length = 0 then baseWords
+            else Array.append baseWords mips
+        send bindings words (-1) Array.empty |> ignore
+        if not (isCube r.Desc) && r.Key <> 0 && r.Storage = StorageState.Present then
+            r.Data <- Array.empty
+            r.DataOff <- 0
+            r.DataLen <- 0
+            if cached.Remove id then withdrawIfEmpty ()
 
     /// Copy a nonempty region of a persistent 8-bit color texture into a texture
     /// that lasts one call, and select that as the output. Fills `readback` with
@@ -481,8 +554,8 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         let output =
             createResource { r.Desc with Bind = Pipe.BindRenderTarget; Width = width; Height = height } r.Format (int (width * height * 4u))
         let bindings =
-            [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty }
-               { Id = scratchId; Resource = output; Persistent = false; Upload = Array.empty } |]
+            [| { Id = id; Resource = r; Persistent = true; Upload = Array.empty; UploadOff = 0; UploadLen = 0 }
+               { Id = scratchId; Resource = output; Persistent = false; Upload = Array.empty; UploadOff = 0; UploadLen = 0 } |]
         send bindings (copyWords scratchId 0u 0u 0u id x y width height) 1 readback
 
     let getDirty (r: Resource) layer = if r.Faces.Length = 0 then r.Dirty else r.Faces.[layer]
@@ -514,13 +587,6 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         else
             let offset = ((uint32 layer * r.Desc.Height + top) * r.Desc.Width + left) * 4u
             pack r.Data (int offset) (int r.Desc.Width * 4) (int width * 4) (int height)
-
-    /// Call whenever a texture stops being evictable by other transports.
-    let withdrawIfEmpty () =
-        let mutable allWithdrawn = true
-        for r in cached.Values do
-            if not r.Withdrawn then allWithdrawn <- false
-        if allWithdrawn then Persistent.withdraw ownerGate
 
     /// Release the texture's storage, key and budget. Returns 0, or the driver's
     /// status on failure, which leaves all of them in place for a retry.
@@ -713,7 +779,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         if geometry.Count = 0 then bindings
         else
             let eligible (b: Bound) =
-                geometry.Contains b.Id && not (excluded.Contains b.Id) && b.Resource.Data.Length > 0
+                geometry.Contains b.Id && not (excluded.Contains b.Id) && (b.Resource.Data.Length > 0 || leases.ContainsKey b.Id)
             // Before making room for any new lease, protect all that this needs.
             for b in bindings do
                 if eligible b then
@@ -767,6 +833,16 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                     copyOut id r x y width height pixels |> ignore
                     for i = 0 to int height - 1 do
                         Array.blit pixels (i * row) data (i * int stride) row
+        elif upload && d.Target = Pipe.Buffer && x = 0u && row = r.Size && not (geometry.Contains id) then
+            if width > 0u && height > 0u then dropLease id
+            r.Data <- data
+            r.DataOff <- int offset
+            r.DataLen <- row
+        elif not upload && d.Target = Pipe.Buffer && r.DataLen > 0 && (r.DataOff <> 0 || r.DataLen <> r.Data.Length) then
+            for i = 0 to int height - 1 do
+                let off = r.DataOff + ((int (z * d.Height + y) + i) * int d.Width + int x) * bpp
+                let pos = int offset + i * int stride
+                Array.blit r.Data off data pos row
         else
             // If this throws, the contents are unchanged and the write can be retried.
             if upload && width > 0u && height > 0u then dropLease id
@@ -1060,7 +1136,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         if streamLen > 0 then
             // In image mode, a submission that only copies has no color attachments.
             if (if imageMode then attachments.Count = 0 else colors.Length = 0) ||
-               ids.Count > descriptorLimit || emitted.Count > 256 || (not imageMode && streamLen > maxStreamWords) then
+               ids.Count > descriptorLimit || emitted.Count > 2048 || (not imageMode && streamLen > maxStreamWords) then
                 invalidOp ("Gpu/1 submission exceeds native limits or lacks a color target (att=" + string attachments.Count + " ids=" + string ids.Count + " emitted=" + string emitted.Count + " words=" + string streamLen + ")")
             // Buffers without a present lease take a transient handle. Already-leased
             // geometry buffers have UploadBytes = 0 and take no transient handle.
@@ -1105,10 +1181,11 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 [| for id in ids do
                        let r = resources.[id]
                        let persistent = r.Key <> 0
-                       let upload =
-                           if persistent || (id = target && discarded.Contains id) then Array.empty
-                           else r.Data
-                       { Id = id; Resource = r; Persistent = persistent; Upload = upload } |]
+                       let upload, uploadOff, uploadLen =
+                           if persistent || (id = target && discarded.Contains id) then Array.empty, 0, 0
+                           elif r.DataLen > 0 then r.Data, r.DataOff, r.DataLen
+                           else r.Data, 0, r.Data.Length
+                       { Id = id; Resource = r; Persistent = persistent; Upload = upload; UploadOff = uploadOff; UploadLen = uploadLen } |]
             if imageMode then
                 // Sampled textures that got no key and unleased/newly-uploaded buffers take a transient handle.
                 let mutable transients = 0
@@ -1129,7 +1206,7 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 // Attachments may have evicted cached textures that this samples,
                 // which then need a full upload after all.
                 let mutable uploadBytes = 0L
-                for b in bindings do uploadBytes <- uploadBytes + pageAlign b.Upload.Length
+                for b in bindings do uploadBytes <- uploadBytes + pageAlign b.UploadLen
                 if uploadBytes > maxUploadBytes then invalidOp "Gpu/1 submission exceeds 64 MiB of transfers"
                 // Bring persistent copies of CPU contents up to date. Textures this only
                 // reads are refreshed at the start of the same submission while native
@@ -1139,21 +1216,30 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 let mutable stagingId = scratchId
                 for b in bindings do
                     let r = b.Resource
-                    if b.Persistent && r.Data.Length > 0 && not (discarded.Contains b.Id) then
+                    if not b.Persistent && not (attachments.Contains b.Id) && isMipmapped r.Desc && (r.Desc.Bind &&& Pipe.BindRenderTarget) = 0u then
+                        let mips = genMipWords b.Id r.Desc
+                        if mips.Length > 0 && streamLen + copies.Count + mips.Length <= maxStreamWords then
+                            copies.AddRange mips
+                    elif b.Persistent && r.Data.Length > 0 && not (discarded.Contains b.Id) then
                         // Each dirty face of a cube map has its own staging texture.
                         for layer = 0 to lastLayer r do
                             let struct (left, top, right, bottom) = getDirty r layer
                             if right > 0u then
                                 let width, height = right - left, bottom - top
                                 let size = pageAlign (int (width * height * 4u))
+                                let mips =
+                                    if layer = 0 && not (attachments.Contains b.Id) && isMipmapped r.Desc && (r.Desc.Bind &&& Pipe.BindRenderTarget) = 0u then
+                                        genMipWords b.Id r.Desc
+                                    else Array.empty
                                 if not (attachments.Contains b.Id) &&
                                    bindings.Length + staged.Count < descriptorLimit &&
                                    transients + staged.Count < maxTransientDescriptors &&
-                                   streamLen + copies.Count + copyWordCount <= maxStreamWords &&
+                                   streamLen + copies.Count + copyWordCount + mips.Length <= maxStreamWords &&
                                    uploadBytes + size <= maxUploadBytes then
                                     while idSet.Contains stagingId do stagingId <- stagingId - 1u
                                     staged.Add(staging stagingId r width height (dirtyPixels r layer))
                                     copies.AddRange(copyWords b.Id left top (uint32 layer) stagingId 0u 0u width height)
+                                    if mips.Length > 0 then copies.AddRange mips
                                     stagingId <- stagingId - 1u
                                     uploadBytes <- uploadBytes + size
                                 else
@@ -1170,15 +1256,27 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
                 if segments.Length > 0 then
                     // Nothing below runs unless every piece succeeds.
                     for words in segments do send bindings words (-1) Array.empty |> ignore
-                elif staged.Count > 0 then
+                elif staged.Count > 0 || copies.Count > 0 then
                     let combined = Array.append (copies.ToArray()) (streamToArray ())
-                    send (Array.append bindings (staged.ToArray())) combined (-1) Array.empty |> ignore
+                    let allBindings = if staged.Count = 0 then bindings else Array.append bindings (staged.ToArray())
+                    send allBindings combined (-1) Array.empty |> ignore
                     // Until here a failure leaves the textures dirty. All that this only
                     // reads are now current, whether refreshed here or before.
                     for b in bindings do
                         if b.Persistent && not (attachments.Contains b.Id) then
                             markAllClean b.Resource
-                else send bindings (streamToArray ()) (-1) Array.empty |> ignore
+                            if not (isCube b.Resource.Desc) && b.Resource.Storage = StorageState.Present then
+                                b.Resource.Data <- Array.empty
+                                if cached.Remove b.Id then withdrawIfEmpty ()
+                else sendRange bindings execStreamArr streamLen (-1) Array.empty |> ignore
+                for b in bindings do
+                    if b.Persistent && geometry.Contains b.Id && b.Resource.Storage = StorageState.Present then
+                        match resources.TryGetValue b.Id with
+                        | true, r when r.Data.Length > 0 ->
+                            r.Data <- Array.empty
+                            r.DataOff <- 0
+                            r.DataLen <- 0
+                        | _ -> ()
                 for id in attachments do
                     let r = resources.[id]
                     r.Data <- Array.empty
@@ -1226,12 +1324,28 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
 
     new(cap: uint64) = Gpu1Transport(cap, false)
 
+    member _.SetSliceSubmit(fn: uint32[] -> uint32[] -> int -> byte[][] -> int[] -> int[] -> int -> byte[] -> int) : unit =
+        sliceSubmit <- Some fn
+
     /// Direct pure-F# factory for in-process freestanding RBT-OS hosts (zero .NET delegates).
     static member CreateDirect
         (submit: uint32[] -> uint32[] -> byte[][] -> int -> byte[] -> int,
          release: uint32 -> int,
          geometryLeases: bool) : Gpu1Transport =
         Gpu1Transport(true, true, geometryLeases, submit, release, (if geometryLeases then maxScopedDescriptors else maxDescriptors))
+
+    /// Zero-copy slice direct factory for freestanding RBT-OS hosts.
+    static member CreateDirectSlice
+        (submitSlice: uint32[] -> uint32[] -> int -> byte[][] -> int[] -> int[] -> int -> byte[] -> int,
+         release: uint32 -> int,
+         geometryLeases: bool) : Gpu1Transport =
+        let fallback (desc: uint32[]) (cmds: uint32[]) (ups: byte[][]) (idx: int) (rb: byte[]) =
+            let offs = Array.zeroCreate<int> ups.Length
+            let lens = Array.init ups.Length (fun i -> ups.[i].Length)
+            submitSlice desc cmds cmds.Length ups offs lens idx rb
+        let t = Gpu1Transport(true, true, geometryLeases, fallback, release, (if geometryLeases then maxScopedDescriptors else maxDescriptors))
+        t.SetSliceSubmit submitSlice
+        t
 
     /// The most descriptors of any kind that this session accepts per submission, as
     /// fixed at construction, so that callers can check readiness without another caps query.
@@ -1270,6 +1384,10 @@ type Gpu1Transport private (imageMode: bool, readsImages: bool, geometryLeases: 
         /// needs any alignment.
         member _.UploadLayer(id, layer, data, offset, pitch, x, y, width, height) =
             lock ownerGate (fun () -> transfer true id 0u x y layer width height 1u pitch data offset)
+
+    interface IVirglSliceTransport with
+        member _.UploadSlice(id, x, y, z, w, h, stride, data, srcOffset, _srcLength) =
+            lock ownerGate (fun () -> transfer true id 0u x y z w h 1u stride data (uint64 srcOffset))
 
     interface IVirglTransport with
         member _.DeviceName = "RBT-OS Gpu/1"

@@ -433,8 +433,10 @@ let private stencilFaceWord (face: StencilFaceState) : uint32 =
     ||| (uint32 face.ReadMask <<< 13)
     ||| (uint32 face.WriteMask <<< 21)
 
-type VirglCommandBuffer() =
-    let buf = List<uint32>()
+type VirglCommandBuffer(initialCapacity: int) =
+    let buf = List<uint32>(initialCapacity)
+
+    new() = VirglCommandBuffer(64)
 
     member _.Emit(word: uint32) = buf.Add word
     member _.EmitRange(words: uint32[]) = buf.AddRange words
@@ -1825,7 +1827,10 @@ let private emitTgsiCore (correctViewport: bool) (k: Kernel) : Result<struct (Tg
                     let dp = match tyWidth at with 2 -> "DP2" | 3 -> "DP3" | _ -> "DP4"
                     emit (dp + " " + dst + ".x, " + ar + ", " + br)
                 | BinOp.Pow ->
-                    emit ("POW " + dst + ".x, " + ar + ".xxxx, " + br + ".xxxx")
+                    let safeA = allocTemp ()
+                    emit ("MOV " + safeA + ".x, |" + ar + ".xxxx|")
+                    emit ("MAX " + safeA + ".x, " + safeA + ".xxxx, " + (immF 1e-6f) + ".xxxx")
+                    emit ("POW " + dst + ".x, " + safeA + ".xxxx, " + br + ".xxxx")
                 | BinOp.Step ->
                     emit ("SGE " + dst + wm + ", " + bSrc + ", " + aSrc)
                 | BinOp.Cross ->

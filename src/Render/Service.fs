@@ -391,10 +391,46 @@ type Session
     let runCore (fused: bool) (serial: uint64) (frame: byte[]) (length: int) : struct (Output * uint32 * uint32) =
         if serial = 0UL || serial <> lastSerial + 1UL then invalidOp "Unexpected frame serial"
         lastSerial <- serial
-        let struct (batch, presentId) = unwrap (decode serial frame length)
+        if isNull frame || length < HeaderBytes || length > frame.Length then invalidOp "Render frame: invalid length"
+        let getU32 off = readU32LE frame off
+        if getU32 0 <> Magic then invalidOp "Render frame: bad magic"
+        let commandBytes = getU32 4
+        let countWord = getU32 8
+        let wide = (countWord &&& WidePresent) <> 0u
+        let grantCount = int (countWord &&& ~~~WidePresent)
+        let presentLow = getU32 12
+        let header = if wide then HeaderBytes + 4 else HeaderBytes
+        if length < header then invalidOp "Render frame: truncated header"
+        let presentHigh = if wide then getU32 HeaderBytes else 0u
+        if wide && presentHigh = 0u then invalidOp "Render frame: noncanonical present id"
+        let presentId = uint64 presentLow ||| (uint64 presentHigh <<< 32)
+        if commandBytes > uint32 MaxCommandBytes then invalidOp "Render frame: commands too large"
+        if grantCount > MaxGrants then invalidOp "Render frame: too many grants"
+        let table = header + 4 * grantCount
+        if table > length then invalidOp "Render frame: truncated grant table"
+        let gOffs = Array.zeroCreate<int> grantCount
+        let gLens = Array.zeroCreate<int> grantCount
+        let mutable cursor = table + int commandBytes
+        let mutable granted = 0L
+        for i = 0 to grantCount - 1 do
+            let gl = int (getU32 (header + 4 * i))
+            if gl < 0 then invalidOp "Render frame: negative grant"
+            gOffs.[i] <- cursor
+            gLens.[i] <- gl
+            cursor <- cursor + gl
+            granted <- granted + int64 gl
+        if granted > int64 MaxGrantBytes then invalidOp "Render frame: grants too large"
+        if padded cursor <> length then invalidOp "Render frame: length mismatch"
+        let mutable pi = cursor
+        while pi < length do
+            if frame.[pi] <> 0uy then invalidOp "Render frame: nonzero padding"
+            pi <- pi + 1
         let res =
-            if fused then connection.ExecuteFusedForPresent(batch, presentId)
-            else connection.ExecuteForPresent(batch, presentId)
+            if fused then
+                connection.ExecuteRawFusedForPresent(serial, frame, table, int commandBytes, gOffs, gLens, presentId)
+            else
+                let struct (batch, pid) = unwrap (decode serial frame length)
+                connection.ExecuteForPresent(batch, pid)
         match unwrap res with
         | Option.None, Option.None when presentId = 0UL -> struct (Done, 0u, 0u)
         | Some data, Option.None when presentId = 0UL -> struct (Bytes data, 0u, 0u)
@@ -405,8 +441,11 @@ type Session
                 struct (Bytes(readPixels device texture descriptor), descriptor.Width, descriptor.Height)
         | _ -> invalidOp "Provider returned an inconsistent result"
 
-    let run (serial: uint64) (frame: byte[]) (length: int) = runCore false serial frame length
+    let run (serial: uint64) (frame: byte[]) (length: int) = runCore true serial frame length
     let runFused (serial: uint64) (frame: byte[]) (length: int) = runCore true serial frame length
+
+    member _.SetSliceTransferRbt(st: ISliceTransferRbt option) : unit =
+        connection.SetSliceTransferRbt st
 #endif
 
     /// Run one frame to completion via single-pass fused streaming execution.
