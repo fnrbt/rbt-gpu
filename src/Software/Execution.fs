@@ -68,14 +68,14 @@ let private unary ty op x =
     | UnOp.Floor -> floor x
     | UnOp.Ceil -> ceil x
     | UnOp.Trunc -> truncate x
-    | UnOp.Sin -> sin x
-    | UnOp.Cos -> cos x
+    | UnOp.Sin -> mathFSin x
+    | UnOp.Cos -> mathFCos x
     | UnOp.Exp2 -> mathFPow 2f x
     | UnOp.Log2 -> mathFLog2 x
-    | UnOp.Tan -> tan x
-    | UnOp.Asin -> asin x
-    | UnOp.Acos -> acos x
-    | UnOp.Atan -> atan x
+    | UnOp.Tan -> mathFTan x
+    | UnOp.Asin -> mathFAsin x
+    | UnOp.Acos -> mathFAcos x
+    | UnOp.Atan -> mathFAtan x
     | UnOp.Fract -> x - floor x
     | UnOp.Round -> round x
     | UnOp.FToI -> word (uint32 (int x))

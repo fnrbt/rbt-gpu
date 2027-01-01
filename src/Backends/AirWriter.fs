@@ -595,26 +595,36 @@ let private emitKernelBitcodeCore (kernel: Kernel) : Result<byte[], string> =
     if usedBuiltins.Contains Builtin.SubgroupId then
         sgIdParam <- addParam (WInt 32) (PMBuiltin("air.simdgroup_index_in_threadgroup", "uint", "sgid"))
 
+    let mapAirBufSlot (b: int) : int =
+        if b >= 152 && b < 166 then 16 + (b - 152)
+        elif b >= 30 then b % 30
+        else b
+
+    let mapAirSamplerSlot (s: int) : int =
+        if s >= 136 && s < 152 then s - 136
+        elif s >= 64 then (s - 64) &&& 15
+        else s &&& 15
+
     // 3. Uniform buffers (addrspace 2 — typed i8 addrspace(2)* for byte-offset GEP + bitcast soundness)
     for u in uniformsArr do
         let wt = irTyToWTy u.Ty
         let sz, al = wTyByteSize wt
         let pty = WPtr(WInt 8, 2)
-        uniformParamIdx.[u.Binding] <- addParam pty (PMBuffer(u.Binding, 2, u.Name, sz, al, irTyAirName u.Ty))
+        uniformParamIdx.[u.Binding] <- addParam pty (PMBuffer(mapAirBufSlot u.Binding, 2, u.Name, sz, al, irTyAirName u.Ty))
 
     // 4. Storage buffers (addrspace 1 — typed i8 addrspace(1)* for byte-offset GEP + bitcast soundness)
     for b in buffersArr do
         let wt = irTyToWTy b.ElementTy
         let sz, al = wTyByteSize wt
         let pty = WPtr(WInt 8, 1)
-        bufferParamIdx.[b.Binding] <- addParam pty (PMBuffer(b.Binding, 1, b.Name, sz, al, irTyAirName b.ElementTy))
+        bufferParamIdx.[b.Binding] <- addParam pty (PMBuffer(mapAirBufSlot b.Binding, 1, b.Name, sz, al, irTyAirName b.ElementTy))
 
     // 5. Textures & Samplers
     for t in texturesArr do
         let airLoc = if t.Binding >= 32 then t.Binding - 32 else t.Binding
         textureParamIdx.[t.Binding] <- addParam texPtrTy (PMTexture(airLoc, t.Name))
     for sb in usedSamplers do
-        let airLoc = if sb >= 64 then sb - 64 else sb
+        let airLoc = mapAirSamplerSlot sb
         samplerParamIdx.[sb] <- addParam smpPtrTy (PMSampler(airLoc, "smp" + string airLoc))
 
     // Intrinsic prototype table (populated on demand during lowering; assigned module value IDs before emitting)

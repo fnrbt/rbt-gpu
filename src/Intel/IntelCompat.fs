@@ -207,7 +207,47 @@ let bitDecrement (x: float32) : float32 =
     elif bits > 0 then int32BitsToSingle (bits - 1)
     else int32BitsToSingle (bits + 1)
 
+#if RBT && ARM64
+let mathFLog2 (x: float32) : float32 =
+    if x <= 0.0f then -3.4028235e38f
+    else
+        let bits = singleToInt32Bits x
+        let exp = float32 (((bits >>> 23) &&& 0xFF) - 127)
+        let mant = int32BitsToSingle ((bits &&& 0x007FFFFF) ||| 0x3F800000)
+        let t = (mant - 1.0f) / (mant + 1.0f)
+        let t2 = t * t
+        let lnM = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * 0.14285715f)))
+        exp + lnM * 1.44269504f
+
+let mathFExp2 (x: float32) : float32 =
+    if x < -126.0f then 0.0f
+    elif x > 127.0f then 3.4028235e38f
+    else
+        let xi = int (Math.Floor(float x))
+        let f = x - float32 xi
+        let z = f * 0.69314718f
+        let p = 1.0f + z * (1.0f + z * (0.5f + z * (0.16666667f + z * (0.041666668f + z * 0.008333334f))))
+        int32BitsToSingle ((xi + 127) <<< 23) * p
+
+let mathFPow (a: float32) (b: float32) : float32 =
+    if b = 0.0f then 1.0f elif a <= 0.0f then 0.0f else mathFExp2 (b * mathFLog2 a)
+
+let mathFSin (x: float32) : float32 =
+    let k = float32 (Math.Round(float (x * 0.15915494f)))
+    let mutable r = x - k * 6.2831855f
+    if r > 1.5707964f then r <- 3.1415927f - r
+    elif r < -1.5707964f then r <- -3.1415927f - r
+    let r2 = r * r
+    r * (1.0f + r2 * (-0.16666667f + r2 * (0.008333334f - r2 * 0.0001984127f)))
+
+let mathFCos (x: float32) : float32 = mathFSin (x + 1.5707964f)
+#else
 let mathFPow (a: float32) (b: float32) : float32 = float32 (Math.Pow(float a, float b))
+let mathFLog2 (a: float32) : float32 = float32 (Math.Log2(float a))
+let mathFExp2 (a: float32) : float32 = float32 (Math.Pow(2.0, float a))
+let mathFSin (a: float32) : float32 = float32 (Math.Sin(float a))
+let mathFCos (a: float32) : float32 = float32 (Math.Cos(float a))
+#endif
 let mathFAbs (a: float32) : float32 = float32 (Math.Abs(float a))
 let mathFFloor (a: float32) : float32 = float32 (Math.Floor(float a))
 let mathFCeiling (a: float32) : float32 = float32 (Math.Ceiling(float a))

@@ -225,10 +225,14 @@ module PvgWire =
     let OP_HOST_UPLOAD_SURFACE = 0x100u
     [<Literal>]
     let OP_HOST_COPY_SURFACE   = 0x101u
+    [<Literal>]
+    let OP_HOST_READBACK_SURFACE = 0x102u
 
     // Extended payload magics
     [<Literal>]
     let PVG_EXT_PIPELINE_MAGIC = 0x50504C31u // "PPL1"
+    [<Literal>]
+    let PVG_EXT_VTX_MAGIC      = 0x31585456u // "VTX1"
     [<Literal>]
     let PVG_EXT_COMPUTE_MAGIC  = 0x434D5031u // "CMP1"
     [<Literal>]
@@ -878,7 +882,10 @@ type private PvgCommandEncoder
                 if desc.ColorAttachments.Length > 0 then
                     let ca = desc.ColorAttachments.[0]
                     let sid = match views.TryGetValue ca.View.Id with true, v -> v.SurfaceId | _ -> 0u
-                    sid, ca.ClearValue
+                    let col =
+                        if ca.LoadOp = LoadOp.Load then { R = 0.0f; G = 0.0f; B = 0.0f; A = -1.0f }
+                        else ca.ClearValue
+                    sid, col
                 else 0u, { R = 0.0f; G = 0.0f; B = 0.0f; A = 1.0f }
             PvgRenderPass(ops, pipes, bgs, buffers, targetSurfId, clearCol) :> IGpuRenderPass
 
@@ -962,9 +969,32 @@ type PvgDevice(transport: IPvgTransport, ?contextId: uint32) =
         transport.RecordDeviceReset()
         transport.SubmitRing(allocSeq (), OP_CREATE_CONTEXT, ctxId, 0u, [||]) |> ignore
 
-    let encodePipelinePayload (libA: uint32) (libB: uint32) (pipeKind: uint32) (localSize: (uint32 * uint32 * uint32) option) : byte[] =
+    let encodeMtlVertexFormat (fmt: VertexFormat) : uint32 =
+        match fmt with
+        | VertexFormat.Float32 -> 28u
+        | VertexFormat.Float32x2 -> 29u
+        | VertexFormat.Float32x3 -> 30u
+        | VertexFormat.Float32x4 -> 31u
+        | VertexFormat.Int32 -> 32u
+        | VertexFormat.Int32x2 -> 33u
+        | VertexFormat.Int32x3 -> 34u
+        | VertexFormat.Int32x4 -> 35u
+        | VertexFormat.Uint32 -> 36u
+        | VertexFormat.Uint32x2 -> 37u
+        | VertexFormat.Uint32x3 -> 38u
+        | VertexFormat.Uint32x4 -> 39u
+        | VertexFormat.Unorm8x4 -> 45u
+
+    let encodePipelinePayload
+        (libA: uint32) (libB: uint32) (pipeKind: uint32)
+        (localSize: (uint32 * uint32 * uint32) option)
+        (vtxExt: (uint32 * uint32 * (uint32 * uint32 * uint32)[]) option) : byte[] =
         let lx, ly, lz = match localSize with Some (x, y, z) -> x, y, z | Option.None -> 0u, 0u, 0u
-        let p = Array.zeroCreate<byte> 28
+        let extraBytes =
+            match vtxExt with
+            | Some (_, _, attrs) -> 16 + attrs.Length * 12
+            | Option.None -> 0
+        let p = Array.zeroCreate<byte> (28 + extraBytes)
         writeU32LE p 0 libA
         writeU32LE p 4 libB
         writeU32LE p 8 PVG_EXT_PIPELINE_MAGIC
@@ -972,6 +1002,19 @@ type PvgDevice(transport: IPvgTransport, ?contextId: uint32) =
         writeU32LE p 16 lx
         writeU32LE p 20 ly
         writeU32LE p 24 lz
+        match vtxExt with
+        | Some (colorMtlFmt, stride, attrs) ->
+            writeU32LE p 28 PVG_EXT_VTX_MAGIC
+            writeU32LE p 32 colorMtlFmt
+            writeU32LE p 36 stride
+            writeU32LE p 40 (uint32 attrs.Length)
+            for i = 0 to attrs.Length - 1 do
+                let loc, vfmt, aoff = attrs.[i]
+                let o = 44 + i * 12
+                writeU32LE p o loc
+                writeU32LE p (o + 4) vfmt
+                writeU32LE p (o + 8) aoff
+        | Option.None -> ()
         p
 
     let encodeComputePayload (gx: uint32) (gy: uint32) (gz: uint32) (bindings: (uint32 * uint32 * uint32)[]) : byte[] =
@@ -1209,8 +1252,22 @@ type PvgDevice(transport: IPvgTransport, ?contextId: uint32) =
                     | Option.None -> 0u
                 let h = allocHandle ()
                 let pipeId = nextPipeId in nextPipeId <- nextPipeId + 1u
-                let p = encodePipelinePayload vs.LibId fsLibId PVG_PIPE_GRAPHICS Option.None
-                let st = transport.SubmitRing(allocSeq (), OP_CREATE_PIPELINE, pipeId, 0u, p)
+                let colorMtlFmt =
+                    if desc.Targets.Length > 0 then fst (encodeMtlPixelFormat desc.Targets.[0].Format)
+                    else MTL_FMT_RGBA8_UNORM
+                let blendFlags =
+                    if desc.Targets.Length > 0 && desc.Targets.[0].Blend.IsSome then 1u else 0u
+                let vtxExt =
+                    if desc.VertexBuffers.Length > 0 then
+                        let vb = desc.VertexBuffers.[0]
+                        let attrs =
+                            Array.init vb.Attributes.Length (fun i ->
+                                let a = vb.Attributes.[i]
+                                a.ShaderLocation, encodeMtlVertexFormat a.Format, uint32 a.Offset)
+                        Some (colorMtlFmt, uint32 vb.ArrayStride, attrs)
+                    else Some (colorMtlFmt, 0u, [||])
+                let p = encodePipelinePayload vs.LibId fsLibId PVG_PIPE_GRAPHICS Option.None vtxExt
+                let st = transport.SubmitRing(allocSeq (), OP_CREATE_PIPELINE, pipeId, blendFlags, p)
                 if st <> COMP_OK then Error "PvgDevice.CreateRenderPipeline: host rejected pipeline"
                 else
                     pipes.[h] <- { PipelineId = pipeId; IsCompute = false }
@@ -1230,7 +1287,7 @@ type PvgDevice(transport: IPvgTransport, ?contextId: uint32) =
                     | _ -> Some (64u, 1u, 1u)
                 let h = allocHandle ()
                 let pipeId = nextPipeId in nextPipeId <- nextPipeId + 1u
-                let p = encodePipelinePayload cs.LibId 0u PVG_PIPE_COMPUTE localSz
+                let p = encodePipelinePayload cs.LibId 0u PVG_PIPE_COMPUTE localSz Option.None
                 let st = transport.SubmitRing(allocSeq (), OP_CREATE_PIPELINE, pipeId, 0u, p)
                 if st <> COMP_OK then Error "PvgDevice.CreateComputePipeline: host rejected compute pipeline"
                 else

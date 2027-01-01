@@ -306,8 +306,9 @@ let private parseFloatRbt (s: string) : bool * float =
                         i <- i + 1
                     if expDigits = 0 then ok <- false
                     else
-                        let p = if expNeg then -expVal else expVal
-                        acc <- acc * Math.Pow(10.0, float p)
+                        let mutable p = if expNeg then -expVal else expVal
+                        while p > 0 do acc <- acc * 10.0; p <- p - 1
+                        while p < 0 do acc <- acc * 0.1; p <- p + 1
                 if not ok || i <> e then false, 0.0
                 else true, (if neg then -acc else acc)
 #endif
@@ -684,9 +685,87 @@ let bytesToUInt32Array (src: byte[]) : uint32[] =
     Array.init (src.Length / 4) (fun i -> readU32LE src (i * 4))
 
 let mathFPi : float32 = 3.1415927f
+#if RBT && ARM64
+let private rbtLog2F (x: float32) : float32 =
+    if x <= 0.0f then -3.4028235e38f
+    else
+        let bits = singleToInt32Bits x
+        let exp = float32 (((bits >>> 23) &&& 0xFF) - 127)
+        let mant = int32BitsToSingle ((bits &&& 0x007FFFFF) ||| 0x3F800000)
+        // Minimax log2(m) on [1, 2) via t = (m - 1) / (m + 1)
+        let t = (mant - 1.0f) / (mant + 1.0f)
+        let t2 = t * t
+        let lnM = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * 0.14285715f)))
+        exp + lnM * 1.44269504f
+
+let private rbtExp2F (x: float32) : float32 =
+    if x < -126.0f then 0.0f
+    elif x > 127.0f then 3.4028235e38f
+    else
+        let xi = int (Math.Floor(float x))
+        let f = x - float32 xi
+        let z = f * 0.69314718f
+        let p = 1.0f + z * (1.0f + z * (0.5f + z * (0.16666667f + z * (0.041666668f + z * 0.008333334f))))
+        let scale = int32BitsToSingle ((xi + 127) <<< 23)
+        scale * p
+
+let mathFPow (x: float32) (y: float32) : float32 =
+    if y = 0.0f then 1.0f
+    elif x <= 0.0f then 0.0f
+    else rbtExp2F (y * rbtLog2F x)
+
+let mathFLog2 (x: float32) : float32 = rbtLog2F x
+
+let mathFAtan (x: float32) : float32 =
+    let ax = if x < 0.0f then -x else x
+    let z = if ax > 1.0f then 1.0f / ax else ax
+    let z2 = z * z
+    let r = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))))
+    let a = if ax > 1.0f then 1.5707964f - r else r
+    if x < 0.0f then -a else a
+
+let mathFAtan2 (y: float32) (x: float32) : float32 =
+    if x > 0.0f then mathFAtan (y / x)
+    elif x < 0.0f && y >= 0.0f then mathFAtan (y / x) + 3.1415927f
+    elif x < 0.0f && y < 0.0f then mathFAtan (y / x) - 3.1415927f
+    elif y > 0.0f then 1.5707964f
+    elif y < 0.0f then -1.5707964f
+    else 0.0f
+
+let mathFSin (x: float32) : float32 =
+    let inv2Pi = 0.15915494f
+    let twoPi = 6.2831855f
+    let k = float32 (Math.Round(float (x * inv2Pi)))
+    let mutable r = x - k * twoPi
+    if r > 1.5707964f then r <- 3.1415927f - r
+    elif r < -1.5707964f then r <- -3.1415927f - r
+    let r2 = r * r
+    r * (1.0f + r2 * (-0.16666667f + r2 * (0.008333334f - r2 * 0.0001984127f)))
+
+let mathFCos (x: float32) : float32 = mathFSin (x + 1.5707964f)
+
+let mathFTan (x: float32) : float32 =
+    let c = mathFCos x
+    if c = 0.0f then 0.0f else mathFSin x / c
+
+let mathFAsin (x: float32) : float32 =
+    let c = if x < -1.0f then -1.0f elif x > 1.0f then 1.0f else x
+    let d = float32 (Math.Sqrt(float (1.0f - c * c)))
+    if d = 0.0f then (if c < 0.0f then -1.5707964f else 1.5707964f)
+    else mathFAtan (c / d)
+
+let mathFAcos (x: float32) : float32 = 1.5707964f - mathFAsin x
+#else
 let mathFPow (x: float32) (y: float32) : float32 = float32 (Math.Pow(float x, float y))
 let mathFLog2 (x: float32) : float32 = float32 (Math.Log2(float x))
 let mathFAtan2 (y: float32) (x: float32) : float32 = float32 (Math.Atan2(float y, float x))
+let mathFSin (x: float32) : float32 = float32 (Math.Sin(float x))
+let mathFCos (x: float32) : float32 = float32 (Math.Cos(float x))
+let mathFTan (x: float32) : float32 = float32 (Math.Tan(float x))
+let mathFAsin (x: float32) : float32 = float32 (Math.Asin(float x))
+let mathFAcos (x: float32) : float32 = float32 (Math.Acos(float x))
+let mathFAtan (x: float32) : float32 = float32 (Math.Atan(float x))
+#endif
 let mathFFloor (x: float32) : float32 = float32 (Math.Floor(float x))
 let mathFCeiling (x: float32) : float32 = float32 (Math.Ceiling(float x))
 let mathFTruncate (x: float32) : float32 = float32 (Math.Truncate(float x))
@@ -979,6 +1058,7 @@ let utf8StringStrict (bytes: byte[]) (offset: int) (count: int) : Result<string,
         if ok then Ok (sb.ToString()) else Error "string is not valid UTF-8"
 
 #if RBT
+#if !ARM64
 [<AttributeUsage(AttributeTargets.Method, AllowMultiple = false)>]
 type internal CompilerIntrinsicAttribute(name: string) =
     inherit Attribute()
@@ -986,6 +1066,22 @@ type internal CompilerIntrinsicAttribute(name: string) =
 
 [<CompilerIntrinsic("cpu_rdtsc")>]
 let private cpuRdtsc () : int64 = 0L
+#else
+let mutable private arm64Ticks = 0L
+let mutable private arm64TimestampFn : (unit -> int64) option = Option.None
+let mutable private arm64FreqHz = 24000000L
+
+let setArm64TimestampProvider (readCounter: unit -> int64) (freqHz: int64) : unit =
+    arm64TimestampFn <- Some readCounter
+    if freqHz > 0L then arm64FreqHz <- freqHz
+
+let private cpuRdtsc () : int64 =
+    match arm64TimestampFn with
+    | Some f -> f ()
+    | Option.None ->
+        arm64Ticks <- arm64Ticks + 1L
+        arm64Ticks
+#endif
 #endif
 
 let getTimestamp () : int64 =
@@ -998,7 +1094,13 @@ let getTimestamp () : int64 =
 let elapsedNs (startTimestamp: int64) : uint64 =
 #if RBT
     let delta = cpuRdtsc () - startTimestamp
+#if ARM64
+    if delta <= 0L then 0UL
+    elif arm64FreqHz > 0L then uint64 ((delta * 1000000000L) / arm64FreqHz)
+    else uint64 delta
+#else
     if delta <= 0L then 0UL else uint64 delta
+#endif
 #else
     uint64 (System.Diagnostics.Stopwatch.GetElapsedTime(startTimestamp).Ticks) * 100UL
 #endif

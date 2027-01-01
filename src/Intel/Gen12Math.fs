@@ -69,7 +69,12 @@ let private sinCos (isCos: bool) (x: float32) (approx: bool) : float32 =
     let xd = float x
     let twoPi = if abs xd <= 32767.0 * Math.PI then 2.0 * Math.PI else 2.0 * float (float32 Math.PI)
     let r = xd - twoPi * Math.Round(xd / twoPi)
-    let exact = if isCos then Math.Cos r else Math.Sin r
+    let exact =
+#if RBT && ARM64
+        if isCos then float (mathFCos (float32 r)) else float (mathFSin (float32 r))
+#else
+        if isCos then Math.Cos r else Math.Sin r
+#endif
     if not approx then float32 exact
     else
         let v = withinAbs (if isCos then 7 else 6) x 0.0f 0.0008 exact
@@ -97,16 +102,29 @@ let rec math (func: int) (a0: float32) (b0: float32) (alt: bool) (approx: bool) 
             elif a < 0.0f then nan
             elif singleIsPosInf a then a
             else
-                let e = Math.Log2(float a)
+                let e =
+#if RBT && ARM64
+                    float (mathFLog2 a)
+#else
+                    Math.Log2(float a)
+#endif
+                let pow2Neg21 = 4.76837158203125e-7
                 if not approx then float32 e
-                elif a >= 0.5f && a <= 2.0f then withinAbs 2 a 0.0f (Math.Pow(2.0, -21.0)) e
-                else withinAbs 2 a 0.0f (abs e * Math.Pow(2.0, -21.0)) e
+                elif a >= 0.5f && a <= 2.0f then withinAbs 2 a 0.0f pow2Neg21 e
+                else withinAbs 2 a 0.0f (abs e * pow2Neg21) e
         | 3 -> // EXP2
             if singleIsNaN a then a
             elif a = 0.0f then 1.0f
             elif singleIsPosInf a then a
             elif singleIsNegInf a then 0.0f
-            else withinUlps 3 a 0.0f (if approx then 3 else 0) (Math.Pow(2.0, float a))
+            else
+                let ex2 =
+#if RBT && ARM64
+                    float (mathFExp2 a)
+#else
+                    Math.Pow(2.0, float a)
+#endif
+                withinUlps 3 a 0.0f (if approx then 3 else 0) ex2
         | 4 -> // SQRT
             let a = if alt then abs a else a
             if singleIsNaN a then a
