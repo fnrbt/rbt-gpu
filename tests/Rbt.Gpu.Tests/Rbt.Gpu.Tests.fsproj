@@ -26,6 +26,7 @@
     <Compile Include="VenusHostTests.fs" />
     <Compile Include="PvgHostTests.fs" />
     <Compile Include="PvgDeviceTests.fs" />
+    <Compile Include="GpuOptBatch2Tests.fs" />
     <Compile Include="Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
