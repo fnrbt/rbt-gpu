@@ -295,6 +295,21 @@ let runWithConfig (cfg: GpuPeepholeConfig) (k: Kernel) : Kernel * GpuPeepholeRep
                             satRecognized <- satRecognized + 1
                     | _ -> ()
                 | _ -> ()
+            | Instr.Un(v, Scalar F32, (UnOp.Rcp | UnOp.Rsqrt | UnOp.Log2), arg) ->
+                // Crysis v5 D3D9 epsilon-guarded safeRecip / rsqrt / log2 / nrm:
+                //   Rcp/Rsqrt/Log2(Select(Ge(ax, eps), ..., ...)) where 0 < eps <= 1e-4f
+                match defs.TryGetValue arg with
+                | true, Instr.Select(_, Scalar F32, cond, _, _) ->
+                    match defs.TryGetValue cond with
+                    | true, Instr.Bin(_, Scalar Bool, BinOp.Ge, _, epsVal) ->
+                        match isF32AnyConst f32Consts epsVal with
+                        | ValueSome eps when eps > 0.0f && eps <= 1e-4f ->
+                            guardedMathIds.Add v |> ignore
+                            guardedMathIds.Add arg |> ignore
+                            d3d9GuardsPreserved <- d3d9GuardsPreserved + 1
+                        | _ -> ()
+                    | _ -> ()
+                | _ -> ()
             | Instr.If(_, t, e) ->
                 markD3D9Guards t.Instrs
                 markD3D9Guards e.Instrs
