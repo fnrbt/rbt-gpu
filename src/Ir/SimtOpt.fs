@@ -1347,6 +1347,7 @@ let gpuMemOptConfig : MemOptConfig<GpuCustomOp> =
 
     { ClassifyAccess = ValueSome classify
       MayAlias = mayAlias
+      AliasConfig = ValueNone
       IsBarrier = isBarrier
       DefaultAccessSize = 4
       EnableStoreToLoadForwarding = true
